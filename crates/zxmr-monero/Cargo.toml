@@ -1,0 +1,36 @@
+[package]
+name = "zxmr-monero"
+description = "Monero evidence checks for the zXMR bridge: transactions, inclusion proofs, payment proofs, key image proofs and a header-chain light client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["std"]
+std = ["monero-oxide/std", "monero-address/std", "borsh/std", "serde/std", "rand_core/std"]
+# Builders for synthetic transactions and header chains, for tests and demos.
+sim = []
+# RandomX proof-of-work checking (C++ library, host only).
+randomx = ["std", "dep:randomx-rs"]
+
+[dependencies]
+monero-oxide.workspace = true
+monero-address.workspace = true
+curve25519-dalek.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+borsh.workspace = true
+serde.workspace = true
+randomx-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+monero-oxide = { workspace = true, features = ["std"] }
+zeroize.workspace = true
+curve25519-dalek.workspace = true
+monero-wallet.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+zxmr-monero = { path = ".", features = ["sim"] }
