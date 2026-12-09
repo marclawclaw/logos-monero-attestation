@@ -137,6 +137,11 @@ impl Regtest {
     }
 
     /// The height of the next block.
+    /// POST `body` to another endpoint (`/get_transactions`, say).
+    pub fn endpoint(&self, path: &str, body: Value) -> Result<Value, String> {
+        post(self.port, path, &body)
+    }
+
     pub fn height(&self) -> u64 {
         self.rpc("get_block_count", json!({}))["count"].as_u64().unwrap()
     }
