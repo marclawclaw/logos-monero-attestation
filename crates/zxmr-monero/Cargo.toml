@@ -18,6 +18,7 @@ randomx = ["std", "dep:randomx-rs"]
 [dependencies]
 monero-oxide.workspace = true
 monero-address.workspace = true
+monero-base58.workspace = true
 curve25519-dalek.workspace = true
 rand_core.workspace = true
 zeroize.workspace = true

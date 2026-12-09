@@ -57,6 +57,10 @@ pub struct Tx {
     pub tx_public_keys: Vec<Hash>,
     /// The first set of additional public keys (`extra` tag 0x04), if any.
     pub additional_public_keys: Option<Vec<Hash>>,
+    /// Whether it carries a non-zero `unlock_time`. Its outputs are then not
+    /// spendable at once, so a verifier must not count them as received; but
+    /// it still spends its inputs, and a theft may use one.
+    pub timelocked: bool,
 }
 
 impl TxEvidence {
@@ -75,7 +79,8 @@ impl TxEvidence {
     /// Parse the evidence and compute the transaction hash.
     ///
     /// Accepted: version 2, non-coinbase, RingCT with compact encrypted amounts
-    /// (every type since Bulletproofs v2) and no `unlock_time`.
+    /// (every type since Bulletproofs v2). An `unlock_time` is reported in
+    /// [`Tx::timelocked`], not refused: the transaction may be a theft.
     pub fn parse(&self) -> Result<Tx, Error> {
         let mut r = self.pruned_tx.as_slice();
         let tx = Transaction::<Pruned>::read(&mut r).map_err(|_| Error::MalformedTransaction)?;
@@ -91,9 +96,7 @@ impl TxEvidence {
             RctType::MlsagBulletproofsCompactAmount | RctType::ClsagBulletproof | RctType::ClsagBulletproofPlus => {}
             _ => return Err(Error::UnsupportedRctType),
         }
-        if prefix.additional_timelock != Timelock::None {
-            return Err(Error::Timelocked);
-        }
+        let timelocked = prefix.additional_timelock != Timelock::None;
         let mut key_images = Vec::with_capacity(prefix.inputs.len());
         for input in &prefix.inputs {
             match input {
@@ -125,7 +128,7 @@ impl TxEvidence {
             });
         }
         let (tx_public_keys, additional_public_keys) = parse_extra_keys(&prefix.extra);
-        Ok(Tx { hash, key_images, outputs, fee: base.fee, tx_public_keys, additional_public_keys })
+        Ok(Tx { hash, key_images, outputs, fee: base.fee, tx_public_keys, additional_public_keys, timelocked })
     }
 }
 

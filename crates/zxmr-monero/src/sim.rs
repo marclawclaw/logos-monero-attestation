@@ -64,6 +64,11 @@ impl SimWallet {
         one_time_secret(&self.view_secret, &self.spend_secret, &r, index)
     }
 
+    /// A message signature with the spend key, as the wallet RPC's `sign` makes.
+    pub fn sign(&self, message: &[u8], rng: &mut (impl RngCore + CryptoRng)) -> crate::message::MessageSignature {
+        crate::message::MessageSignature::sign(&self.address(), &self.spend_secret, message, rng)
+    }
+
     /// The key image and its proof for output `index` of `tx`.
     pub fn key_image_proof(
         &self,

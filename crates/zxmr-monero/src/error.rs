@@ -43,6 +43,10 @@ pub enum Error {
     InvalidKeyImage,
     /// The key image proof does not verify.
     BadKeyImageProof,
+    /// A message signature is not a `SigV2` string of 64 bytes.
+    MalformedSignature,
+    /// A message signature does not verify.
+    BadSignature,
     /// The block header bytes could not be parsed.
     MalformedHeader,
     /// The Merkle branch does not fit the transaction count and index.

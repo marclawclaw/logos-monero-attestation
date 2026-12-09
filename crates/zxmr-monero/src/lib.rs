@@ -32,6 +32,7 @@ mod error;
 pub mod key_image;
 pub mod keys;
 pub mod merkle;
+pub mod message;
 pub mod payment;
 #[cfg(feature = "randomx")]
 pub mod randomx;
