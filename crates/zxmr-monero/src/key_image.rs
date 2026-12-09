@@ -13,12 +13,11 @@
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use curve25519_dalek::{EdwardsPoint, Scalar};
-use monero_oxide::{ed25519::CompressedPoint, ring_signatures::RingSignature};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    keys::{decode_point, decode_public_key},
+    keys::{decode_point, decode_public_key, decode_scalar},
     payment::OutputSecrets,
     util::{hash_to_point, hash_to_scalar},
     Error, Hash,
@@ -53,11 +52,22 @@ impl KeyImageProof {
     /// and not the identity, as Monero requires of a spend. A torsioned key
     /// image would not match the one a real spend publishes, hiding the spend.
     pub fn verify(&self, one_time_key: &Hash, key_image: &Hash) -> Result<(), Error> {
-        decode_point(one_time_key)?;
-        decode_public_key(key_image).map_err(|_| Error::InvalidKeyImage)?;
-        let sig = self.to_bytes();
-        let sig = RingSignature::read(1, &mut sig.as_slice()).map_err(|_| Error::BadKeyImageProof)?;
-        if sig.verify(key_image, &[CompressedPoint::from(*one_time_key)], &CompressedPoint::from(*key_image)) {
+        use curve25519_dalek::traits::VartimeMultiscalarMul;
+        // The one-member ring signature over the message `I`, as monero-oxide's
+        // `RingSignature::verify` checks it, with the key image's torsion
+        // checked once and the arithmetic in variable time (all public):
+        // c == Hs(I || cP + sG || sHp(P) + cI).
+        let p = decode_point(one_time_key)?;
+        let ki = decode_public_key(key_image).map_err(|_| Error::InvalidKeyImage)?;
+        let c = decode_scalar(&self.c).map_err(|_| Error::BadKeyImageProof)?;
+        let s = decode_scalar(&self.r).map_err(|_| Error::BadKeyImageProof)?;
+        let l = EdwardsPoint::vartime_double_scalar_mul_basepoint(&c, &p, &s);
+        let r = EdwardsPoint::vartime_multiscalar_mul([s, c], [hash_to_point(one_time_key), ki]);
+        let mut buf = [0u8; 96];
+        buf[..32].copy_from_slice(key_image);
+        buf[32..64].copy_from_slice(l.compress().as_bytes());
+        buf[64..].copy_from_slice(r.compress().as_bytes());
+        if hash_to_scalar(&buf) == c {
             Ok(())
         } else {
             Err(Error::BadKeyImageProof)

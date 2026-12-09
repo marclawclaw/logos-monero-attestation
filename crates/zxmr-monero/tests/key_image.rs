@@ -55,6 +55,40 @@ fn torsioned_key_image_is_refused() {
     assert_eq!(proof.verify(&p, &EdwardsPoint::default().compress().to_bytes()), Err(Error::InvalidKeyImage));
 }
 
+/// monero-oxide's one-member ring signature check, which `verify` replaces
+/// with a direct one.
+fn by_ring_signature(proof: &KeyImageProof, one_time_key: &[u8; 32], key_image: &[u8; 32]) -> bool {
+    use monero_oxide::{ed25519::CompressedPoint, ring_signatures::RingSignature};
+    let ki_ok = zxmr_monero::keys::decode_public_key(key_image).is_ok() && decode_point(one_time_key).is_ok();
+    let sig = proof.to_bytes();
+    let Ok(sig) = RingSignature::read(1, &mut sig.as_slice()) else { return false };
+    ki_ok && sig.verify(key_image, &[CompressedPoint::from(*one_time_key)], &CompressedPoint::from(*key_image))
+}
+
+#[test]
+fn verification_matches_monero_oxide() {
+    let mut r = rng();
+    for i in 0..40u8 {
+        let x = random_x() + Scalar::from(u64::from(i));
+        let (p, ki, proof) = KeyImageProof::prove(&x, &mut r);
+        let (p2, ki2, proof2) = KeyImageProof::prove(&(x + Scalar::ONE), &mut r);
+        let mut flipped = proof;
+        flipped.c[usize::from(i) % 32] ^= 1 << (i % 8);
+        let torsioned = (decode_point(&ki).unwrap() + EIGHT_TORSION[usize::from(i % 7) + 1]).compress().to_bytes();
+        for (proof, p, ki) in [
+            (proof, p, ki),
+            (proof, p2, ki),
+            (proof, p, ki2),
+            (proof2, p, ki),
+            (flipped, p, ki),
+            (proof, p, torsioned),
+            (proof, ki, p),
+        ] {
+            assert_eq!(proof.verify(&p, &ki).is_ok(), by_ring_signature(&proof, &p, &ki));
+        }
+    }
+}
+
 #[test]
 fn proof_does_not_transfer_to_another_output() {
     // The same secret on another one-time key gives another key image.
