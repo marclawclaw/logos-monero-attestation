@@ -66,6 +66,8 @@ pub struct Inclusion {
 pub trait ChainView {
     /// Check `proof` places `tx_hash` in a main-chain block and say where.
     fn verify_inclusion(&self, tx_hash: &Hash, proof: &InclusionProof) -> Result<Inclusion, Error>;
+    /// Whether the block `hash` is known and on the main chain.
+    fn is_on_main_chain(&self, hash: &Hash) -> bool;
 }
 
 /// A known header.
@@ -283,5 +285,9 @@ impl ChainView for HeaderChain {
             timestamp: entry.timestamp,
             confirmations: self.tip().height - entry.height + 1,
         })
+    }
+
+    fn is_on_main_chain(&self, hash: &Hash) -> bool {
+        self.entries.get(hash).is_some_and(|e| self.on_main(e))
     }
 }
