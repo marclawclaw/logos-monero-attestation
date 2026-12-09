@@ -192,7 +192,7 @@ fn torsioned_or_invalid_address_is_rejected() {
 }
 
 #[test]
-fn timelocked_and_trailing_bytes_are_rejected() {
+fn timelocks_are_flagged_and_trailing_bytes_rejected() {
     let mut rng = rng();
     let alice = SimWallet::random(&mut rng);
     let tx = SimTxBuilder::new()
@@ -201,7 +201,7 @@ fn timelocked_and_trailing_bytes_are_rejected() {
         .pay(alice.address(), 100)
         .unlock_time(10_000_000)
         .build(&mut rng);
-    assert_eq!(tx.evidence.parse(), Err(Error::Timelocked));
+    assert!(tx.evidence.parse().unwrap().timelocked);
 
     let mut tx = SimTxBuilder::new()
         .spend(random_key_image(&mut rng))

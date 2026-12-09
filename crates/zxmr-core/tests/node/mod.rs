@@ -235,6 +235,12 @@ impl Wallet {
         (tx_hash, hex::decode(key).unwrap())
     }
 
+    /// The wallet RPC's `sign` of `data` with the main address's spend key.
+    pub fn sign(&self, data: &str) -> String {
+        let r = self.rpc("sign", json!({"data": data, "signature_type": "spend"}));
+        r["signature"].as_str().unwrap().to_owned()
+    }
+
     /// A new subaddress of account 0.
     pub fn subaddress(&self) -> String {
         self.rpc("create_address", json!({"account_index": 0}))["address"].as_str().unwrap().to_owned()
