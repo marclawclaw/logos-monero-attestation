@@ -1,10 +1,16 @@
 //! Light-client rules on synthetic chains.
 
+use std::collections::BTreeMap;
+
 use monero_oxide::block::BlockHeader;
 use zxmr_monero::{
-    chain::{seed_height, ChainView, CheckpointEntry, HeaderChain, PowVerifier},
+    chain::{
+        seed_height, tags, ChainHead, ChainView, CheckpointEntry, HeaderChain, PowVerifier, KEEP_HEADERS,
+        MAX_FORK_DEPTH, SEEDHASH_EPOCH_BLOCKS,
+    },
     merkle,
     sim::{SimChain, UncheckedPow, SIM_BLOCK_TIME},
+    store::{run_loading, Partial, StoredKey},
     Error, Hash,
 };
 
@@ -69,8 +75,9 @@ fn header_rules() {
     // Unknown parent.
     let (h, root) = header([9; 32], tip.timestamp + 1, 16, 4);
     assert_eq!(sim.chain.submit_header(&h, &root, 1, &UncheckedPow), Err(Error::UnknownParent));
-    // A fork from deep in the checkpoint lacks the history to compute its difficulty.
-    let deep = *sim.chain.main_hash(sim.chain.tip().height - 700).unwrap();
+    // A fork from deeper than MAX_FORK_DEPTH lacks the history to compute its difficulty.
+    sim.mine_empty(MAX_FORK_DEPTH as u64 + 1);
+    let deep = *sim.chain.main_hash(sim.chain.tip().height - MAX_FORK_DEPTH as u64 - 1).unwrap();
     let (h, root) = header(deep, tip.timestamp, 16, 5);
     assert_eq!(sim.chain.submit_header(&h, &root, 1, &UncheckedPow), Err(Error::InsufficientHistory));
     // Trailing bytes after the header.
@@ -123,11 +130,15 @@ fn a_fork_uses_its_own_seed_block() {
     let mut sim = SimChain::new();
     let epoch = 3_002_368u64; // 1466 * 2048
     assert_eq!(epoch % 2048, 0);
-    while sim.chain.tip().height < epoch + 200 {
+    // Main goes just far enough past the switch: the fork starts 134 blocks
+    // below its tip, within MAX_FORK_DEPTH.
+    while sim.chain.tip().height < epoch + 66 {
         sim.mine(&[]);
     }
     let main_seed = *sim.chain.main_hash(epoch).unwrap();
-    let old_seed = *sim.chain.main_hash(epoch - 2048).unwrap();
+    // The previous seed block is in the checkpoint, below the height index.
+    assert_eq!(sim.chain.main_hash(epoch - 2048), None);
+    let old_seed = SimChain::checkpoint_hash(epoch - 2048);
 
     // A lighter fork from before the seed block, which never becomes main.
     let mut tip = *sim.chain.main_hash(epoch - 68).unwrap();
@@ -169,4 +180,104 @@ fn checkpoints_are_validated() {
     let mut flat = entries;
     flat[10].cumulative_difficulty = flat[9].cumulative_difficulty;
     assert_eq!(HeaderChain::from_checkpoint(&flat, &[]).err(), Some(Error::BadCheckpoint));
+}
+
+/// The light client as a program keeps it: the head, and each record under
+/// its stored key.
+struct Stored {
+    head: ChainHead,
+    records: BTreeMap<StoredKey, Vec<u8>>,
+}
+
+impl Stored {
+    fn of(chain: &HeaderChain) -> Self {
+        Stored { head: chain.head(), records: chain.records().into_iter().map(|(k, v)| (k, v.unwrap())).collect() }
+    }
+
+    /// Submit as a program would, on only the records the header needs, and
+    /// store the changes.
+    fn submit(&mut self, (header, root, count): &(Vec<u8>, Hash, u64)) -> Result<Hash, Error> {
+        let records = &self.records;
+        let head = self.head;
+        let (out, chain, used) = run_loading(
+            || HeaderChain::partial(head),
+            |k| Ok::<_, ()>(records.get(k).cloned()),
+            |c| c.submit_header(header, root, *count, &UncheckedPow),
+        )
+        .unwrap();
+        // A program given exactly those records runs strictly to the same end.
+        let mut strict = HeaderChain::partial(head);
+        for (k, v) in &used {
+            strict.load(k, v.as_deref()).unwrap();
+        }
+        strict.make_strict();
+        assert_eq!(strict.submit_header(header, root, *count, &UncheckedPow), out);
+        let mut changes = Vec::new();
+        chain.changes(&mut changes);
+        for (k, v) in changes {
+            assert!(used.iter().any(|(u, _)| *u == k), "changed a record it was not given");
+            match v {
+                Some(v) => self.records.insert(k, v),
+                None => self.records.remove(&k),
+            };
+        }
+        self.head = chain.head();
+        out
+    }
+}
+
+/// Anyone may submit headers; competing branches settle on the heavier, back
+/// and forth; and a program holding one record per account, given only the
+/// records each header needs, keeps the same chain.
+#[test]
+fn competing_branches_settle_on_the_heaviest_with_only_the_records_needed() {
+    let mut sim = SimChain::new();
+    let mut stored = Stored::of(&sim.chain);
+    let mine_on = |sim: &mut SimChain, stored: &mut Stored, parent: Hash| {
+        let hash = sim.mine_on(parent, &[]);
+        assert_eq!(stored.submit(&sim.submission(&hash)), Ok(hash));
+        assert_eq!(stored.head, sim.chain.head());
+        hash
+    };
+    let mut a = sim.chain.tip().hash;
+    for _ in 0..5 {
+        a = mine_on(&mut sim, &mut stored, a);
+    }
+    // Branch B from three below A's tip: it overtakes A at four blocks.
+    let mut b = *sim.chain.main_hash(sim.chain.tip().height - 3).unwrap();
+    for i in 0..5 {
+        b = mine_on(&mut sim, &mut stored, b);
+        assert_eq!(sim.chain.tip().hash, if i < 3 { a } else { b });
+    }
+    // A grows back past B: its displaced blocks kept their windows.
+    for _ in 0..3 {
+        a = mine_on(&mut sim, &mut stored, a);
+    }
+    assert_eq!(sim.chain.tip().hash, a);
+    // Resubmitting a known header changes nothing.
+    assert_eq!(stored.submit(&sim.submission(&b)), Ok(b));
+    assert_eq!(stored.records, Stored::of(&sim.chain).records);
+}
+
+/// The height index and the header entries keep `KEEP_HEADERS` blocks; seed
+/// blocks below are kept apart, so the chain goes on.
+#[test]
+fn old_headers_are_pruned() {
+    let mut sim = SimChain::new();
+    let start = sim.chain.tip().height;
+    sim.mine_empty(KEEP_HEADERS + 2100);
+    let tip = sim.chain.tip().height;
+    let base = sim.chain.head().base;
+    assert_eq!(base, tip - KEEP_HEADERS + 1);
+    assert_eq!(sim.chain.main_hash(base - 1), None);
+    assert!(sim.chain.main_hash(base).is_some());
+    let records = sim.chain.records();
+    let entries = records.iter().filter(|(k, _)| k[0] == tags::ENTRY).count() as u64;
+    let main = records.iter().filter(|(k, _)| k[0] == tags::MAIN).count() as u64;
+    assert_eq!((entries, main), (KEEP_HEADERS, KEEP_HEADERS));
+    // Seed blocks of the pruned range moved to the seed table.
+    let pruned_epoch = (start / SEEDHASH_EPOCH_BLOCKS + 1) * SEEDHASH_EPOCH_BLOCKS;
+    assert!(pruned_epoch < base);
+    assert!(records.iter().any(|(k, _)| k[0] == tags::SEED && k[1..] == pruned_epoch.to_le_bytes()));
+    sim.mine(&[]);
 }

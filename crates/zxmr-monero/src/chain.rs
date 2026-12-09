@@ -9,12 +9,22 @@
 //! * its difficulty is recomputed from the previous 735 blocks; and
 //! * its RandomX hash meets that difficulty (checked by a [`PowVerifier`]).
 //!
-//! The heaviest chain (by cumulative difficulty) is the main chain; a heavier
-//! fork reorganises it. Transaction validity and the miner transaction are not
-//! checked, so the client assumes an honest majority of hash power, and the
-//! future-timestamp limit is not checked because there is no trusted clock.
+//! Anyone may submit headers. The heaviest chain (by cumulative difficulty) is
+//! the main chain; a heavier fork reorganises it, so competing headers settle
+//! as soon as one branch outweighs the other. Transaction validity and the
+//! miner transaction are not checked, so the client assumes an honest majority
+//! of hash power, and the future-timestamp limit is not checked because there
+//! is no trusted clock. Without a proof-of-work check, "heaviest" means
+//! nothing: anyone can forge a heavier chain.
+//!
+//! The state is kept in [`Table`]s so that a program can load only the
+//! records a header needs (see [`crate::store`]): the tip lives in the small
+//! [`ChainHead`], each header is a small entry, the main chain is an index from
+//! height to hash, and the difficulty history needed to check the next block is
+//! one [`Window`] for the main chain plus one per block off it. The index and
+//! the entries are pruned [`KEEP_HEADERS`] below the tip.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
@@ -22,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     block::{hash_block, InclusionProof},
     difficulty::{next_difficulty, DIFFICULTY_BLOCKS_COUNT},
+    store::{Misses, Partial, StoreError, StoredChange, Table},
     Error, Hash,
 };
 
@@ -33,6 +44,15 @@ pub const SEEDHASH_EPOCH_BLOCKS: u64 = 2048;
 pub const SEEDHASH_EPOCH_LAG: u64 = 64;
 /// Blocks in the timestamp median window.
 pub const TIMESTAMP_CHECK_WINDOW: usize = 60;
+/// Main-chain blocks kept in the height index (with their entries), about 30
+/// days: evidence about an older block is refused as unknown.
+pub const KEEP_HEADERS: u64 = 21_600;
+/// How deep below the main tip a fork may start. The main chain keeps
+/// [`DIFFICULTY_BLOCKS_COUNT`] plus this many blocks of difficulty history, so
+/// the difficulty of a fork from up to this depth can be computed. Monero's
+/// deepest reorganisation so far was 18 blocks.
+pub const MAX_FORK_DEPTH: usize = 160;
+const MAIN_WINDOW: usize = DIFFICULTY_BLOCKS_COUNT + MAX_FORK_DEPTH;
 
 /// The height of the block whose hash seeds RandomX at `height` (`rx_seedheight`).
 pub fn seed_height(height: u64) -> u64 {
@@ -75,7 +95,7 @@ pub trait ChainView {
 pub struct HeaderEntry {
     /// The block hash.
     pub hash: Hash,
-    /// The parent's hash (zero for the first checkpoint block).
+    /// The parent's hash.
     pub prev: Hash,
     /// The height.
     pub height: u64,
@@ -98,106 +118,268 @@ pub struct CheckpointEntry {
     pub cumulative_difficulty: u128,
 }
 
-/// The light client's state.
+/// The difficulty history up to a block: what its child needs to compute its
+/// difficulty and check its timestamp.
+#[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct Window {
+    /// Timestamps, oldest first.
+    pub timestamps: Vec<u64>,
+    /// Each block's own difficulty, oldest first. The oldest's is not needed
+    /// and may be 0.
+    pub difficulties: Vec<u64>,
+    /// The newest block's cumulative difficulty.
+    pub cumulative: u128,
+}
+
+impl Window {
+    fn from_checkpoint(checkpoint: &[CheckpointEntry]) -> Result<Self, Error> {
+        let mut w = Window::default();
+        let mut prev: Option<u128> = None;
+        for c in checkpoint {
+            let d = match prev {
+                Some(p) => u64::try_from(c.cumulative_difficulty - p).map_err(|_| Error::DifficultyOverflow)?,
+                None => 0,
+            };
+            w.timestamps.push(c.timestamp);
+            w.difficulties.push(d);
+            prev = Some(c.cumulative_difficulty);
+        }
+        w.cumulative = prev.ok_or(Error::BadCheckpoint)?;
+        Ok(w)
+    }
+
+    /// Blocks in the window.
+    pub fn len(&self) -> usize {
+        self.timestamps.len()
+    }
+
+    /// Whether the window is empty.
+    pub fn is_empty(&self) -> bool {
+        self.timestamps.is_empty()
+    }
+
+    /// Cumulative difficulties, oldest first.
+    pub fn cumulative_difficulties(&self) -> Vec<u128> {
+        let mut out = alloc::vec![0u128; self.len()];
+        let mut c = self.cumulative;
+        for i in (0..self.len()).rev() {
+            out[i] = c;
+            c = c.saturating_sub(u128::from(self.difficulties[i]));
+        }
+        out
+    }
+
+    /// The last `len` blocks of the window once its `newest` newest are dropped.
+    fn ending(&self, newest: usize, len: usize) -> Option<Window> {
+        let end = self.len().checked_sub(newest)?;
+        let start = end.checked_sub(len)?;
+        let dropped: u128 = self.difficulties[end..].iter().map(|&d| u128::from(d)).sum();
+        Some(Window {
+            timestamps: self.timestamps[start..end].to_vec(),
+            difficulties: self.difficulties[start..end].to_vec(),
+            cumulative: self.cumulative - dropped,
+        })
+    }
+
+    /// Append a block, keeping at most `max` blocks.
+    fn push(&mut self, timestamp: u64, difficulty: u128, max: usize) -> Result<(), Error> {
+        self.timestamps.push(timestamp);
+        self.difficulties.push(u64::try_from(difficulty).map_err(|_| Error::DifficultyOverflow)?);
+        self.cumulative = self.cumulative.checked_add(difficulty).ok_or(Error::DifficultyOverflow)?;
+        let excess = self.len().saturating_sub(max);
+        self.timestamps.drain(..excess);
+        self.difficulties.drain(..excess);
+        Ok(())
+    }
+}
+
+/// The light client's small part, always at hand: its tip, and how far down
+/// its height index reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct ChainHead {
+    /// The main chain's tip.
+    pub tip: HeaderEntry,
+    /// The lowest height in the height index. Seed blocks below it are in
+    /// the seed table.
+    pub base: u64,
+}
+
+/// Table tags of the light client's records (see [`crate::store`]).
+pub mod tags {
+    /// Header entries, by hash.
+    pub const ENTRY: u8 = 0x01;
+    /// Main-chain hashes, by height.
+    pub const MAIN: u8 = 0x02;
+    /// Difficulty windows of blocks off the main chain, by hash.
+    pub const WINDOW: u8 = 0x03;
+    /// RandomX seed hashes below the height index, by height.
+    pub const SEED: u8 = 0x04;
+    /// The main chain's difficulty window: one record, key `()`.
+    pub const MAIN_WINDOW: u8 = 0x05;
+}
+
+/// The light client's state (see the module documentation).
 #[derive(Clone, Debug, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub struct HeaderChain {
-    entries: BTreeMap<Hash, HeaderEntry>,
-    /// Main-chain hashes; `main[i]` is at height `base + i`.
-    main: Vec<Hash>,
-    base: u64,
-    /// Trusted RandomX seed hashes for seed heights below `base`.
-    seeds: BTreeMap<u64, Hash>,
+    head: ChainHead,
+    entries: Table<Hash, HeaderEntry>,
+    main: Table<u64, Hash>,
+    windows: Table<Hash, Window>,
+    seeds: Table<u64, Hash>,
+    main_window: Table<(), Window>,
 }
 
 impl HeaderChain {
     /// Start from `checkpoint`: at least [`DIFFICULTY_BLOCKS_COUNT`]
-    /// consecutive blocks, oldest first. `seeds` gives the hash of any RandomX
-    /// seed block below the checkpoint that the next headers will need.
+    /// consecutive blocks, oldest first, the last of which becomes the tip.
+    /// `seeds` gives the hash of any RandomX seed block below the checkpoint
+    /// that the next headers will need; those in the checkpoint are taken from
+    /// it.
     pub fn from_checkpoint(checkpoint: &[CheckpointEntry], seeds: &[(u64, Hash)]) -> Result<Self, Error> {
         if checkpoint.len() < DIFFICULTY_BLOCKS_COUNT {
             return Err(Error::BadCheckpoint);
         }
-        let base = checkpoint[0].height;
-        let mut entries = BTreeMap::new();
-        let mut main = Vec::with_capacity(checkpoint.len());
-        let mut prev = [0u8; 32];
+        let first = checkpoint[0].height;
         for (i, c) in checkpoint.iter().enumerate() {
-            if c.height != base + i as u64
+            if c.height != first + i as u64
                 || (i > 0 && c.cumulative_difficulty <= checkpoint[i - 1].cumulative_difficulty)
             {
                 return Err(Error::BadCheckpoint);
             }
-            entries.insert(
-                c.hash,
-                HeaderEntry {
-                    hash: c.hash,
-                    prev,
-                    height: c.height,
-                    timestamp: c.timestamp,
-                    cumulative_difficulty: c.cumulative_difficulty,
-                },
-            );
-            main.push(c.hash);
-            prev = c.hash;
         }
-        Ok(HeaderChain { entries, main, base, seeds: seeds.iter().copied().collect() })
+        let last = checkpoint[checkpoint.len() - 1];
+        let tip = HeaderEntry {
+            hash: last.hash,
+            prev: checkpoint[checkpoint.len() - 2].hash,
+            height: last.height,
+            timestamp: last.timestamp,
+            cumulative_difficulty: last.cumulative_difficulty,
+        };
+        let mut chain = HeaderChain {
+            head: ChainHead { tip, base: tip.height },
+            entries: Table::new(),
+            main: Table::new(),
+            windows: Table::new(),
+            seeds: Table::new(),
+            main_window: Table::new(),
+        };
+        chain.entries.insert(tip.hash, tip);
+        chain.main.insert(tip.height, tip.hash);
+        let start = checkpoint.len().saturating_sub(MAIN_WINDOW);
+        chain.main_window.insert((), Window::from_checkpoint(&checkpoint[start..])?);
+        for &(h, hash) in seeds {
+            chain.seeds.insert(h, hash);
+        }
+        for c in &checkpoint[..checkpoint.len() - 1] {
+            if c.height % SEEDHASH_EPOCH_BLOCKS == 0 {
+                chain.seeds.insert(c.height, c.hash);
+            }
+        }
+        chain.settle();
+        Ok(chain)
+    }
+
+    /// A chain holding only `head`, its records to be loaded (see
+    /// [`crate::store`]).
+    pub fn partial(head: ChainHead) -> Self {
+        HeaderChain {
+            head,
+            entries: Table::partial(),
+            main: Table::partial(),
+            windows: Table::partial(),
+            seeds: Table::partial(),
+            main_window: Table::partial(),
+        }
+    }
+
+    /// The tip and the height index's reach.
+    pub fn head(&self) -> ChainHead {
+        self.head
+    }
+
+    /// Records the chain starts with, besides its head: written once when a
+    /// program starts from a checkpoint.
+    pub fn records(&self) -> Vec<StoredChange> {
+        let mut out = Vec::new();
+        self.entries.stored_records(tags::ENTRY, &mut out);
+        self.main.stored_records(tags::MAIN, &mut out);
+        self.windows.stored_records(tags::WINDOW, &mut out);
+        self.seeds.stored_records(tags::SEED, &mut out);
+        self.main_window.stored_records(tags::MAIN_WINDOW, &mut out);
+        out
+    }
+
+    /// Forget the changes so far (see [`Table::settle`]).
+    pub fn settle(&mut self) {
+        self.entries.settle();
+        self.main.settle();
+        self.windows.settle();
+        self.seeds.settle();
+        self.main_window.settle();
     }
 
     /// The tip of the main chain.
     pub fn tip(&self) -> &HeaderEntry {
-        &self.entries[self.main.last().expect("checkpoint is not empty")]
+        &self.head.tip
     }
 
     /// A known header.
     pub fn get(&self, hash: &Hash) -> Option<&HeaderEntry> {
+        if *hash == self.head.tip.hash {
+            return Some(&self.head.tip);
+        }
         self.entries.get(hash)
     }
 
-    /// The main-chain block hash at `height`.
+    /// The main-chain block hash at `height`, if still indexed.
     pub fn main_hash(&self, height: u64) -> Option<&Hash> {
-        self.main.get(usize::try_from(height.checked_sub(self.base)?).ok()?)
+        if height == self.head.tip.height {
+            return Some(&self.head.tip.hash);
+        }
+        if height < self.head.base || height > self.head.tip.height {
+            return None;
+        }
+        self.main.get(&height)
     }
 
     fn on_main(&self, entry: &HeaderEntry) -> bool {
         self.main_hash(entry.height) == Some(&entry.hash)
     }
 
-    /// Up to `n` ancestors starting with `hash`, newest first.
-    fn ancestors(&self, hash: &Hash, n: usize) -> Vec<&HeaderEntry> {
-        let mut out = Vec::with_capacity(n);
-        let mut cur = self.entries.get(hash);
-        while let Some(e) = cur {
-            out.push(e);
-            if out.len() == n {
-                break;
-            }
-            cur = self.entries.get(&e.prev);
+    /// The difficulty window ending at `parent`.
+    fn window_for(&self, parent: &HeaderEntry) -> Result<Window, Error> {
+        if self.on_main(parent) {
+            let depth =
+                usize::try_from(self.head.tip.height - parent.height).map_err(|_| Error::InsufficientHistory)?;
+            let main = self.main_window.get(&()).ok_or(Error::InsufficientHistory)?;
+            return main.ending(depth, DIFFICULTY_BLOCKS_COUNT).ok_or(Error::InsufficientHistory);
         }
-        out
+        self.windows.get(&parent.hash).cloned().ok_or(Error::InsufficientHistory)
     }
 
     /// The seed hash for a block at `height` whose parent is `parent`.
     fn seed_for(&self, height: u64, parent: &HeaderEntry) -> Result<Hash, Error> {
         let sh = seed_height(height);
-        if sh < self.base {
+        if sh < self.head.base {
             return self.seeds.get(&sh).copied().ok_or(Error::UnknownSeed);
         }
-        let mut cur = parent;
+        let mut cur = *parent;
         loop {
-            if self.on_main(cur) {
+            if self.on_main(&cur) {
                 return self.main_hash(sh).copied().ok_or(Error::UnknownSeed);
             }
             if cur.height == sh {
                 return Ok(cur.hash);
             }
-            cur = self.entries.get(&cur.prev).ok_or(Error::UnknownSeed)?;
+            cur = *self.get(&cur.prev).ok_or(Error::UnknownSeed)?;
         }
     }
 
     /// Check and add a header, given the root of its transaction tree and its
     /// transaction count (both from the block). Returns the block hash.
     ///
-    /// A header already known is accepted again without checks.
+    /// Anyone may submit a header; one already known is accepted again
+    /// without checks.
     pub fn submit_header(
         &mut self,
         header: &[u8],
@@ -206,20 +388,20 @@ impl HeaderChain {
         pow: &impl PowVerifier,
     ) -> Result<Hash, Error> {
         let hashed = hash_block(header, tx_root, tx_count)?;
-        if self.entries.contains_key(&hashed.hash) {
+        if self.get(&hashed.hash).is_some() {
             return Ok(hashed.hash);
         }
         if hashed.header.hardfork_version < RANDOMX_HARD_FORK {
             return Err(Error::UnsupportedHardFork);
         }
-        let parent = *self.entries.get(&hashed.header.previous).ok_or(Error::UnknownParent)?;
+        let parent = *self.get(&hashed.header.previous).ok_or(Error::UnknownParent)?;
         let height = parent.height + 1;
 
-        let ancestors = self.ancestors(&parent.hash, DIFFICULTY_BLOCKS_COUNT);
-        if ancestors.len() < DIFFICULTY_BLOCKS_COUNT {
+        let window = self.window_for(&parent)?;
+        if window.len() < DIFFICULTY_BLOCKS_COUNT {
             return Err(Error::InsufficientHistory);
         }
-        let mut recent: Vec<u64> = ancestors[..TIMESTAMP_CHECK_WINDOW].iter().map(|e| e.timestamp).collect();
+        let mut recent: Vec<u64> = window.timestamps[window.len() - TIMESTAMP_CHECK_WINDOW..].to_vec();
         recent.sort_unstable();
         let mid = recent.len() / 2;
         let median = if recent.len().is_multiple_of(2) {
@@ -232,9 +414,8 @@ impl HeaderChain {
             return Err(Error::TimestampTooEarly);
         }
 
-        let timestamps: Vec<u64> = ancestors.iter().rev().map(|e| e.timestamp).collect();
-        let cumulative: Vec<u128> = ancestors.iter().rev().map(|e| e.cumulative_difficulty).collect();
-        let difficulty = next_difficulty(&timestamps, &cumulative).ok_or(Error::DifficultyOverflow)?;
+        let difficulty =
+            next_difficulty(&window.timestamps, &window.cumulative_difficulties()).ok_or(Error::DifficultyOverflow)?;
 
         let seed = self.seed_for(height, &parent)?;
         if !pow.verify(&seed, &hashed.pow_blob, difficulty) {
@@ -252,31 +433,121 @@ impl HeaderChain {
                 .ok_or(Error::DifficultyOverflow)?,
         };
         self.entries.insert(entry.hash, entry);
-        if entry.cumulative_difficulty > self.tip().cumulative_difficulty {
-            self.reorganise_to(entry);
+        if parent.hash == self.head.tip.hash {
+            // The common case: the main chain grows.
+            let mut main = self.main_window.get(&()).cloned().ok_or(Error::InsufficientHistory)?;
+            main.push(entry.timestamp, difficulty, MAIN_WINDOW)?;
+            self.main_window.insert((), main);
+            self.main.insert(height, entry.hash);
+            self.set_tip(entry);
+        } else if entry.cumulative_difficulty > self.head.tip.cumulative_difficulty {
+            self.reorganise_to(entry)?;
+        } else {
+            let mut child = window;
+            child.push(entry.timestamp, difficulty, DIFFICULTY_BLOCKS_COUNT)?;
+            self.windows.insert(entry.hash, child);
         }
         Ok(entry.hash)
     }
 
-    /// Make `tip` the main chain's tip.
-    fn reorganise_to(&mut self, tip: HeaderEntry) {
+    /// Make `tip`, off the main chain, its tip. The blocks it displaces get
+    /// windows of their own, so their branch can still grow back.
+    fn reorganise_to(&mut self, tip: HeaderEntry) -> Result<(), Error> {
         let mut branch = Vec::new();
         let mut cur = tip;
         while !self.on_main(&cur) {
-            branch.push(cur.hash);
-            cur = self.entries[&cur.prev];
+            branch.push(cur);
+            cur = *self.get(&cur.prev).ok_or(Error::UnknownParent)?;
         }
-        let keep = usize::try_from(cur.height - self.base).expect("height fits") + 1;
-        self.main.truncate(keep);
-        self.main.extend(branch.into_iter().rev());
+        let fork = cur;
+        let old_tip = self.head.tip;
+        let depth = usize::try_from(old_tip.height - fork.height).map_err(|_| Error::InsufficientHistory)?;
+        let old = self.main_window.get(&()).cloned().ok_or(Error::InsufficientHistory)?;
+        // Windows for the displaced blocks, from the main window.
+        for (k, height) in (fork.height + 1..=old_tip.height).enumerate() {
+            let hash = *self.main_hash(height).ok_or(Error::UnknownParent)?;
+            if let Some(w) = old.ending(depth - k - 1, DIFFICULTY_BLOCKS_COUNT) {
+                self.windows.insert(hash, w);
+            }
+        }
+        // The new main window: the old one up to the fork, then the branch.
+        let mut main = old.ending(depth, old.len() - depth).ok_or(Error::InsufficientHistory)?;
+        let mut parent_cumulative = fork.cumulative_difficulty;
+        for e in branch.iter().rev() {
+            main.push(e.timestamp, e.cumulative_difficulty - parent_cumulative, MAIN_WINDOW)?;
+            parent_cumulative = e.cumulative_difficulty;
+            self.main.insert(e.height, e.hash);
+            if e.hash != tip.hash {
+                self.windows.remove(&e.hash);
+            }
+        }
+        self.main_window.insert((), main);
+        for height in tip.height + 1..=old_tip.height {
+            self.main.remove(&height);
+        }
+        self.set_tip(tip);
+        Ok(())
+    }
+
+    /// Move the tip to `tip`, pruning the height index below the kept range.
+    fn set_tip(&mut self, tip: HeaderEntry) {
+        self.head.tip = tip;
+        let keep_from = tip.height.saturating_sub(KEEP_HEADERS - 1);
+        for height in self.head.base..keep_from {
+            if let Some(hash) = self.main.remove(&height) {
+                if height % SEEDHASH_EPOCH_BLOCKS == 0 {
+                    self.seeds.insert(height, hash);
+                }
+                self.entries.remove(&hash);
+            }
+        }
+        self.head.base = self.head.base.max(keep_from);
+    }
+}
+
+impl Partial for HeaderChain {
+    fn load(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), StoreError> {
+        let (tag, k) = key.split_first().ok_or(StoreError::Malformed)?;
+        match *tag {
+            tags::ENTRY => self.entries.load_stored(k, value),
+            tags::MAIN => self.main.load_stored(k, value),
+            tags::WINDOW => self.windows.load_stored(k, value),
+            tags::SEED => self.seeds.load_stored(k, value),
+            tags::MAIN_WINDOW => self.main_window.load_stored(k, value),
+            _ => Err(StoreError::UnknownTag),
+        }
+    }
+
+    fn misses(&self, out: &mut Misses) {
+        self.entries.stored_misses(tags::ENTRY, out);
+        self.main.stored_misses(tags::MAIN, out);
+        self.windows.stored_misses(tags::WINDOW, out);
+        self.seeds.stored_misses(tags::SEED, out);
+        self.main_window.stored_misses(tags::MAIN_WINDOW, out);
+    }
+
+    fn make_strict(&mut self) {
+        self.entries.make_strict(tags::ENTRY);
+        self.main.make_strict(tags::MAIN);
+        self.windows.make_strict(tags::WINDOW);
+        self.seeds.make_strict(tags::SEED);
+        self.main_window.make_strict(tags::MAIN_WINDOW);
+    }
+
+    fn changes(&self, out: &mut Vec<StoredChange>) {
+        self.entries.stored_changes(tags::ENTRY, out);
+        self.main.stored_changes(tags::MAIN, out);
+        self.windows.stored_changes(tags::WINDOW, out);
+        self.seeds.stored_changes(tags::SEED, out);
+        self.main_window.stored_changes(tags::MAIN_WINDOW, out);
     }
 }
 
 impl ChainView for HeaderChain {
     fn verify_inclusion(&self, tx_hash: &Hash, proof: &InclusionProof) -> Result<Inclusion, Error> {
         let block = proof.block(tx_hash)?;
-        let entry = self.entries.get(&block.hash).ok_or(Error::UnknownBlock)?;
-        if !self.on_main(entry) {
+        let entry = *self.get(&block.hash).ok_or(Error::UnknownBlock)?;
+        if !self.on_main(&entry) {
             return Err(Error::NotInMainChain);
         }
         Ok(Inclusion {
@@ -288,6 +559,6 @@ impl ChainView for HeaderChain {
     }
 
     fn is_on_main_chain(&self, hash: &Hash) -> bool {
-        self.entries.get(hash).is_some_and(|e| self.on_main(e))
+        self.get(hash).copied().is_some_and(|e| self.on_main(&e))
     }
 }

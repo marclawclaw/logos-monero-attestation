@@ -337,6 +337,12 @@ impl Default for SimChain {
 pub const SIM_BLOCK_TIME: u64 = 120;
 
 impl SimChain {
+    /// The hash [`SimChain::new`] gives its checkpoint block at `height` (and
+    /// seed blocks below it).
+    pub fn checkpoint_hash(height: u64) -> Hash {
+        keccak256(height.to_le_bytes())
+    }
+
     /// A chain checkpointed at height 3,000,000 with 735 blocks of difficulty 1000.
     pub fn new() -> Self {
         let base = 3_000_000u64;
@@ -403,6 +409,13 @@ impl SimChain {
         }
         self.blocks.insert(hash, (header, leaves));
         Ok(hash)
+    }
+
+    /// What submits the block `hash` mined here: its header, transaction
+    /// root and transaction count.
+    pub fn submission(&self, hash: &Hash) -> (Vec<u8>, Hash, u64) {
+        let (header, leaves) = &self.blocks[hash];
+        (header.clone(), merkle::root(leaves).expect("not empty"), leaves.len() as u64)
     }
 
     /// The inclusion proof for `tx_hash` in the block it was last mined in.
