@@ -21,8 +21,16 @@
 //! records a header needs (see [`crate::store`]): the tip lives in the small
 //! [`ChainHead`], each header is a small entry, the main chain is an index from
 //! height to hash, and the difficulty history needed to check the next block is
-//! one [`Window`] for the main chain plus one per block off it. The index and
-//! the entries are pruned [`KEEP_HEADERS`] below the tip.
+//! one [`Window`] for the main chain plus a [`Branch`] per block off it. The
+//! index and the main chain's entries are pruned [`KEEP_HEADERS`] below the
+//! tip.
+//!
+//! A fork may start at most [`ChainHead::max_fork_depth`] blocks below the
+//! main tip, a bound fixed when the client starts. Once a fork's starting
+//! point falls deeper, its blocks can no longer be extended or become the main
+//! chain, and anyone may delete them with [`HeaderChain::prune_fork`]. Without
+//! a proof-of-work check this bounds what fake forks can cost only in time:
+//! they stay until pruned.
 
 use alloc::vec::Vec;
 
@@ -47,12 +55,9 @@ pub const TIMESTAMP_CHECK_WINDOW: usize = 60;
 /// Main-chain blocks kept in the height index (with their entries), about 30
 /// days: evidence about an older block is refused as unknown.
 pub const KEEP_HEADERS: u64 = 21_600;
-/// How deep below the main tip a fork may start. The main chain keeps
-/// [`DIFFICULTY_BLOCKS_COUNT`] plus this many blocks of difficulty history, so
-/// the difficulty of a fork from up to this depth can be computed. Monero's
-/// deepest reorganisation so far was 18 blocks.
-pub const MAX_FORK_DEPTH: usize = 160;
-const MAIN_WINDOW: usize = DIFFICULTY_BLOCKS_COUNT + MAX_FORK_DEPTH;
+/// The default for [`ChainHead::max_fork_depth`]. Monero's deepest
+/// reorganisation so far was 18 blocks.
+pub const DEFAULT_MAX_FORK_DEPTH: u64 = 50;
 
 /// The height of the block whose hash seeds RandomX at `height` (`rx_seedheight`).
 pub fn seed_height(height: u64) -> u64 {
@@ -193,8 +198,21 @@ impl Window {
     }
 }
 
-/// The light client's small part, always at hand: its tip, and how far down
-/// its height index reaches.
+/// A block off the main chain: the difficulty history its child needs, and
+/// the main-chain height its branch starts from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct Branch {
+    /// The height of the main-chain block the branch grew from, when it was
+    /// recorded. A later reorganisation can move the true fork point lower,
+    /// never higher, so this errs towards keeping a branch.
+    pub fork_height: u64,
+    /// The difficulty history up to this block; empty if it was not known
+    /// (the branch cannot then grow).
+    pub window: Window,
+}
+
+/// The light client's small part, always at hand: its tip, how far down its
+/// height index reaches, and its fork bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub struct ChainHead {
     /// The main chain's tip.
@@ -202,6 +220,11 @@ pub struct ChainHead {
     /// The lowest height in the height index. Seed blocks below it are in
     /// the seed table.
     pub base: u64,
+    /// How far below the main tip a fork may start, fixed when the client
+    /// starts. The main chain keeps [`DIFFICULTY_BLOCKS_COUNT`] plus this many
+    /// blocks of difficulty history, so a fork from up to this depth can be
+    /// checked; a fork from deeper is refused, and its blocks may be pruned.
+    pub max_fork_depth: u64,
 }
 
 /// Table tags of the light client's records (see [`crate::store`]).
@@ -210,7 +233,7 @@ pub mod tags {
     pub const ENTRY: u8 = 0x01;
     /// Main-chain hashes, by height.
     pub const MAIN: u8 = 0x02;
-    /// Difficulty windows of blocks off the main chain, by hash.
+    /// [`super::Branch`] records of blocks off the main chain, by hash.
     pub const WINDOW: u8 = 0x03;
     /// RandomX seed hashes below the height index, by height.
     pub const SEED: u8 = 0x04;
@@ -224,7 +247,7 @@ pub struct HeaderChain {
     head: ChainHead,
     entries: Table<Hash, HeaderEntry>,
     main: Table<u64, Hash>,
-    windows: Table<Hash, Window>,
+    windows: Table<Hash, Branch>,
     seeds: Table<u64, Hash>,
     main_window: Table<(), Window>,
 }
@@ -234,9 +257,20 @@ impl HeaderChain {
     /// consecutive blocks, oldest first, the last of which becomes the tip.
     /// `seeds` gives the hash of any RandomX seed block below the checkpoint
     /// that the next headers will need; those in the checkpoint are taken from
-    /// it.
+    /// it. Forks may start up to [`DEFAULT_MAX_FORK_DEPTH`] blocks deep.
     pub fn from_checkpoint(checkpoint: &[CheckpointEntry], seeds: &[(u64, Hash)]) -> Result<Self, Error> {
-        if checkpoint.len() < DIFFICULTY_BLOCKS_COUNT {
+        Self::from_checkpoint_with(checkpoint, seeds, DEFAULT_MAX_FORK_DEPTH)
+    }
+
+    /// [`HeaderChain::from_checkpoint`] with forks allowed to start up to
+    /// `max_fork_depth` blocks below the tip (less than [`KEEP_HEADERS`]).
+    /// The bound cannot change afterwards.
+    pub fn from_checkpoint_with(
+        checkpoint: &[CheckpointEntry],
+        seeds: &[(u64, Hash)],
+        max_fork_depth: u64,
+    ) -> Result<Self, Error> {
+        if checkpoint.len() < DIFFICULTY_BLOCKS_COUNT || max_fork_depth >= KEEP_HEADERS {
             return Err(Error::BadCheckpoint);
         }
         let first = checkpoint[0].height;
@@ -256,7 +290,7 @@ impl HeaderChain {
             cumulative_difficulty: last.cumulative_difficulty,
         };
         let mut chain = HeaderChain {
-            head: ChainHead { tip, base: tip.height },
+            head: ChainHead { tip, base: tip.height, max_fork_depth },
             entries: Table::new(),
             main: Table::new(),
             windows: Table::new(),
@@ -265,7 +299,7 @@ impl HeaderChain {
         };
         chain.entries.insert(tip.hash, tip);
         chain.main.insert(tip.height, tip.hash);
-        let start = checkpoint.len().saturating_sub(MAIN_WINDOW);
+        let start = checkpoint.len().saturating_sub(chain.main_window_len());
         chain.main_window.insert((), Window::from_checkpoint(&checkpoint[start..])?);
         for &(h, hash) in seeds {
             chain.seeds.insert(h, hash);
@@ -346,6 +380,25 @@ impl HeaderChain {
         self.main_hash(entry.height) == Some(&entry.hash)
     }
 
+    /// Blocks of difficulty history the main chain keeps.
+    fn main_window_len(&self) -> usize {
+        DIFFICULTY_BLOCKS_COUNT + self.head.max_fork_depth as usize
+    }
+
+    /// The height a branch through `parent` starts from: `parent`'s own if
+    /// it is on the main chain.
+    fn fork_height_of(&self, parent: &HeaderEntry) -> Result<u64, Error> {
+        if self.on_main(parent) {
+            return Ok(parent.height);
+        }
+        self.windows.get(&parent.hash).map(|b| b.fork_height).ok_or(Error::InsufficientHistory)
+    }
+
+    /// Whether a branch from `fork_height` starts too deep to be kept.
+    fn too_deep(&self, fork_height: u64) -> bool {
+        self.head.tip.height.saturating_sub(fork_height) > self.head.max_fork_depth
+    }
+
     /// The difficulty window ending at `parent`.
     fn window_for(&self, parent: &HeaderEntry) -> Result<Window, Error> {
         if self.on_main(parent) {
@@ -354,7 +407,7 @@ impl HeaderChain {
             let main = self.main_window.get(&()).ok_or(Error::InsufficientHistory)?;
             return main.ending(depth, DIFFICULTY_BLOCKS_COUNT).ok_or(Error::InsufficientHistory);
         }
-        self.windows.get(&parent.hash).cloned().ok_or(Error::InsufficientHistory)
+        self.windows.get(&parent.hash).map(|b| b.window.clone()).ok_or(Error::InsufficientHistory)
     }
 
     /// The seed hash for a block at `height` whose parent is `parent`.
@@ -396,6 +449,10 @@ impl HeaderChain {
         }
         let parent = *self.get(&hashed.header.previous).ok_or(Error::UnknownParent)?;
         let height = parent.height + 1;
+        let fork_height = self.fork_height_of(&parent)?;
+        if self.too_deep(fork_height) {
+            return Err(Error::ForkTooDeep);
+        }
 
         let window = self.window_for(&parent)?;
         if window.len() < DIFFICULTY_BLOCKS_COUNT {
@@ -436,7 +493,7 @@ impl HeaderChain {
         if parent.hash == self.head.tip.hash {
             // The common case: the main chain grows.
             let mut main = self.main_window.get(&()).cloned().ok_or(Error::InsufficientHistory)?;
-            main.push(entry.timestamp, difficulty, MAIN_WINDOW)?;
+            main.push(entry.timestamp, difficulty, self.main_window_len())?;
             self.main_window.insert((), main);
             self.main.insert(height, entry.hash);
             self.set_tip(entry);
@@ -445,7 +502,7 @@ impl HeaderChain {
         } else {
             let mut child = window;
             child.push(entry.timestamp, difficulty, DIFFICULTY_BLOCKS_COUNT)?;
-            self.windows.insert(entry.hash, child);
+            self.windows.insert(entry.hash, Branch { fork_height, window: child });
         }
         Ok(entry.hash)
     }
@@ -466,15 +523,14 @@ impl HeaderChain {
         // Windows for the displaced blocks, from the main window.
         for (k, height) in (fork.height + 1..=old_tip.height).enumerate() {
             let hash = *self.main_hash(height).ok_or(Error::UnknownParent)?;
-            if let Some(w) = old.ending(depth - k - 1, DIFFICULTY_BLOCKS_COUNT) {
-                self.windows.insert(hash, w);
-            }
+            let window = old.ending(depth - k - 1, DIFFICULTY_BLOCKS_COUNT).unwrap_or_default();
+            self.windows.insert(hash, Branch { fork_height: fork.height, window });
         }
         // The new main window: the old one up to the fork, then the branch.
         let mut main = old.ending(depth, old.len() - depth).ok_or(Error::InsufficientHistory)?;
         let mut parent_cumulative = fork.cumulative_difficulty;
         for e in branch.iter().rev() {
-            main.push(e.timestamp, e.cumulative_difficulty - parent_cumulative, MAIN_WINDOW)?;
+            main.push(e.timestamp, e.cumulative_difficulty - parent_cumulative, self.main_window_len())?;
             parent_cumulative = e.cumulative_difficulty;
             self.main.insert(e.height, e.hash);
             if e.hash != tip.hash {
@@ -487,6 +543,33 @@ impl HeaderChain {
         }
         self.set_tip(tip);
         Ok(())
+    }
+
+    /// Delete the blocks `hashes` of forks that start more than
+    /// [`ChainHead::max_fork_depth`] blocks below the main tip: their entries
+    /// and branch records. Anyone may call it. A hash already gone is
+    /// skipped; any other that is on the main chain, or on a branch still
+    /// within the bound, refuses the whole call. Returns how many blocks
+    /// were deleted.
+    ///
+    /// Nothing else needs these blocks: evidence must be in the main chain,
+    /// and a block that is gone counts as off it.
+    pub fn prune_fork(&mut self, hashes: &[Hash]) -> Result<u64, Error> {
+        let mut pruned = 0;
+        for hash in hashes {
+            let entry = self.get(hash).copied();
+            let branch = self.windows.get(hash).map(|b| b.fork_height);
+            match (entry, branch) {
+                (None, None) => continue,
+                (Some(e), _) if self.on_main(&e) => return Err(Error::NotPrunable),
+                (_, Some(fork_height)) if self.too_deep(fork_height) => {}
+                _ => return Err(Error::NotPrunable),
+            }
+            self.entries.remove(hash);
+            self.windows.remove(hash);
+            pruned += 1;
+        }
+        Ok(pruned)
     }
 
     /// Move the tip to `tip`, pruning the height index below the kept range.

@@ -69,8 +69,15 @@ pub enum Error {
     BadProofOfWork,
     /// The RandomX seed block is not known.
     UnknownSeed,
-    /// The checkpoint is too short or its heights are not consecutive.
+    /// The checkpoint is too short or its heights are not consecutive, or
+    /// the fork bound is not below the kept history.
     BadCheckpoint,
+    /// The header's branch starts deeper below the main tip than the client
+    /// allows.
+    ForkTooDeep,
+    /// A block to prune is on the main chain, or its branch is still within
+    /// the fork bound.
+    NotPrunable,
 }
 
 impl fmt::Display for Error {

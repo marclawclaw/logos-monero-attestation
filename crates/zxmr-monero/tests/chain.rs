@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use monero_oxide::block::BlockHeader;
 use zxmr_monero::{
     chain::{
-        seed_height, tags, ChainHead, ChainView, CheckpointEntry, HeaderChain, PowVerifier, KEEP_HEADERS,
-        MAX_FORK_DEPTH, SEEDHASH_EPOCH_BLOCKS,
+        seed_height, tags, ChainHead, ChainView, CheckpointEntry, HeaderChain, PowVerifier, DEFAULT_MAX_FORK_DEPTH,
+        KEEP_HEADERS, SEEDHASH_EPOCH_BLOCKS,
     },
     merkle,
     sim::{SimChain, UncheckedPow, SIM_BLOCK_TIME},
@@ -75,11 +75,14 @@ fn header_rules() {
     // Unknown parent.
     let (h, root) = header([9; 32], tip.timestamp + 1, 16, 4);
     assert_eq!(sim.chain.submit_header(&h, &root, 1, &UncheckedPow), Err(Error::UnknownParent));
-    // A fork from deeper than MAX_FORK_DEPTH lacks the history to compute its difficulty.
-    sim.mine_empty(MAX_FORK_DEPTH as u64 + 1);
-    let deep = *sim.chain.main_hash(sim.chain.tip().height - MAX_FORK_DEPTH as u64 - 1).unwrap();
-    let (h, root) = header(deep, tip.timestamp, 16, 5);
-    assert_eq!(sim.chain.submit_header(&h, &root, 1, &UncheckedPow), Err(Error::InsufficientHistory));
+    // A fork from deeper than the bound is refused; one from the bound is not.
+    sim.mine_empty(DEFAULT_MAX_FORK_DEPTH + 1);
+    let deep = *sim.chain.main_hash(sim.chain.tip().height - DEFAULT_MAX_FORK_DEPTH - 1).unwrap();
+    let (h, root) = header(deep, tip.timestamp + 1, 16, 5);
+    assert_eq!(sim.chain.submit_header(&h, &root, 1, &UncheckedPow), Err(Error::ForkTooDeep));
+    let at_bound = *sim.chain.main_hash(sim.chain.tip().height - DEFAULT_MAX_FORK_DEPTH).unwrap();
+    let (h, root) = header(at_bound, sim.chain.get(&at_bound).unwrap().timestamp + 1, 16, 8);
+    sim.chain.submit_header(&h, &root, 1, &UncheckedPow).unwrap();
     // Trailing bytes after the header.
     let (mut h, root) = header(tip.hash, tip.timestamp + 1, 16, 6);
     h.push(0);
@@ -101,7 +104,7 @@ fn resubmission_is_idempotent() {
 fn heavier_beats_longer() {
     // Branch A keeps the target spacing; branch B's blocks come one second
     // apart, so once they enter the difficulty window its blocks get harder.
-    let mut sim = SimChain::new();
+    let mut sim = SimChain::with_max_fork_depth(200);
     let fork = sim.chain.tip().hash;
     let mut a = fork;
     for _ in 0..151 {
@@ -127,11 +130,11 @@ fn seed_heights() {
 
 #[test]
 fn a_fork_uses_its_own_seed_block() {
-    let mut sim = SimChain::new();
+    let mut sim = SimChain::with_max_fork_depth(160);
     let epoch = 3_002_368u64; // 1466 * 2048
     assert_eq!(epoch % 2048, 0);
     // Main goes just far enough past the switch: the fork starts 134 blocks
-    // below its tip, within MAX_FORK_DEPTH.
+    // below its tip, within the chain's fork bound.
     while sim.chain.tip().height < epoch + 66 {
         sim.mine(&[]);
     }
@@ -180,6 +183,17 @@ fn checkpoints_are_validated() {
     let mut flat = entries;
     flat[10].cumulative_difficulty = flat[9].cumulative_difficulty;
     assert_eq!(HeaderChain::from_checkpoint(&flat, &[]).err(), Some(Error::BadCheckpoint));
+    // The fork bound must stay below the kept history.
+    let ok: Vec<CheckpointEntry> = (0..735u64)
+        .map(|i| CheckpointEntry {
+            height: 100 + i,
+            hash: [i as u8; 32],
+            timestamp: i,
+            cumulative_difficulty: u128::from(i + 1),
+        })
+        .collect();
+    assert_eq!(HeaderChain::from_checkpoint_with(&ok, &[], KEEP_HEADERS).err(), Some(Error::BadCheckpoint));
+    assert_eq!(HeaderChain::from_checkpoint_with(&ok, &[], 7).unwrap().head().max_fork_depth, 7);
 }
 
 /// The light client as a program keeps it: the head, and each record under
@@ -280,4 +294,132 @@ fn old_headers_are_pruned() {
     assert!(pruned_epoch < base);
     assert!(records.iter().any(|(k, _)| k[0] == tags::SEED && k[1..] == pruned_epoch.to_le_bytes()));
     sim.mine(&[]);
+}
+
+impl Stored {
+    /// Prune as a program would, on only the records the call needs.
+    fn prune(&mut self, blocks: &[Hash]) -> Result<u64, Error> {
+        let records = &self.records;
+        let head = self.head;
+        let (out, chain, used) = run_loading(
+            || HeaderChain::partial(head),
+            |k| Ok::<_, ()>(records.get(k).cloned()),
+            |c| c.prune_fork(blocks),
+        )
+        .unwrap();
+        let mut strict = HeaderChain::partial(head);
+        for (k, v) in &used {
+            strict.load(k, v.as_deref()).unwrap();
+        }
+        strict.make_strict();
+        assert_eq!(strict.prune_fork(blocks), out);
+        if out.is_ok() {
+            let mut changes = Vec::new();
+            chain.changes(&mut changes);
+            for (k, v) in changes {
+                assert!(used.iter().any(|(u, _)| *u == k), "changed a record it was not given");
+                match v {
+                    Some(v) => self.records.insert(k, v),
+                    None => self.records.remove(&k),
+                };
+            }
+            self.head = chain.head();
+        }
+        out
+    }
+}
+
+/// Records of a fork block: its entry and its branch record.
+fn fork_records(stored: &Stored, hash: &Hash) -> usize {
+    stored.records.keys().filter(|k| (k[0] == tags::ENTRY || k[0] == tags::WINDOW) && k[1..] == hash[..]).count()
+}
+
+/// Forks past the bound can be pruned by anyone, and only those; a fork within
+/// it can still win; pruning takes exactly the fork's records.
+#[test]
+fn deep_forks_are_pruned() {
+    let depth = 5;
+    let mut sim = SimChain::with_max_fork_depth(depth);
+    let mut stored = Stored::of(&sim.chain);
+    let mine_on = |sim: &mut SimChain, stored: &mut Stored, parent: Hash| {
+        let hash = sim.mine_on(parent, &[]);
+        assert_eq!(stored.submit(&sim.submission(&hash)), Ok(hash));
+        hash
+    };
+    // Main A and a lighter fork F of three blocks from two below A's tip.
+    let mut a = sim.chain.tip().hash;
+    for _ in 0..4 {
+        a = mine_on(&mut sim, &mut stored, a);
+    }
+    let mut f = *sim.chain.main_hash(sim.chain.tip().height - 2).unwrap();
+    let mut fork = Vec::new();
+    for _ in 0..2 {
+        f = mine_on(&mut sim, &mut stored, f);
+        fork.push(f);
+    }
+    assert_eq!(sim.chain.tip().hash, a);
+    for h in &fork {
+        assert_eq!(fork_records(&stored, h), 2);
+    }
+    // Within the bound: not prunable, nor is the main chain.
+    assert_eq!(stored.prune(&fork), Err(Error::NotPrunable));
+    assert_eq!(stored.prune(&[a]), Err(Error::NotPrunable));
+    // A grows until F starts more than `depth` below its tip.
+    let fork_height = sim.chain.get(&fork[0]).unwrap().height - 1;
+    while sim.chain.tip().height - fork_height <= depth {
+        assert!(sim.chain.tip().height - fork_height <= depth);
+        a = mine_on(&mut sim, &mut stored, a);
+    }
+    // F can no longer grow.
+    let (h, root) = header(f, sim.chain.get(&f).unwrap().timestamp + 120, 16, 4242);
+    assert_eq!(sim.chain.submit_header(&h, &root, 1, &UncheckedPow), Err(Error::ForkTooDeep));
+    assert_eq!(stored.submit(&(h, root, 1)), Err(Error::ForkTooDeep));
+    // Anyone prunes it: exactly its records go, and an already pruned hash is skipped.
+    let kept: Vec<_> = stored.records.keys().filter(|k| !fork.iter().any(|h| k[1..] == h[..])).cloned().collect();
+    assert_eq!(stored.prune(&fork[..1]), Ok(1));
+    assert_eq!(stored.prune(&fork), Ok(1));
+    for h in &fork {
+        assert_eq!(fork_records(&stored, h), 0);
+    }
+    assert_eq!(stored.records.keys().cloned().collect::<Vec<_>>(), kept);
+    // The main chain goes on.
+    mine_on(&mut sim, &mut stored, a);
+}
+
+/// A fork that wins a reorganisation within the bound is the main chain, and
+/// the blocks it displaced are prunable only once deep enough.
+#[test]
+fn reorganised_blocks_are_pruned_once_deep() {
+    let depth = 4;
+    let mut sim = SimChain::with_max_fork_depth(depth);
+    let mut stored = Stored::of(&sim.chain);
+    let mine_on = |sim: &mut SimChain, stored: &mut Stored, parent: Hash| {
+        let hash = sim.mine_on(parent, &[]);
+        assert_eq!(stored.submit(&sim.submission(&hash)), Ok(hash));
+        hash
+    };
+    let base = sim.chain.tip().hash;
+    let mut a = base;
+    let mut displaced = Vec::new();
+    for _ in 0..2 {
+        a = mine_on(&mut sim, &mut stored, a);
+        displaced.push(a);
+    }
+    let mut b = base;
+    for _ in 0..3 {
+        b = mine_on(&mut sim, &mut stored, b);
+    }
+    assert_eq!(sim.chain.tip().hash, b, "B wins within the bound");
+    assert_eq!(stored.prune(&displaced), Err(Error::NotPrunable));
+    assert_eq!(stored.prune(&[b]), Err(Error::NotPrunable));
+    for _ in 0..2 {
+        b = mine_on(&mut sim, &mut stored, b);
+    }
+    // B's tip is now 5 above the fork point: A's blocks are past the bound.
+    assert_eq!(stored.prune(&displaced), Ok(2));
+    assert_eq!(stored.records, {
+        let mut r = Stored::of(&sim.chain).records;
+        r.retain(|k, _| !displaced.iter().any(|h| k[1..] == h[..]));
+        r
+    });
 }
