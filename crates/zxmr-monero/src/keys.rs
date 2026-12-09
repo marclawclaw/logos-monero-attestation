@@ -12,11 +12,38 @@ use crate::{Error, Hash};
 
 /// Decode a canonically encoded Ed25519 point (torsion allowed).
 pub fn decode_point(bytes: &Hash) -> Result<EdwardsPoint, Error> {
-    let point = CompressedEdwardsY(*bytes).decompress().ok_or(Error::InvalidPoint)?;
-    if point.compress().to_bytes() != *bytes {
+    if !is_canonical_encoding(bytes) {
         return Err(Error::InvalidPoint);
     }
-    Ok(point)
+    CompressedEdwardsY(*bytes).decompress().ok_or(Error::InvalidPoint)
+}
+
+/// Whether decompressing `bytes`, if it succeeds, yields a point that
+/// compresses back to `bytes`: `y` is reduced, and the sign bit is clear when
+/// `x = 0` (`y = ±1`), as `-0` is `0`. Checked on the bytes, which costs
+/// nothing next to the field inversion a re-compression takes.
+fn is_canonical_encoding(bytes: &Hash) -> bool {
+    let sign = bytes[31] >> 7 == 1;
+    let mut y = *bytes;
+    y[31] &= 0x7f;
+    // p = 2^255 - 19: y is unreduced iff y >= p, i.e. its bytes above the
+    // lowest are all 0xff (0x7f at the top) and its lowest is at least 0xed.
+    let unreduced = y[0] >= 0xed && y[1..31].iter().all(|&b| b == 0xff) && y[31] == 0x7f;
+    if unreduced {
+        return false;
+    }
+    if sign {
+        // x = 0 exactly when y = 1 or y = p - 1.
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        let mut minus_one = [0xffu8; 32];
+        minus_one[0] = 0xec;
+        minus_one[31] = 0x7f;
+        if y == one || y == minus_one {
+            return false;
+        }
+    }
+    true
 }
 
 /// Decode a public key: canonical, torsion-free and not the identity.
@@ -84,6 +111,14 @@ impl Address {
         Ok((decode_public_key(&self.spend)?, decode_public_key(&self.view)?))
     }
 
+    /// Both keys as points, for an address that has already passed
+    /// [`Address::decode`]: only their encodings are checked again. Skips the
+    /// torsion checks, two scalar multiplications that dominate a proof's
+    /// cost in the RISC Zero guest.
+    pub fn points(&self) -> Result<(EdwardsPoint, EdwardsPoint), Error> {
+        Ok((decode_point(&self.spend)?, decode_point(&self.view)?))
+    }
+
     /// Parse a base58 address string for `network`.
     ///
     /// Standard addresses and subaddresses are accepted; integrated and
@@ -111,6 +146,64 @@ impl Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The definition the byte check replaces: decompress, then re-compress.
+    fn by_recompression(bytes: &Hash) -> Option<EdwardsPoint> {
+        CompressedEdwardsY(*bytes).decompress().filter(|p| p.compress().to_bytes() == *bytes)
+    }
+
+    #[test]
+    fn canonical_check_matches_recompression() {
+        let mut cases: Vec<Hash> = Vec::new();
+        // Every unreduced y (p .. 2^255 - 1) and the values just below p,
+        // with either sign.
+        for low in 0xe0..=0xffu8 {
+            let mut y = [0xffu8; 32];
+            y[0] = low;
+            y[31] = 0x7f;
+            cases.push(y);
+            y[31] = 0xff;
+            cases.push(y);
+        }
+        // y = 1 and y = p - 1 (x = 0), y = 0, and their neighbours, with either sign.
+        for base in [[0u8; 32], {
+            let mut m = [0xffu8; 32];
+            m[0] = 0xec;
+            m[31] = 0x7f;
+            m
+        }] {
+            for d in 0..4u8 {
+                let mut y = base;
+                y[0] = y[0].wrapping_add(d);
+                cases.push(y);
+                y[31] |= 0x80;
+                cases.push(y);
+            }
+        }
+        // Pseudo-random bytes (an xorshift stream) and real points.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..2000 {
+            let mut b = [0u8; 32];
+            for chunk in b.chunks_mut(8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.copy_from_slice(&state.to_le_bytes());
+            }
+            cases.push(b);
+            cases.push(EdwardsPoint::mul_base(&Scalar::from_bytes_mod_order(b)).compress().to_bytes());
+        }
+        for t in curve25519_dalek::constants::EIGHT_TORSION {
+            let b = t.compress().to_bytes();
+            cases.push(b);
+            let mut flipped = b;
+            flipped[31] ^= 0x80;
+            cases.push(flipped);
+        }
+        for b in &cases {
+            assert_eq!(decode_point(b).ok(), by_recompression(b), "{b:02x?}");
+        }
+    }
 
     #[test]
     fn non_canonical_points_are_refused() {

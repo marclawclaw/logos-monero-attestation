@@ -53,7 +53,14 @@ impl MessageSignature {
 
     /// Verify that the owner of `address`'s spend key signed `message`.
     pub fn verify(&self, address: &Address, message: &[u8]) -> Result<(), Error> {
-        let public = decode_public_key(&address.spend)?;
+        decode_public_key(&address.spend)?;
+        self.verify_to_checked(address, message)
+    }
+
+    /// [`MessageSignature::verify`] for an address that has already passed
+    /// [`Address::decode`]: the spend key is not checked for torsion again.
+    pub fn verify_to_checked(&self, address: &Address, message: &[u8]) -> Result<(), Error> {
+        let (public, _) = address.points()?;
         let c = decode_scalar(&self.c)?;
         let r = decode_scalar(&self.r)?;
         let comm = EdwardsPoint::vartime_double_scalar_mul_basepoint(&c, &public, &r);

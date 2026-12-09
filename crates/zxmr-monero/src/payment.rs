@@ -116,12 +116,14 @@ pub fn commit(mask: &Scalar, amount: u64) -> EdwardsPoint {
     EdwardsPoint::mul_base(mask) + Scalar::from(amount) * generator_h()
 }
 
+/// The proof's challenge over the four statement points, given by their
+/// canonical encodings, and the two commitments.
 fn challenge(
     by_receiver: bool,
     message: &Hash,
     tx_hash: &Hash,
     index: u32,
-    points: [&EdwardsPoint; 4],
+    points: [&Hash; 4],
     commitments: [&EdwardsPoint; 2],
 ) -> Scalar {
     let mut buf = Vec::with_capacity(20 + 32 * 8 + 5);
@@ -129,7 +131,10 @@ fn challenge(
     buf.extend_from_slice(message);
     buf.extend_from_slice(tx_hash);
     write_varint(u64::from(index), &mut buf);
-    for p in points.into_iter().chain(commitments) {
+    for p in points {
+        buf.extend_from_slice(p);
+    }
+    for p in commitments {
         buf.extend_from_slice(p.compress().as_bytes());
     }
     hash_to_scalar(&buf)
@@ -173,19 +178,21 @@ impl OutputProof {
         let mut wide = zeroize::Zeroizing::new([0u8; 64]);
         rng.fill_bytes(wide.as_mut());
         let k = zeroize::Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide));
+        let tx_pubkey_bytes = tx_pubkey.compress().to_bytes();
+        let derivation_bytes = derivation.compress().to_bytes();
         let c = challenge(
             false,
             message,
             &tx.hash,
             index,
-            [&base, &view, &tx_pubkey, &derivation],
+            [&base.compress().to_bytes(), &to.view, &tx_pubkey_bytes, &derivation_bytes],
             [&(*k * base), &(*k * view)],
         );
         let s = *k - c * r;
         Ok(OutputProof {
             index,
-            tx_pubkey: tx_pubkey.compress().to_bytes(),
-            derivation: derivation.compress().to_bytes(),
+            tx_pubkey: tx_pubkey_bytes,
+            derivation: derivation_bytes,
             by_receiver: false,
             c: c.to_bytes(),
             s: s.to_bytes(),
@@ -220,18 +227,19 @@ impl OutputProof {
             let mut wide = zeroize::Zeroizing::new([0u8; 64]);
             rng.fill_bytes(wide.as_mut());
             let k = zeroize::Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide));
+            let derivation = derivation.compress().to_bytes();
             let c = challenge(
                 true,
                 message,
                 &tx.hash,
                 index,
-                [&g, &view, &tx_pubkey, &derivation],
+                [&g.compress().to_bytes(), &to.view, key, &derivation],
                 [&(*k * g), &(*k * tx_pubkey)],
             );
             let proof = OutputProof {
                 index,
                 tx_pubkey: *key,
-                derivation: derivation.compress().to_bytes(),
+                derivation,
                 by_receiver: true,
                 c: c.to_bytes(),
                 s: (*k - c * view_secret).to_bytes(),
@@ -278,12 +286,29 @@ impl OutputProof {
 /// Check that output `proof.index` of `tx` pays `to`, with a proof made for
 /// `message`, and return its amount.
 ///
-/// Checks, in order: the transaction public key is one a wallet would scan
-/// this output with; the equality proof holds; the one-time key is
-/// `Hs(8rA || i)G + B`; the view tag matches (else the recipient's wallet would
-/// skip the output); and the decrypted amount opens the output's commitment.
+/// Checks, in order: `to`'s keys are valid ([`Address::decode`]); the
+/// transaction public key is one a wallet would scan this output with; the
+/// equality proof holds; the one-time key is `Hs(8rA || i)G + B`; the view tag
+/// matches (else the recipient's wallet would skip the output); and the
+/// decrypted amount opens the output's commitment.
 pub fn verify_payment(tx: &Tx, proof: &OutputProof, to: &Address, message: &Hash) -> Result<PaidOutput, Error> {
-    let (spend, view) = to.decode()?;
+    to.decode()?;
+    verify_payment_to_checked(tx, proof, to, message)
+}
+
+/// [`verify_payment`] for an address that has already passed
+/// [`Address::decode`], as every address the bridge stores has: its keys are
+/// not checked for torsion again.
+///
+/// All the arithmetic is on public values, so it runs in variable time.
+pub fn verify_payment_to_checked(
+    tx: &Tx,
+    proof: &OutputProof,
+    to: &Address,
+    message: &Hash,
+) -> Result<PaidOutput, Error> {
+    use curve25519_dalek::{constants::ED25519_BASEPOINT_COMPRESSED, traits::VartimeMultiscalarMul};
+    let (spend, view) = to.points()?;
     let index = proof.index;
     let out = tx.outputs.get(index as usize).ok_or(Error::OutputIndexOutOfRange)?;
     if !scans_with(tx, index, &proof.tx_pubkey) {
@@ -293,20 +318,35 @@ pub fn verify_payment(tx: &Tx, proof: &OutputProof, to: &Address, message: &Hash
     let derivation = decode_point(&proof.derivation)?;
     let c = decode_scalar(&proof.c)?;
     let s = decode_scalar(&proof.s)?;
+    let g = ED25519_BASEPOINT_COMPRESSED.to_bytes();
     let (base, a1, a2) = if proof.by_receiver {
         // The view key is the secret: log_G A = log_R D.
         if to.subaddress {
             return Err(Error::BadPaymentProof);
         }
-        let g = curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
-        (g, s * g + c * view, s * tx_pubkey + c * derivation)
+        (
+            g,
+            EdwardsPoint::vartime_double_scalar_mul_basepoint(&c, &view, &s),
+            EdwardsPoint::vartime_multiscalar_mul([s, c], [tx_pubkey, derivation]),
+        )
+    } else if to.subaddress {
+        // The transaction key is the secret, with the subaddress's spend key
+        // as base: log_B R = log_A D.
+        (
+            to.spend,
+            EdwardsPoint::vartime_multiscalar_mul([s, c], [spend, tx_pubkey]),
+            EdwardsPoint::vartime_multiscalar_mul([s, c], [view, derivation]),
+        )
     } else {
-        // The transaction key is the secret: log_base R = log_A D.
-        let base = base_of(to, &spend);
-        (base, s * base + c * tx_pubkey, s * view + c * derivation)
+        // The transaction key is the secret: log_G R = log_A D.
+        (
+            g,
+            EdwardsPoint::vartime_double_scalar_mul_basepoint(&c, &tx_pubkey, &s),
+            EdwardsPoint::vartime_multiscalar_mul([s, c], [view, derivation]),
+        )
     };
-    if challenge(proof.by_receiver, message, &tx.hash, index, [&base, &view, &tx_pubkey, &derivation], [&a1, &a2]) != c
-    {
+    let statement = [&base, &to.view, &proof.tx_pubkey, &proof.derivation];
+    if challenge(proof.by_receiver, message, &tx.hash, index, statement, [&a1, &a2]) != c {
         return Err(Error::BadPaymentProof);
     }
 
@@ -327,7 +367,12 @@ pub fn verify_payment(tx: &Tx, proof: &OutputProof, to: &Address, message: &Hash
         amount[i] = out.encrypted_amount[i] ^ pad[i];
     }
     let amount = u64::from_le_bytes(amount);
-    if commit(&secrets.commitment_mask(), amount).compress().to_bytes() != out.commitment {
+    // mask G from the basepoint table, and amount H over the amount's bits
+    // only: this variable-time multiplication skips leading zeros, where the
+    // general multiscalar one always runs 256 doublings.
+    let opened = EdwardsPoint::mul_base(&secrets.commitment_mask())
+        + EdwardsPoint::vartime_double_scalar_mul_basepoint(&Scalar::from(amount), &generator_h(), &Scalar::ZERO);
+    if opened.compress().to_bytes() != out.commitment {
         return Err(Error::CommitmentMismatch);
     }
     Ok(PaidOutput { index, one_time_key: out.key, amount })
