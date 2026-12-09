@@ -54,23 +54,23 @@ fn additional_keys_and_subaddresses() {
     let mut rng = rng();
     let alice = SimWallet::random(&mut rng);
     let sub = subaddress(&alice, 0, 3);
-    let vault = SimWallet::random(&mut rng);
+    let reserve = SimWallet::random(&mut rng);
     let tx = SimTxBuilder::new()
         .spend(random_key_image(&mut rng))
         .pay(sub, 5_000)
-        .pay(vault.address(), 7_000)
+        .pay(reserve.address(), 7_000)
         .build(&mut rng);
     let parsed = tx.evidence.parse().unwrap();
     assert!(parsed.additional_public_keys.is_some());
     let p0 = tx.prove_output(0, &msg(), &mut rng);
     assert_eq!(verify_payment(&parsed, &p0, &sub, &msg()).unwrap().amount, 5_000);
     let p1 = tx.prove_output(1, &msg(), &mut rng);
-    assert_eq!(verify_payment(&parsed, &p1, &vault.address(), &msg()).unwrap().amount, 7_000);
+    assert_eq!(verify_payment(&parsed, &p1, &reserve.address(), &msg()).unwrap().amount, 7_000);
     let seen = wallet_scan(&alice, &tx, &[(0, 3)]);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].commitment().amount, 5_000);
-    let seen = wallet_scan(&vault, &tx, &[]);
-    assert_eq!(vault.output_secret(&tx, 1), vault.spend_secret + seen[0].key_offset().into());
+    let seen = wallet_scan(&reserve, &tx, &[]);
+    assert_eq!(reserve.output_secret(&tx, 1), reserve.spend_secret + seen[0].key_offset().into());
 }
 
 #[test]
@@ -244,7 +244,7 @@ fn subaddress_paid_with_the_main_key() {
 #[test]
 fn additional_keys_without_a_main_key_are_ignored() {
     // Wallets skip a transaction with no tag 0x01 key, so its outputs never
-    // reach the vault: they must not count as paid.
+    // reach the reserve: they must not count as paid.
     let mut rng = rng();
     let alice = SimWallet::random(&mut rng);
     let bob = SimWallet::random(&mut rng);

@@ -138,7 +138,7 @@ const MAX_TX_EXTRA_NONCE_SIZE: u64 = 255;
 /// tag 0x04 set (a wallet scans with all of the former and the first of the
 /// latter). Without a tag 0x01 key a wallet skips the transaction altogether,
 /// so the additional keys are then dropped too: an output only they could
-/// open would never reach the vault's wallet.
+/// open would never reach the recipient's wallet.
 pub fn parse_extra_keys(extra: &[u8]) -> (Vec<Hash>, Option<Vec<Hash>>) {
     let mut keys = Vec::new();
     let mut additional: Option<Vec<Hash>> = None;
