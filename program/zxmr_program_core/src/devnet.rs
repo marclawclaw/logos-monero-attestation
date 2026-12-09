@@ -6,7 +6,7 @@
 use monero_oxide::{block::BlockHeader, primitives::keccak256};
 use zxmr_core::Instruction;
 use zxmr_monero::{
-    chain::{seed_height, CheckpointEntry, HeaderChain},
+    chain::{seed_height, CheckpointEntry, HeaderChain, DEFAULT_MAX_FORK_DEPTH},
     difficulty::DIFFICULTY_BLOCKS_COUNT,
     merkle, Hash,
 };
@@ -46,7 +46,7 @@ pub fn checkpoint_from(start: u64) -> Checkpoint {
         .map(|h| (h, keccak256(h.to_le_bytes())))
         .collect();
     seeds.dedup();
-    Checkpoint { entries, seeds }
+    Checkpoint { entries, seeds, max_fork_depth: DEFAULT_MAX_FORK_DEPTH }
 }
 
 /// Builds the headers that follow [`checkpoint`], tracking them in a light
@@ -54,6 +54,8 @@ pub fn checkpoint_from(start: u64) -> Checkpoint {
 pub struct Relay {
     /// The relay's view of the chain, as the program will have it.
     pub chain: HeaderChain,
+    /// The hash of the last header built.
+    pub last: Hash,
     nonce: u32,
 }
 
@@ -71,13 +73,21 @@ impl Relay {
 
     /// A relay at `checkpoint`.
     pub fn at(checkpoint: &Checkpoint) -> Self {
-        Relay { chain: checkpoint.chain().expect("valid checkpoint"), nonce: 0 }
+        let chain = checkpoint.chain().expect("valid checkpoint");
+        Relay { last: chain.tip().hash, chain, nonce: 0 }
     }
 
     /// The next header on the tip, carrying `txs` after a coinbase leaf, as
     /// a `SubmitHeader` instruction; the relay's chain moves to it.
     pub fn next(&mut self, txs: &[Hash]) -> Instruction {
-        let tip = *self.chain.tip();
+        let tip = self.chain.tip().hash;
+        self.next_on(tip, txs)
+    }
+
+    /// [`Relay::next`] on the known block `parent`, which may be off the main
+    /// chain (a fork).
+    pub fn next_on(&mut self, parent: Hash, txs: &[Hash]) -> Instruction {
+        let tip = *self.chain.get(&parent).expect("known parent");
         self.nonce += 1;
         let header = BlockHeader {
             hardfork_version: 16,
@@ -90,7 +100,8 @@ impl Relay {
         let mut leaves = vec![keccak256([&tip.hash[..], &self.nonce.to_le_bytes()].concat())];
         leaves.extend_from_slice(txs);
         let tx_root = merkle::root(&leaves).expect("not empty");
-        self.chain.submit_header(&header, &tx_root, leaves.len() as u64, &UncheckedPow).expect("valid header");
+        self.last =
+            self.chain.submit_header(&header, &tx_root, leaves.len() as u64, &UncheckedPow).expect("valid header");
         Instruction::SubmitHeader { header, tx_root, tx_count: leaves.len() as u64 }
     }
 }

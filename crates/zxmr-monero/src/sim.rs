@@ -343,8 +343,14 @@ impl SimChain {
         keccak256(height.to_le_bytes())
     }
 
-    /// A chain checkpointed at height 3,000,000 with 735 blocks of difficulty 1000.
+    /// A chain checkpointed at height 3,000,000 with 735 blocks of difficulty
+    /// 1000, with the default fork bound.
     pub fn new() -> Self {
+        Self::with_max_fork_depth(crate::chain::DEFAULT_MAX_FORK_DEPTH)
+    }
+
+    /// [`SimChain::new`] whose forks may start up to `max_fork_depth` blocks deep.
+    pub fn with_max_fork_depth(max_fork_depth: u64) -> Self {
         let base = 3_000_000u64;
         let n = crate::difficulty::DIFFICULTY_BLOCKS_COUNT as u64;
         let checkpoint: Vec<CheckpointEntry> = (0..n)
@@ -360,7 +366,7 @@ impl SimChain {
             .filter(|&h| h < base)
             .map(|h| (h, keccak256(h.to_le_bytes())))
             .collect();
-        let chain = HeaderChain::from_checkpoint(&checkpoint, &seeds).expect("valid checkpoint");
+        let chain = HeaderChain::from_checkpoint_with(&checkpoint, &seeds, max_fork_depth).expect("valid checkpoint");
         SimChain { chain, blocks: BTreeMap::new(), tx_blocks: BTreeMap::new(), nonce: 0 }
     }
 
