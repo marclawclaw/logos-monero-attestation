@@ -38,6 +38,7 @@ pub mod payment;
 pub mod randomx;
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod store;
 pub mod tx;
 mod util;
 pub mod wide;

@@ -1,8 +1,7 @@
 //! A synthetic Monero chain for devnets and tests: a checkpoint and the
-//! headers that follow it, as a relayer would submit them. The hashes and
+//! headers that follow it, as anyone may submit them. The hashes and
 //! timestamps are made up and nothing is mined; the program accepts them
-//! because headers come from the trusted relayer.
-
+//! because the program does not check proof of work.
 
 use monero_oxide::{block::BlockHeader, primitives::keccak256};
 use zxmr_core::Instruction;
@@ -12,7 +11,7 @@ use zxmr_monero::{
     merkle, Hash,
 };
 
-use crate::{Checkpoint, TrustedRelay};
+use crate::{Checkpoint, UncheckedPow};
 
 /// Height of the first checkpoint block.
 pub const BASE: u64 = 3_000_000;
@@ -91,7 +90,7 @@ impl Relay {
         let mut leaves = vec![keccak256([&tip.hash[..], &self.nonce.to_le_bytes()].concat())];
         leaves.extend_from_slice(txs);
         let tx_root = merkle::root(&leaves).expect("not empty");
-        self.chain.submit_header(&header, &tx_root, leaves.len() as u64, &TrustedRelay).expect("valid header");
+        self.chain.submit_header(&header, &tx_root, leaves.len() as u64, &UncheckedPow).expect("valid header");
         Instruction::SubmitHeader { header, tx_root, tx_count: leaves.len() as u64 }
     }
 }
