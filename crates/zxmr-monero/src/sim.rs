@@ -115,11 +115,29 @@ impl SimTx {
     }
 }
 
+impl SimTx {
+    /// The recipient's payment proof for output `index`, made with the view
+    /// secret of `wallet`, which it pays.
+    pub fn prove_received(
+        &self,
+        index: u32,
+        wallet: &SimWallet,
+        message: &Hash,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> OutputProof {
+        let tx = self.evidence.parse().expect("valid synthetic tx");
+        OutputProof::prove_received(&tx, index, &wallet.view_secret, &wallet.address(), message, rng)
+            .expect("own output")
+    }
+}
+
 /// Builds a [`SimTx`].
 #[derive(Clone, Debug, Default)]
 pub struct SimTxBuilder {
     key_images: Vec<Hash>,
     payments: Vec<(Address, u64)>,
+    /// Outputs that are change, with the sending wallet's view secret.
+    change: Vec<(usize, Scalar)>,
     fee: u64,
     unlock_time: u64,
     additional_keys: bool,
@@ -157,6 +175,14 @@ impl SimTxBuilder {
     /// Use one additional transaction key per output (forced when paying a subaddress).
     pub fn additional_keys(mut self) -> Self {
         self.additional_keys = true;
+        self
+    }
+    /// Send `amount` back to `wallet`'s standard address as change, derived as
+    /// wallet2 derives change: with the sender's own view key and the
+    /// transaction public key (`aR`), so it is scannable whatever `R` is.
+    pub fn change(mut self, wallet: &SimWallet, amount: u64) -> Self {
+        self.change.push((self.payments.len(), wallet.view_secret));
+        self.payments.push((wallet.address(), amount));
         self
     }
     /// Pay a single subaddress the way wallet2 does: the main key is `rD` for
@@ -215,7 +241,11 @@ impl SimTxBuilder {
             } else {
                 (main_secret, main_pubkey)
             };
-            let secrets_i = OutputSecrets::derive(&(r * view).mul_by_cofactor(), i);
+            let derivation = match self.change.iter().find(|(c, _)| *c == i as usize) {
+                Some((_, a)) => a * crate::keys::decode_point(&pubkey).expect("valid key"),
+                None => r * view,
+            };
+            let secrets_i = OutputSecrets::derive(&derivation.mul_by_cofactor(), i);
             let key = (EdwardsPoint::mul_base(&secrets_i.shared) + spend).compress().to_bytes();
             let pad = secrets_i.amount_pad();
             let shown = if self.corrupt_amount == Some(i) { amount + 1 } else { *amount };

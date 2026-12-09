@@ -8,6 +8,12 @@
 //! view tag, amount and commitment mask without learning `r`, as
 //! `check_tx_proof` does with Monero's own `OutProofV2`.
 //!
+//! The recipient can prove the same with its view key `a` instead, as
+//! Monero's `InProofV2` does: `D = aR` with `log_G A = log_R D`. This works
+//! whatever the transaction key's form, which matters for change: a wallet
+//! paying a single subaddress publishes `R = rD_sub`, and its change back to
+//! its own standard address can then only be proven by the receiver.
+//!
 //! The equality proof commits to a caller-chosen message (and to the
 //! transaction and output), so a proof made for one purpose (a given deposit,
 //! say) cannot be replayed for another. Revealing `r` instead would let anyone
@@ -36,16 +42,21 @@ pub fn message(domain: &[u8], data: &[u8]) -> Hash {
     keccak256(&buf)
 }
 
-/// A proof that output `index` of a transaction was formed with a secret `r`
-/// whose derivation with the recipient's view key is `derivation`.
+/// A proof that output `index` of a transaction pays an address: its key
+/// derivation `derivation`, proven by the sender (who knows `r`) or by the
+/// recipient (who knows the view key `a`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub struct OutputProof {
     /// The output's index in the transaction.
     pub index: u32,
     /// The transaction public key used for the output (`rG`, or `rD` for a subaddress).
     pub tx_pubkey: Hash,
-    /// `rA`, where `A` is the recipient's view key.
+    /// `rA = aR`, where `A` is the recipient's view key.
     pub derivation: Hash,
+    /// Proven by the recipient with its view key (`log_G A = log_R D`),
+    /// rather than by the sender (`log_base R = log_A D`). Only for standard
+    /// addresses.
+    pub by_receiver: bool,
     /// The equality proof's challenge.
     pub c: Hash,
     /// The equality proof's response.
@@ -106,6 +117,7 @@ pub fn commit(mask: &Scalar, amount: u64) -> EdwardsPoint {
 }
 
 fn challenge(
+    by_receiver: bool,
     message: &Hash,
     tx_hash: &Hash,
     index: u32,
@@ -113,7 +125,7 @@ fn challenge(
     commitments: [&EdwardsPoint; 2],
 ) -> Scalar {
     let mut buf = Vec::with_capacity(20 + 32 * 8 + 5);
-    buf.extend_from_slice(b"zXMR output proof v1");
+    buf.extend_from_slice(if by_receiver { b"zXMR output proof v1 in" } else { b"zXMR output proof v1 ou" });
     buf.extend_from_slice(message);
     buf.extend_from_slice(tx_hash);
     write_varint(u64::from(index), &mut buf);
@@ -161,16 +173,75 @@ impl OutputProof {
         let mut wide = zeroize::Zeroizing::new([0u8; 64]);
         rng.fill_bytes(wide.as_mut());
         let k = zeroize::Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide));
-        let c =
-            challenge(message, &tx.hash, index, [&base, &view, &tx_pubkey, &derivation], [&(*k * base), &(*k * view)]);
+        let c = challenge(
+            false,
+            message,
+            &tx.hash,
+            index,
+            [&base, &view, &tx_pubkey, &derivation],
+            [&(*k * base), &(*k * view)],
+        );
         let s = *k - c * r;
         Ok(OutputProof {
             index,
             tx_pubkey: tx_pubkey.compress().to_bytes(),
             derivation: derivation.compress().to_bytes(),
+            by_receiver: false,
             c: c.to_bytes(),
             s: s.to_bytes(),
         })
+    }
+
+    /// Prove output `index` of `tx` pays the standard address `to`, as its
+    /// recipient, with its secret view key. The transaction public key is
+    /// found among those the wallet would scan the output with.
+    pub fn prove_received(
+        tx: &Tx,
+        index: u32,
+        view_secret: &Scalar,
+        to: &Address,
+        message: &Hash,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Self, Error> {
+        if to.subaddress {
+            return Err(Error::InvalidAddress);
+        }
+        let (_, view) = to.decode()?;
+        if EdwardsPoint::mul_base(view_secret) != view {
+            return Err(Error::BadPaymentProof);
+        }
+        let g = curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+        let candidates =
+            tx.tx_public_keys.iter().chain(tx.additional_public_keys.as_ref().and_then(|k| k.get(index as usize)));
+        let mut last = Error::TxPublicKeyNotFound;
+        for key in candidates {
+            let tx_pubkey = decode_point(key)?;
+            let derivation = view_secret * tx_pubkey;
+            let mut wide = zeroize::Zeroizing::new([0u8; 64]);
+            rng.fill_bytes(wide.as_mut());
+            let k = zeroize::Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide));
+            let c = challenge(
+                true,
+                message,
+                &tx.hash,
+                index,
+                [&g, &view, &tx_pubkey, &derivation],
+                [&(*k * g), &(*k * tx_pubkey)],
+            );
+            let proof = OutputProof {
+                index,
+                tx_pubkey: *key,
+                derivation: derivation.compress().to_bytes(),
+                by_receiver: true,
+                c: c.to_bytes(),
+                s: (*k - c * view_secret).to_bytes(),
+            };
+            match verify_payment(tx, &proof, to, message) {
+                Ok(_) => return Ok(proof),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Prove output `index` pays `to` from the transaction key as
@@ -222,10 +293,20 @@ pub fn verify_payment(tx: &Tx, proof: &OutputProof, to: &Address, message: &Hash
     let derivation = decode_point(&proof.derivation)?;
     let c = decode_scalar(&proof.c)?;
     let s = decode_scalar(&proof.s)?;
-    let base = base_of(to, &spend);
-    let a1 = s * base + c * tx_pubkey;
-    let a2 = s * view + c * derivation;
-    if challenge(message, &tx.hash, index, [&base, &view, &tx_pubkey, &derivation], [&a1, &a2]) != c {
+    let (base, a1, a2) = if proof.by_receiver {
+        // The view key is the secret: log_G A = log_R D.
+        if to.subaddress {
+            return Err(Error::BadPaymentProof);
+        }
+        let g = curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+        (g, s * g + c * view, s * tx_pubkey + c * derivation)
+    } else {
+        // The transaction key is the secret: log_base R = log_A D.
+        let base = base_of(to, &spend);
+        (base, s * base + c * tx_pubkey, s * view + c * derivation)
+    };
+    if challenge(proof.by_receiver, message, &tx.hash, index, [&base, &view, &tx_pubkey, &derivation], [&a1, &a2]) != c
+    {
         return Err(Error::BadPaymentProof);
     }
 

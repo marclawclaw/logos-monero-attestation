@@ -242,6 +242,39 @@ fn subaddress_paid_with_the_main_key() {
 }
 
 #[test]
+fn change_of_a_subaddress_payment_is_proven_by_the_receiver() {
+    // Paying a single subaddress publishes R = rD; the sender's change is
+    // derived as aR, so r cannot prove it, but the sender's view key can.
+    let mut rng = rng();
+    let (alice, reserve) = (SimWallet::random(&mut rng), SimWallet::random(&mut rng));
+    let sub = subaddress(&alice, 0, 1);
+    let tx = SimTxBuilder::new()
+        .spend(random_key_image(&mut rng))
+        .pay(sub, 4_000)
+        .change(&reserve, 6_000)
+        .subaddress_main_key()
+        .build(&mut rng);
+    let parsed = tx.evidence.parse().unwrap();
+    let own = reserve.address();
+    assert!(OutputProof::prove_from_tx_key(&parsed, 1, &tx.tx_key, &own, &msg(), &mut rng).is_err());
+    let p = tx.prove_received(1, &reserve, &msg(), &mut rng);
+    assert!(p.by_receiver);
+    assert_eq!(verify_payment(&parsed, &p, &own, &msg()).unwrap().amount, 6_000);
+    // Bound to its message, and only the view key's owner can make it.
+    assert_eq!(verify_payment(&parsed, &p, &own, &[9; 32]), Err(Error::BadPaymentProof));
+    let stranger = SimWallet::random(&mut rng);
+    assert!(OutputProof::prove_received(&parsed, 1, &stranger.view_secret, &own, &msg(), &mut rng).is_err());
+    // A sender proof relabelled as a receiver proof does not verify.
+    let sent = tx.prove_output(0, &msg(), &mut rng);
+    let relabelled = OutputProof { by_receiver: true, ..sent };
+    assert!(verify_payment(&parsed, &relabelled, &sub, &msg()).is_err());
+    // A receiver proof also works for an ordinary payment.
+    let plain = SimTxBuilder::new().spend(random_key_image(&mut rng)).pay(own, 1_000).build(&mut rng);
+    let p = plain.prove_received(0, &reserve, &msg(), &mut rng);
+    assert_eq!(verify_payment(&plain.evidence.parse().unwrap(), &p, &own, &msg()).unwrap().amount, 1_000);
+}
+
+#[test]
 fn additional_keys_without_a_main_key_are_ignored() {
     // Wallets skip a transaction with no tag 0x01 key, so its outputs never
     // reach the reserve: they must not count as paid.
