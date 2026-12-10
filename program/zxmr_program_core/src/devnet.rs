@@ -8,6 +8,7 @@ use zxmr_core::Instruction;
 use zxmr_monero::{
     chain::{seed_height, CheckpointEntry, HeaderChain, DEFAULT_MAX_FORK_DEPTH},
     difficulty::DIFFICULTY_BLOCKS_COUNT,
+    keys::Network,
     merkle, Hash,
 };
 
@@ -46,7 +47,7 @@ pub fn checkpoint_from(start: u64) -> Checkpoint {
         .map(|h| (h, keccak256(h.to_le_bytes())))
         .collect();
     seeds.dedup();
-    Checkpoint { entries, seeds, max_fork_depth: DEFAULT_MAX_FORK_DEPTH }
+    Checkpoint { entries, seeds, max_fork_depth: DEFAULT_MAX_FORK_DEPTH, network: Network::Mainnet }
 }
 
 /// Builds the headers that follow [`checkpoint`], tracking them in a light
