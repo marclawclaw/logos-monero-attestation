@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+pub mod attestation;
 pub mod block;
 pub mod chain;
 pub mod difficulty;

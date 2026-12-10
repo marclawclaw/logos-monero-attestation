@@ -133,6 +133,11 @@ pub trait ChainView {
     fn retention(&self) -> u64 {
         KEEP_HEADERS
     }
+    /// How it checks proofs of work. A bare light client checks them as its
+    /// caller's verifier does, which it cannot vouch for: unchecked.
+    fn pow(&self) -> crate::attestation::PowMode {
+        crate::attestation::PowMode::Unchecked
+    }
 }
 
 /// A known header.
