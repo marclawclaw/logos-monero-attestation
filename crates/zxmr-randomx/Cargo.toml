@@ -13,3 +13,7 @@ borsh.workspace = true
 [dev-dependencies]
 rand.workspace = true
 hex.workspace = true
+randomx-rs.workspace = true
+serde_json.workspace = true
+monero-oxide = { workspace = true, features = ["std"] }
+zxmr-monero = { workspace = true, features = ["std"] }
