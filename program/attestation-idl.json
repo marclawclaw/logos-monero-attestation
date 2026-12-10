@@ -1,0 +1,221 @@
+{
+  "version": "2",
+  "name": "zxmr_attestation",
+  "messages": [
+    {
+      "name": "Initialize",
+      "tag": 0,
+      "docs": "Start the light client, once, from `checkpoint` (borsh of\n`Checkpoint`) at LEZ time `now`. Anyone may send it. The transaction\ndeclares the root, with the root PDA's evidence, and the accounts of\nthe new state's records.",
+      "fields": [
+        {
+          "name": "checkpoint",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "Borsh of a `Checkpoint`."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds), as in `Submit`."
+        }
+      ]
+    },
+    {
+      "name": "Submit",
+      "tag": 1,
+      "docs": "Add a Monero block header (anyone), given its transaction tree's root\nand count, at LEZ time `now`, on the records claimed.",
+      "fields": [
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "header",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The serialized block header."
+        },
+        {
+          "name": "tx_root",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The root of the block's transaction tree."
+        },
+        {
+          "name": "tx_count",
+          "type": "u64",
+          "docs": "The block's transaction count, coinbase included."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records the header uses, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Prune",
+      "tag": 2,
+      "docs": "Delete blocks of forks that start deeper than the fork bound\n(anyone), leaving orphan markers, on the records claimed.",
+      "fields": [
+        {
+          "name": "blocks",
+          "type": {
+            "vec": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          "docs": "The blocks."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records the pruning uses, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Expect",
+      "tag": 3,
+      "docs": "From anyone, to the root: check the root holds `root` and each\nrecord holds its claim; change nothing.",
+      "fields": [
+        {
+          "name": "root",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The root's state (borsh of `AttestationHead`)."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "Records, in strictly increasing key order."
+        }
+      ]
+    },
+    {
+      "name": "Apply",
+      "tag": 4,
+      "docs": "From the root to a record, in the same transaction: check the record\nholds `expect` and write it. Refused from anyone else.",
+      "fields": [
+        {
+          "name": "key",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The record's stored key."
+        },
+        {
+          "name": "expect",
+          "type": {
+            "option": {
+              "vec": "u8"
+            }
+          },
+          "docs": "What it holds (`None`: nothing)."
+        },
+        {
+          "name": "write",
+          "type": {
+            "defined": "Write"
+          },
+          "docs": "What to do with it."
+        }
+      ]
+    },
+    {
+      "name": "Check",
+      "tag": 5,
+      "docs": "From the root to a record, for an `Expect`: check the record holds\n`value` (`None`: nothing). Refused from anyone else.",
+      "fields": [
+        {
+          "name": "key",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The record's stored key."
+        },
+        {
+          "name": "value",
+          "type": {
+            "option": {
+              "vec": "u8"
+            }
+          },
+          "docs": "What it holds."
+        }
+      ]
+    }
+  ],
+  "types": [
+    {
+      "name": "Claim",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "key",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The stored key."
+        },
+        {
+          "name": "value",
+          "type": {
+            "option": {
+              "vec": "u8"
+            }
+          },
+          "docs": "The stored value."
+        }
+      ]
+    },
+    {
+      "name": "Write",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "Keep",
+          "fields": []
+        },
+        {
+          "name": "Put",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "vec": "u8"
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete",
+          "fields": []
+        }
+      ]
+    }
+  ]
+}
