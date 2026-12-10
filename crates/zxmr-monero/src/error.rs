@@ -80,6 +80,53 @@ pub enum Error {
     /// A block to prune is on the main chain, or its branch is still within
     /// the fork bound.
     NotPrunable,
+    /// The attestation's proof-of-work mode does not take this message:
+    /// headers go through claims under `FraudProof`, and claims and disputes
+    /// exist only there.
+    WrongPowMode,
+    /// The attestation's fraud-proof parameters are out of range.
+    BadFraudProofParams,
+    /// The step machine is not the one the attestation's config names.
+    WrongMachine,
+    /// A claim of zero steps, which cannot be disputed.
+    ZeroSteps,
+    /// No pending or final claim has this id.
+    UnknownClaim,
+    /// A claim with this id exists, or existed and was closed.
+    ClaimExists,
+    /// The header's cache claim is unknown, rejected, or for another seed.
+    BadCacheClaim,
+    /// The header's parent is pending, and the parent claim named is not a
+    /// pending claim of it.
+    BadParentClaim,
+    /// The block is final already: there is nothing to claim.
+    AlreadyFinal,
+    /// The claim's challenge window has passed: it can no longer be
+    /// challenged.
+    ChallengeWindowClosed,
+    /// The claim cannot become final yet: its window has not passed, a
+    /// dispute on it is open, or its cache claim or parent is not final.
+    NotFinalYet,
+    /// The claim cannot be dropped: neither its parent claim nor its cache
+    /// claim was closed under it.
+    NotDroppable,
+    /// No open dispute has this id.
+    UnknownDispute,
+    /// This challenger already has a dispute open on the claim.
+    DisputeExists,
+    /// The dispute is open on a claim that is still pending.
+    DisputeLive,
+    /// The sender is not the party whose move it is.
+    NotYourMove,
+    /// The move does not fit the dispute: the wrong number of roots, a
+    /// sub-range out of range, or a witness before the range is one step.
+    BadMove,
+    /// The move's deadline has passed.
+    DeadlinePassed,
+    /// The move's deadline has not passed: nobody has timed out.
+    DeadlineNotPassed,
+    /// The witness does not match the state it steps from.
+    BadWitness,
 }
 
 impl fmt::Display for Error {

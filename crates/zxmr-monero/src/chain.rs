@@ -231,8 +231,31 @@ impl Window {
         })
     }
 
+    /// The difficulty of a child of the window's newest block stamped
+    /// `timestamp`, once its timestamp is checked against the median of the
+    /// last [`TIMESTAMP_CHECK_WINDOW`] blocks. The window must hold
+    /// [`DIFFICULTY_BLOCKS_COUNT`] blocks.
+    pub fn next_difficulty_for(&self, timestamp: u64) -> Result<u128, Error> {
+        if self.len() < DIFFICULTY_BLOCKS_COUNT {
+            return Err(Error::InsufficientHistory);
+        }
+        let mut recent: Vec<u64> = self.timestamps[self.len() - TIMESTAMP_CHECK_WINDOW..].to_vec();
+        recent.sort_unstable();
+        let mid = recent.len() / 2;
+        let median = if recent.len().is_multiple_of(2) {
+            // epee's median of an even count: the mean of the two middle values, rounded down.
+            ((u128::from(recent[mid - 1]) + u128::from(recent[mid])) / 2) as u64
+        } else {
+            recent[mid]
+        };
+        if timestamp < median {
+            return Err(Error::TimestampTooEarly);
+        }
+        next_difficulty(&self.timestamps, &self.cumulative_difficulties()).ok_or(Error::DifficultyOverflow)
+    }
+
     /// Append a block, keeping at most `max` blocks.
-    fn push(&mut self, timestamp: u64, difficulty: u128, max: usize) -> Result<(), Error> {
+    pub(crate) fn push(&mut self, timestamp: u64, difficulty: u128, max: usize) -> Result<(), Error> {
         self.timestamps.push(timestamp);
         self.difficulties.push(u64::try_from(difficulty).map_err(|_| Error::DifficultyOverflow)?);
         self.cumulative = self.cumulative.checked_add(difficulty).ok_or(Error::DifficultyOverflow)?;
@@ -500,8 +523,18 @@ impl HeaderChain {
         self.windows.get(&parent.hash).map(|b| b.window.clone()).ok_or(Error::InsufficientHistory)
     }
 
+    /// The difficulty window a child of the known block `parent` is checked
+    /// against. Refuses a parent whose branch starts deeper than the fork
+    /// bound, as [`HeaderChain::submit_header`] does.
+    pub(crate) fn child_window(&self, parent: &HeaderEntry) -> Result<Window, Error> {
+        if self.too_deep(self.fork_height_of(parent)?) {
+            return Err(Error::ForkTooDeep);
+        }
+        self.window_for(parent)
+    }
+
     /// The seed hash for a block at `height` whose parent is `parent`.
-    fn seed_for(&self, height: u64, parent: &HeaderEntry) -> Result<Hash, Error> {
+    pub(crate) fn seed_for(&self, height: u64, parent: &HeaderEntry) -> Result<Hash, Error> {
         let sh = seed_height(height);
         if sh < self.head.base {
             return self.seeds.get(&sh).copied().ok_or(Error::UnknownSeed);
@@ -566,24 +599,7 @@ impl HeaderChain {
         }
 
         let window = self.window_for(&parent)?;
-        if window.len() < DIFFICULTY_BLOCKS_COUNT {
-            return Err(Error::InsufficientHistory);
-        }
-        let mut recent: Vec<u64> = window.timestamps[window.len() - TIMESTAMP_CHECK_WINDOW..].to_vec();
-        recent.sort_unstable();
-        let mid = recent.len() / 2;
-        let median = if recent.len().is_multiple_of(2) {
-            // epee's median of an even count: the mean of the two middle values, rounded down.
-            ((u128::from(recent[mid - 1]) + u128::from(recent[mid])) / 2) as u64
-        } else {
-            recent[mid]
-        };
-        if hashed.header.timestamp < median {
-            return Err(Error::TimestampTooEarly);
-        }
-
-        let difficulty =
-            next_difficulty(&window.timestamps, &window.cumulative_difficulties()).ok_or(Error::DifficultyOverflow)?;
+        let difficulty = window.next_difficulty_for(hashed.header.timestamp)?;
 
         let seed = self.seed_for(height, &parent)?;
         if !pow.verify(&seed, &hashed.pow_blob, difficulty) {
