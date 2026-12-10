@@ -1,18 +1,42 @@
 //! A synthetic Monero chain for devnets and tests: a checkpoint and the
 //! headers that follow it, as anyone may submit them. The hashes and
-//! timestamps are made up and nothing is mined; the program accepts them
-//! because the program does not check proof of work.
+//! timestamps are made up and nothing is mined; the attestation program
+//! accepts them because it does not check proof of work.
 
 use monero_oxide::{block::BlockHeader, primitives::keccak256};
-use zxmr_core::Instruction;
 use zxmr_monero::{
+    attestation::PowMode,
     chain::{seed_height, CheckpointEntry, HeaderChain, DEFAULT_MAX_FORK_DEPTH},
     difficulty::DIFFICULTY_BLOCKS_COUNT,
     keys::Network,
     merkle, Hash,
 };
 
-use crate::{Checkpoint, UncheckedPow};
+use crate::{attestation::Checkpoint, Claim};
+
+/// A header as the attestation program takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// The serialized header.
+    pub header: Vec<u8>,
+    /// The root of its transaction tree.
+    pub tx_root: Hash,
+    /// Its transaction count.
+    pub tx_count: u64,
+}
+
+impl Header {
+    /// The `Submit` message for it at `now` on `claims`.
+    pub fn submit(&self, now: u64, claims: Vec<Claim>) -> crate::AttestationMessage {
+        crate::AttestationMessage::Submit {
+            now,
+            header: self.header.clone(),
+            tx_root: self.tx_root,
+            tx_count: self.tx_count,
+            claims,
+        }
+    }
+}
 
 /// Height of the first checkpoint block.
 pub const BASE: u64 = 3_000_000;
@@ -58,6 +82,8 @@ pub struct Relay {
     /// The hash of the last header built.
     pub last: Hash,
     nonce: u32,
+    /// Each block built: its header and transaction leaves.
+    blocks: std::collections::BTreeMap<Hash, (Vec<u8>, Vec<Hash>)>,
 }
 
 impl Default for Relay {
@@ -75,19 +101,19 @@ impl Relay {
     /// A relay at `checkpoint`.
     pub fn at(checkpoint: &Checkpoint) -> Self {
         let chain = checkpoint.chain().expect("valid checkpoint");
-        Relay { last: chain.tip().hash, chain, nonce: 0 }
+        Relay { last: chain.tip().hash, chain, nonce: 0, blocks: Default::default() }
     }
 
-    /// The next header on the tip, carrying `txs` after a coinbase leaf, as
-    /// a `SubmitHeader` instruction; the relay's chain moves to it.
-    pub fn next(&mut self, txs: &[Hash]) -> Instruction {
+    /// The next header on the tip, carrying `txs` after a coinbase leaf; the
+    /// relay's chain moves to it.
+    pub fn next(&mut self, txs: &[Hash]) -> Header {
         let tip = self.chain.tip().hash;
         self.next_on(tip, txs)
     }
 
     /// [`Relay::next`] on the known block `parent`, which may be off the main
     /// chain (a fork).
-    pub fn next_on(&mut self, parent: Hash, txs: &[Hash]) -> Instruction {
+    pub fn next_on(&mut self, parent: Hash, txs: &[Hash]) -> Header {
         let tip = *self.chain.get(&parent).expect("known parent");
         self.nonce += 1;
         let header = BlockHeader {
@@ -101,8 +127,17 @@ impl Relay {
         let mut leaves = vec![keccak256([&tip.hash[..], &self.nonce.to_le_bytes()].concat())];
         leaves.extend_from_slice(txs);
         let tx_root = merkle::root(&leaves).expect("not empty");
-        self.last =
-            self.chain.submit_header(&header, &tx_root, leaves.len() as u64, &UncheckedPow).expect("valid header");
-        Instruction::SubmitHeader { header, tx_root, tx_count: leaves.len() as u64 }
+        self.last = self
+            .chain
+            .submit_header(&header, &tx_root, leaves.len() as u64, &PowMode::Unchecked)
+            .expect("valid header");
+        self.blocks.insert(self.last, (header.clone(), leaves.clone()));
+        Header { header, tx_root, tx_count: leaves.len() as u64 }
+    }
+
+    /// The inclusion proof of `tx_hash` in `block`, a block this relay built.
+    pub fn prove_in(&self, block: &Hash, tx_hash: &Hash) -> Option<zxmr_monero::block::InclusionProof> {
+        let (header, leaves) = self.blocks.get(block)?;
+        zxmr_monero::block::InclusionProof::from_leaves(header.clone(), leaves, tx_hash)
     }
 }

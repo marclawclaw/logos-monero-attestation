@@ -1,0 +1,16 @@
+[package]
+name = "zxmr_attestation_types"
+description = "Messages, state layout and dry runs of the zXMR state attestation LEZ program (a Monero light client), without LEZ: for its guest, the bridge's guest, host tools and clients."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["std"]
+# The recording dry run (`dry_run`), which catches the run's panics.
+std = ["zxmr-monero/std", "borsh/std", "sha2/std"]
+
+[dependencies]
+zxmr-monero = { path = "../../crates/zxmr-monero", default-features = false }
+borsh = { version = "1.5", default-features = false, features = ["derive"] }
+sha2 = { version = "0.10", default-features = false }
