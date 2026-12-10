@@ -37,7 +37,7 @@ pub const L3_MASK64: u32 = (SCRATCHPAD_L3 / 64 - 1) * 64;
 /// Mask of a dataset address (`CacheLineAlignMask`).
 pub const CACHE_LINE_ALIGN_MASK: u32 = (2_147_483_648u64 - 1) as u32 & !63;
 /// Dataset items past the base size (`DatasetExtraItems`).
-const DATASET_EXTRA_ITEMS: u64 = 33_554_368 / 64;
+pub(crate) const DATASET_EXTRA_ITEMS: u64 = 33_554_368 / 64;
 const JUMP_BITS: u32 = 8;
 const JUMP_OFFSET: u32 = 8;
 const STORE_L3_CONDITION: u8 = 14;

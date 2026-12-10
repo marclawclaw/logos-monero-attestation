@@ -14,6 +14,18 @@
 //!   [`blake2b`], [`argon2`], [`superscalar`] and [`vm`].
 //!
 //! [`cache`] and [`hash`] run the two parts to completion on full memory.
+//!
+//! Stage 2, the one-step check:
+//!
+//! * [`merkle`]: SHA-256 Merkle trees over a region's lines, multiproofs;
+//! * [`commit`]: the roots committing to states, start and halted roots, the
+//!   machine id;
+//! * [`witness`]: the witness format and [`witness::verified_step`], which
+//!   the guest runs;
+//! * [`prover`]: a run on full memory with trees and checkpoints, which gives
+//!   roots and witnesses at any step;
+//! * `fraud` (feature `fraud-proof`): the machine as `zxmr_monero`'s
+//!   `StepMachine`.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -23,16 +35,24 @@ extern crate alloc;
 pub mod aes;
 pub mod argon2;
 pub mod blake2b;
+pub mod commit;
+#[cfg(feature = "fraud-proof")]
+pub mod fraud;
 pub mod machine;
 pub mod memory;
+pub mod merkle;
+#[cfg(target_has_atomic = "ptr")]
+pub mod prover;
 pub mod softfloat;
 pub mod superscalar;
 pub mod vm;
+pub mod witness;
 
 use alloc::vec::Vec;
 
 pub use machine::{step, Phase, State, StepKind};
 pub use memory::{FullMemory, LightMemory, Line, Memory, Region};
+pub use witness::{verified_step, StepError, Witness};
 
 /// How many steps of each kind a run took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
