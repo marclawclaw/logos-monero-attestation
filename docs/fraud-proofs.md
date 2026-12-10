@@ -207,7 +207,9 @@ The attestation config gains:
    `no_std`, software floats. Gives the same hash as the reference library on
    its test vectors and on mainnet blocks, and exposes the steps through a
    memory trait so they can run with full memory (watchers) or with witnesses
-   (the guest).
+   (the guest). **Done:** RandomX's vectors and two mainnet blocks match; a
+   cache is 786,440 steps (1.8 s on the host), a hash 4.24M (4.20M VM
+   instructions, 1.0 s).
 2. **Commitments and the one-step check:** the Merkle state and the witness
    format, then each kind of step measured in the RISC Zero executor against
    the cycle cap and LEZ's message size. This is where the chunk sizes are
