@@ -4,11 +4,14 @@
 //!
 //! RandomX is run off-chain as a deterministic [`StepMachine`] whose states
 //! are committed by 32-byte [`Root`]s. Two kinds of [`WorkClaim`] are made,
-//! each on a bond, by anyone:
+//! by staked relayers:
 //!
 //! * a **cache claim** ([`Attestation::claim_cache`]): running the machine's
 //!   cache part from a seed key for `steps` steps ends in the halted state
-//!   carrying a [`CacheCommit`];
+//!   carrying a [`CacheCommit`]. The claim stores the cache's superscalar
+//!   programs, checked against the commitment
+//!   ([`StepMachine::check_programs`]), for the one-step checks of the hash
+//!   parts that read them;
 //! * a **header claim** ([`Attestation::claim_header`]): running the hash
 //!   part of a header from a cache claim's commitments for `steps` steps
 //!   ends in the halted state carrying `R`, the header's RandomX hash. The
@@ -21,6 +24,18 @@
 //! A header claim also waits for its cache claim and its parent block to be
 //! final.
 //!
+//! # Relayer stakes
+//!
+//! A relayer claims only while it holds a stake ([`Attestation::stake`], the
+//! config's [`FraudProofParams::stake`]). It may leave
+//! ([`Attestation::unstake`]) and take the stake back
+//! ([`Attestation::withdraw`]) once [`FraudProofParams::withdraw_delay`] has
+//! passed and no claim of its is pending. A challenger who wins a dispute on
+//! any of its claims **slashes** the whole stake: the challenger takes
+//! `1 - burn` of it (and its bond back), the rest is burnt, and every pending
+//! claim of the relayer is rejected, dropped one by one by anyone
+//! ([`Attestation::drop_claim`]).
+//!
 //! # Pending and final
 //!
 //! The attestation's [`HeaderChain`] holds **final blocks only**. Its tip,
@@ -29,12 +44,14 @@
 //! final blocks, as in `Unchecked` mode; a pending block reads as
 //! [`crate::chain::BlockStatus::Unknown`]. Pending blocks sit apart, in their
 //! own tree hanging from final blocks ([`PendingBlock`], with the difficulty
-//! window their children are checked against). Finalizing a header claim
-//! submits the header to the chain, which checks it again (its proof of work
-//! now settled by the claim) and moves the tip if it is now the heaviest.
-//! A header whose branch has meanwhile fallen past the fork bound, or been
-//! pruned, cannot join the chain: its claim closes **stale**, its bond
-//! returned.
+//! window their children are checked against). A pending block keeps the
+//! entry its claim computed (height, cumulative difficulty), and finalizing
+//! a header claim adds that entry to the chain without checking the header
+//! again: those checks depend only on the header and its ancestors. Only
+//! what can have changed since is checked: that the parent is still in the
+//! chain and within the fork bound. A header whose branch has meanwhile
+//! fallen past the fork bound, or been pruned, cannot join the chain: its
+//! claim closes **stale**, nothing slashed.
 //!
 //! Several claims may be made on one block, and several on one seed: a claim
 //! is identified by its claimant and content ([`claim_id`]), so a false claim
@@ -56,19 +73,19 @@
 //! passed anyone may call [`Attestation::timeout`], and the party that was to
 //! move loses. Either party may concede at any time.
 //!
-//! The winner takes the loser's bond. A claimant who wins goes on, its
-//! window resumed once no dispute is open. A claimant who loses has its claim
-//! **rejected**: its other disputes close with their bonds returned
-//! ([`Attestation::close_dispute`]), and the claims that relied on it, header
-//! claims naming it as parent or as cache, can be dropped by anyone
-//! ([`Attestation::drop_claim`]), their bonds going to the challenger who
-//! won.
+//! A claimant who wins takes the challenger's bond and goes on, its window
+//! resumed once no dispute is open. A claimant who loses has its claim
+//! **rejected** and its stake slashed: its other disputes close with their
+//! bonds returned ([`Attestation::close_dispute`]), and the claims that
+//! relied on it, header claims naming it as parent or as cache, are dropped
+//! by anyone ([`Attestation::drop_claim`]), nobody slashed for them.
 //!
-//! Bonds are amounts: the program running the attestation collects them
-//! (a claim's from its claimant, a challenge's from its challenger, as the
-//! config's [`FraudProofParams`] say) and pays out the [`Payout`]s the calls
-//! return. Parties are opaque 32-byte account ids. Time is the `now` the
-//! caller passes, in the attestation's clock units, as for the stall
+//! Amounts are paid by the program running the attestation: it collects a
+//! stake ([`Attestation::stake`]) and a challenger's bond
+//! ([`Attestation::challenge`]) as the config's [`FraudProofParams`] say,
+//! and makes the [`Settlement`]s the other calls return: payouts and an
+//! amount to burn. Parties are opaque 32-byte account ids. Time is the `now`
+//! the caller passes, in the attestation's clock units, as for the stall
 //! history.
 
 use alloc::{vec, vec::Vec};
@@ -79,7 +96,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     attestation::{Attestation, PowMode},
     block::hash_block,
-    chain::{seed_height, HeaderChain, HeaderEntry, PowVerifier, Window, FUTURE_TIME_LIMIT, RANDOMX_HARD_FORK},
+    chain::{seed_height, HeaderChain, HeaderEntry, Window, FUTURE_TIME_LIMIT, RANDOMX_HARD_FORK},
     difficulty::{check_pow, DIFFICULTY_BLOCKS_COUNT},
     store::{Misses, StoreError, StoredChange, Table},
     util::keccak256,
@@ -95,6 +112,12 @@ pub type ClaimId = Hash;
 /// A dispute's id: the claim and the challenger.
 pub type DisputeId = (ClaimId, AccountId);
 
+/// The most parts a bisection move may split a range into: a move carries
+/// `split - 1` roots, 32 KB at this bound.
+pub const MAX_SPLIT: u32 = 1024;
+/// Basis points: [`FraudProofParams::burn_bps`] of a slashed stake is burnt.
+pub const BPS: u16 = 10_000;
+
 /// What a RandomX cache commits to: the Merkle root of its lines and a hash
 /// of its superscalar programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
@@ -109,7 +132,7 @@ pub struct CacheCommit {
 /// attestation needs of it to settle disputes. The watcher runs it in full;
 /// the attestation computes start and end roots and checks single steps.
 ///
-/// Besides the five functions the design names, it has an [`id`]: the
+/// Besides the functions the design names, it has an [`id`]: the
 /// attestation refuses to run disputes with a machine other than the one its
 /// config commits to ([`FraudProofParams::machine`]), so a guest built with
 /// another machine version cannot settle a market's disputes by other rules.
@@ -127,16 +150,24 @@ pub trait StepMachine {
     fn hash_start(&self, cache: &CacheCommit, blob: &[u8]) -> Root;
     /// Root of the halted state ending a hash part with result `r`.
     fn hash_end(&self, r: &Hash) -> Root;
+    /// Check the programs a cache claim stores (in the machine's encoding)
+    /// against the claim's commitments: `Err` if they are not the programs
+    /// `cache.programs` commits to, or not programs a run can produce.
+    fn check_programs(&self, cache: &CacheCommit, programs: &[u8]) -> Result<(), Error>;
     /// One step from the state committed by `root`, with the witness the
     /// claimant supplies; `Err` if the witness does not match `root`. A
-    /// halted root steps to itself.
-    fn step(&self, root: &Root, witness: &[u8]) -> Result<Root, Error>;
+    /// halted root steps to itself. In a hash part, `programs` gives the
+    /// programs stored with the cache claim the run starts from (`None` in a
+    /// cache part): the machine asks for them only for a step that reads
+    /// them, so the record is loaded only then. They were checked
+    /// ([`StepMachine::check_programs`]) when stored.
+    fn step<'p>(&self, root: &Root, witness: &[u8], programs: &dyn Fn() -> Option<&'p [u8]>) -> Result<Root, Error>;
 }
 
 /// The parameters of an attestation in [`PowMode::FraudProof`], fixed with
 /// its config and covered by its hash. Windows are in the attestation's
 /// clock units ([`crate::attestation::AttestationConfig::second`] per
-/// second); bonds in whatever the program pays them in.
+/// second); amounts in what the program pays in (LEZ's native token).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub struct FraudProofParams {
     /// The [`StepMachine::id`] disputes run on.
@@ -146,27 +177,42 @@ pub struct FraudProofParams {
     pub challenge_window: u64,
     /// How long a party has for each move of a dispute.
     pub response_window: u64,
-    /// A header claimant's bond.
+    /// A relayer's stake, which lets it claim headers and caches.
     #[serde(with = "amount")]
-    pub header_bond: u128,
-    /// A cache claimant's bond.
-    #[serde(with = "amount")]
-    pub cache_bond: u128,
+    pub stake: u128,
+    /// The share of a slashed stake that is burnt, in basis points (at most
+    /// [`BPS`]); the challenger who won takes the rest.
+    pub burn_bps: u16,
+    /// How long after unstaking a relayer may withdraw its stake (also only
+    /// with no claim of its pending).
+    pub withdraw_delay: u64,
     /// A challenger's bond.
     #[serde(with = "amount")]
     pub challenger_bond: u128,
-    /// Parts each bisection move splits the disputed range into (at least
-    /// 2): fewer rounds, bigger moves.
+    /// Parts each bisection move splits the disputed range into (2 to
+    /// [`MAX_SPLIT`]): fewer rounds, bigger moves.
     pub split: u32,
 }
 
 impl FraudProofParams {
-    /// Refuse a split below 2 or an empty window.
+    /// Refuse a split out of range, an empty window, or a burnt share above
+    /// the whole.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.split < 2 || self.challenge_window == 0 || self.response_window == 0 {
+        if !(2..=MAX_SPLIT).contains(&self.split)
+            || self.challenge_window == 0
+            || self.response_window == 0
+            || self.burn_bps > BPS
+        {
             return Err(Error::BadFraudProofParams);
         }
         Ok(())
+    }
+
+    /// The part of a slashed stake of `amount` that is burnt.
+    pub fn burnt(&self, amount: u128) -> u128 {
+        let bps = u128::from(self.burn_bps.min(BPS));
+        let whole = u128::from(BPS);
+        amount / whole * bps + amount % whole * bps / whole
     }
 }
 
@@ -184,19 +230,23 @@ pub mod tags {
     pub const CLOSED: u8 = 0x0a;
     /// [`super::Dispute`]s, by dispute id.
     pub const DISPUTE: u8 = 0x0b;
+    /// [`super::Stake`]s, by relayer.
+    pub const STAKE: u8 = 0x0c;
+    /// The superscalar programs a cache claim stores, by claim id.
+    pub const PROGRAMS: u8 = 0x0d;
 
     /// Whether `tag` is one of these.
     pub fn contains(tag: u8) -> bool {
-        (PENDING..=DISPUTE).contains(&tag)
+        (PENDING..=PROGRAMS).contains(&tag)
     }
 }
 
 /// A block with at least one header claim and not final when first claimed:
-/// what its children are checked against, and what finalizing it submits to
+/// what its children are checked against, and what finalizing it adds to
 /// the chain.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub struct PendingBlock {
-    /// Its entry, as the chain would hold it.
+    /// Its entry, as the chain would hold it, computed when first claimed.
     pub entry: HeaderEntry,
     /// The serialized header.
     pub header: Vec<u8>,
@@ -235,6 +285,18 @@ pub enum Work {
         /// The RandomX hash.
         r: Hash,
     },
+}
+
+/// What a cache claim says: the cache part from seed key `key` takes
+/// `steps` steps and ends with `commit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct CacheWork {
+    /// The seed key (the seed block's hash).
+    pub key: Hash,
+    /// The cache's commitments.
+    pub commit: CacheCommit,
+    /// Steps the cache part takes.
+    pub steps: u64,
 }
 
 /// How a header claim names what it relies on.
@@ -298,10 +360,8 @@ pub struct WorkClaim {
     pub work: Work,
     /// Steps the run takes.
     pub steps: u64,
-    /// Who claimed it.
+    /// The staked relayer who claimed it.
     pub claimant: AccountId,
-    /// The claimant's bond.
-    pub bond: u128,
     /// Its challenge window.
     pub clock: ChallengeClock,
     /// Disputes open on it.
@@ -314,16 +374,41 @@ pub struct WorkClaim {
 /// relying on it can be dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub enum Closed {
-    /// Shown false, by a dispute it lost or as relying on a rejected claim:
-    /// `winner`, the challenger who won, takes the bonds of claims dropped
-    /// for relying on it.
-    Rejected {
-        /// The challenger who won.
-        winner: AccountId,
-    },
+    /// Shown false by a dispute it lost, made by a relayer slashed since, or
+    /// relying on a rejected claim.
+    Rejected,
     /// Its block's branch fell past the fork bound or was pruned before it
-    /// could join the chain. Nobody was shown wrong: its bond was returned.
+    /// could join the chain. Nobody was shown wrong.
     Stale,
+}
+
+/// Where a relayer's stake stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub enum StakeStatus {
+    /// It may claim.
+    Active,
+    /// It unstaked at `since`: no new claims; it may withdraw once the
+    /// delay has passed and no claim of its is pending.
+    Leaving {
+        /// When it unstaked.
+        since: u64,
+    },
+    /// A dispute on one of its claims was lost: the stake is gone and every
+    /// pending claim of the relayer is to be dropped. The record stays, so
+    /// the account cannot stake again.
+    Slashed,
+}
+
+/// A relayer's stake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct Stake {
+    /// What the program holds for it (0 once slashed).
+    #[serde(with = "amount")]
+    pub amount: u128,
+    /// Its claims still pending (not final, not closed).
+    pub pending: u32,
+    /// Active, leaving or slashed.
+    pub status: StakeStatus,
 }
 
 /// A dispute's parties.
@@ -372,7 +457,7 @@ impl Dispute {
     }
 }
 
-/// An amount the program pays out of the bonds it holds.
+/// An amount the program pays out of what it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub struct Payout {
     /// Who is paid.
@@ -380,6 +465,29 @@ pub struct Payout {
     /// How much.
     #[serde(with = "amount")]
     pub amount: u128,
+}
+
+/// What a call settles: amounts to pay out of what the program holds, and
+/// an amount to burn (to move where nothing can spend it).
+#[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct Settlement {
+    /// The payouts.
+    pub payouts: Vec<Payout>,
+    /// The amount burnt.
+    #[serde(with = "amount")]
+    pub burnt: u128,
+}
+
+impl Settlement {
+    /// One payout, nothing burnt.
+    pub fn pay(to: AccountId, amount: u128) -> Self {
+        Settlement { payouts: vec![Payout { to, amount }], burnt: 0 }
+    }
+
+    /// What leaves the program's holdings.
+    pub fn total(&self) -> u128 {
+        self.payouts.iter().fold(self.burnt, |t, p| t.saturating_add(p.amount))
+    }
 }
 
 /// A claim's id: Keccak-256 of a domain tag, the claimant, the claimed work
@@ -393,19 +501,10 @@ pub fn claim_id(claimant: &AccountId, work: &Work, steps: u64) -> ClaimId {
     keccak256(&data)
 }
 
-/// Accepts the proof of work of a header whose claim became final: its
-/// challenge window settled it.
-struct Settled;
-
-impl PowVerifier for Settled {
-    fn verify(&self, _: &Hash, _: &[u8], _: u128) -> bool {
-        true
-    }
-}
-
 /// The fraud-proof state of an attestation: pending blocks, claims, closed
-/// claims and disputes, in [`Table`]s loadable in part (see
-/// [`crate::store`]). Empty outside [`PowMode::FraudProof`].
+/// claims, disputes, stakes and cache claims' programs, in [`Table`]s
+/// loadable in part (see [`crate::store`]). Empty outside
+/// [`PowMode::FraudProof`].
 #[derive(Clone, Debug)]
 pub struct FraudState {
     pending: Table<Hash, PendingBlock>,
@@ -413,6 +512,8 @@ pub struct FraudState {
     claims: Table<ClaimId, WorkClaim>,
     closed: Table<ClaimId, Closed>,
     disputes: Table<DisputeId, Dispute>,
+    stakes: Table<AccountId, Stake>,
+    programs: Table<ClaimId, Vec<u8>>,
 }
 
 impl FraudState {
@@ -424,6 +525,8 @@ impl FraudState {
             claims: Table::new(),
             closed: Table::new(),
             disputes: Table::new(),
+            stakes: Table::new(),
+            programs: Table::new(),
         }
     }
 
@@ -435,6 +538,8 @@ impl FraudState {
             claims: Table::partial(),
             closed: Table::partial(),
             disputes: Table::partial(),
+            stakes: Table::partial(),
+            programs: Table::partial(),
         }
     }
 
@@ -458,12 +563,24 @@ impl FraudState {
         self.disputes.get(id)
     }
 
+    /// A relayer's stake.
+    pub fn stake(&self, relayer: &AccountId) -> Option<&Stake> {
+        self.stakes.get(relayer)
+    }
+
+    /// The programs a pending or final cache claim stores.
+    pub fn programs(&self, cache_claim: &ClaimId) -> Option<&[u8]> {
+        self.programs.get(cache_claim).map(Vec::as_slice)
+    }
+
     pub(crate) fn records(&self, out: &mut Vec<StoredChange>) {
         self.pending.stored_records(tags::PENDING, out);
         self.windows.stored_records(tags::PENDING_WINDOW, out);
         self.claims.stored_records(tags::CLAIM, out);
         self.closed.stored_records(tags::CLOSED, out);
         self.disputes.stored_records(tags::DISPUTE, out);
+        self.stakes.stored_records(tags::STAKE, out);
+        self.programs.stored_records(tags::PROGRAMS, out);
     }
 
     pub(crate) fn settle(&mut self) {
@@ -472,6 +589,8 @@ impl FraudState {
         self.claims.settle();
         self.closed.settle();
         self.disputes.settle();
+        self.stakes.settle();
+        self.programs.settle();
     }
 
     pub(crate) fn load(&mut self, tag: u8, key: &[u8], value: Option<&[u8]>) -> Result<(), StoreError> {
@@ -481,6 +600,8 @@ impl FraudState {
             tags::CLAIM => self.claims.load_stored(key, value),
             tags::CLOSED => self.closed.load_stored(key, value),
             tags::DISPUTE => self.disputes.load_stored(key, value),
+            tags::STAKE => self.stakes.load_stored(key, value),
+            tags::PROGRAMS => self.programs.load_stored(key, value),
             _ => Err(StoreError::UnknownTag),
         }
     }
@@ -491,6 +612,8 @@ impl FraudState {
         self.claims.stored_misses(tags::CLAIM, out);
         self.closed.stored_misses(tags::CLOSED, out);
         self.disputes.stored_misses(tags::DISPUTE, out);
+        self.stakes.stored_misses(tags::STAKE, out);
+        self.programs.stored_misses(tags::PROGRAMS, out);
     }
 
     pub(crate) fn make_strict(&mut self) {
@@ -499,6 +622,8 @@ impl FraudState {
         self.claims.make_strict(tags::CLAIM);
         self.closed.make_strict(tags::CLOSED);
         self.disputes.make_strict(tags::DISPUTE);
+        self.stakes.make_strict(tags::STAKE);
+        self.programs.make_strict(tags::PROGRAMS);
     }
 
     pub(crate) fn changes(&self, out: &mut Vec<StoredChange>) {
@@ -507,6 +632,8 @@ impl FraudState {
         self.claims.stored_changes(tags::CLAIM, out);
         self.closed.stored_changes(tags::CLOSED, out);
         self.disputes.stored_changes(tags::DISPUTE, out);
+        self.stakes.stored_changes(tags::STAKE, out);
+        self.programs.stored_changes(tags::PROGRAMS, out);
     }
 
     /// The seed hash of a block at `height` whose parent is the pending
@@ -545,35 +672,46 @@ impl FraudState {
         }
     }
 
-    /// Record a new pending claim.
-    fn open_claim(
-        &mut self,
-        claimant: &AccountId,
-        work: Work,
-        steps: u64,
-        bond: u128,
-        now: u64,
-    ) -> Result<ClaimId, Error> {
+    /// The active stake of `relayer`, about to back one more claim.
+    fn backing(&self, relayer: &AccountId) -> Result<Stake, Error> {
+        match self.stakes.get(relayer) {
+            Some(s) if s.status == StakeStatus::Active => Ok(*s),
+            Some(Stake { status: StakeStatus::Slashed, .. }) => Err(Error::StakeSlashed),
+            _ => Err(Error::NotStaked),
+        }
+    }
+
+    /// Record a new pending claim of a staked relayer.
+    fn open_claim(&mut self, claimant: &AccountId, work: Work, steps: u64, now: u64) -> Result<ClaimId, Error> {
         if steps == 0 {
             return Err(Error::ZeroSteps);
         }
+        let mut stake = self.backing(claimant)?;
         let id = claim_id(claimant, &work, steps);
         if self.claims.contains_key(&id) || self.closed.contains_key(&id) {
             return Err(Error::ClaimExists);
         }
+        stake.pending = stake.pending.checked_add(1).ok_or(Error::StakeLocked)?;
+        self.stakes.insert(*claimant, stake);
         self.claims.insert(
             id,
             WorkClaim {
                 work,
                 steps,
                 claimant: *claimant,
-                bond,
                 clock: ChallengeClock::start(now),
                 open: 0,
                 state: ClaimState::Pending,
             },
         );
         Ok(id)
+    }
+
+    /// One pending claim of `relayer` fewer.
+    fn release_stake(&mut self, relayer: &AccountId) {
+        if let Some(s) = self.stakes.get_mut(relayer) {
+            s.pending = s.pending.saturating_sub(1);
+        }
     }
 
     /// One claim of `block` fewer: the last takes the block's records.
@@ -592,9 +730,34 @@ impl FraudState {
     fn close(&mut self, id: &ClaimId, claim: &WorkClaim, how: Closed) {
         self.claims.remove(id);
         self.closed.insert(*id, how);
-        if let Work::Header { block, .. } = claim.work {
-            self.release_block(&block);
+        self.release_stake(&claim.claimant);
+        match claim.work {
+            Work::Header { block, .. } => self.release_block(&block),
+            Work::Cache { .. } => {
+                self.programs.remove(id);
+            }
         }
+    }
+
+    /// Why the pending claim `c` is to be dropped, if it is: its claimant
+    /// was slashed, its cache claim was rejected, or its parent claim was
+    /// closed while its parent block is not final.
+    fn drop_reason(&self, chain: &HeaderChain, c: &WorkClaim) -> Result<Option<Closed>, Error> {
+        if matches!(self.stakes.get(&c.claimant), Some(Stake { status: StakeStatus::Slashed, .. })) {
+            return Ok(Some(Closed::Rejected));
+        }
+        let Work::Header { block, parent, cache, .. } = c.work else {
+            return Ok(None);
+        };
+        if let Some(Closed::Rejected) = self.closed.get(&cache) {
+            return Ok(Some(Closed::Rejected));
+        }
+        let Some(pc) = parent else { return Ok(None) };
+        let prev = self.pending.get(&block).map(|b| b.entry.prev).ok_or(Error::UnknownBlock)?;
+        if chain.get(&prev).is_some() {
+            return Ok(None);
+        }
+        Ok(self.closed.get(&pc).copied())
     }
 }
 
@@ -614,7 +777,7 @@ impl Attestation {
         }
     }
 
-    /// Pending blocks, claims and disputes.
+    /// Pending blocks, claims, disputes and stakes.
     pub fn fraud(&self) -> &FraudState {
         &self.fraud
     }
@@ -627,28 +790,72 @@ impl Attestation {
         Ok(p)
     }
 
-    /// Claim (anyone, on the config's cache bond) that running the cache part
-    /// from seed key `key` for `steps` steps ends with `commit`, at clock
-    /// time `now`. Returns the claim's id.
+    /// Stake (the relayer `relayer`) the config's stake, at clock time
+    /// `now`: it may then claim. Returns the amount the program collects
+    /// from the relayer. Refused if the relayer has a stake, or was slashed.
+    pub fn stake(&mut self, relayer: &AccountId, _now: u64) -> Result<u128, Error> {
+        let p = self.fraud_params()?;
+        if self.fraud.stakes.contains_key(relayer) {
+            return Err(Error::StakeExists);
+        }
+        self.fraud.stakes.insert(*relayer, Stake { amount: p.stake, pending: 0, status: StakeStatus::Active });
+        Ok(p.stake)
+    }
+
+    /// Stop claiming (the relayer `relayer`), at clock time `now`: the
+    /// withdrawal delay starts.
+    pub fn unstake(&mut self, relayer: &AccountId, now: u64) -> Result<(), Error> {
+        self.fraud_params()?;
+        let mut s = self.fraud.backing(relayer)?;
+        s.status = StakeStatus::Leaving { since: now };
+        self.fraud.stakes.insert(*relayer, s);
+        Ok(())
+    }
+
+    /// Pay `relayer` its stake back (anyone may call it), at clock time
+    /// `now`, once it has unstaked, the withdrawal delay has passed and no
+    /// claim of its is pending. Its record goes: it may stake again.
+    pub fn withdraw(&mut self, relayer: &AccountId, now: u64) -> Result<Settlement, Error> {
+        let p = self.fraud_params()?;
+        let s = *self.fraud.stakes.get(relayer).ok_or(Error::NotStaked)?;
+        match s.status {
+            StakeStatus::Leaving { since } if now >= since.saturating_add(p.withdraw_delay) && s.pending == 0 => {}
+            StakeStatus::Slashed => return Err(Error::StakeSlashed),
+            _ => return Err(Error::StakeLocked),
+        }
+        self.fraud.stakes.remove(relayer);
+        Ok(Settlement::pay(*relayer, s.amount))
+    }
+
+    /// Claim (a staked relayer, `claimant`) that running the cache part from
+    /// seed key `work.key` for `work.steps` steps ends with `work.commit`, at
+    /// clock time `now`, storing the cache's superscalar `programs` (in the
+    /// machine's encoding), which must be those the commitment names.
+    /// Returns the claim's id.
     pub fn claim_cache(
         &mut self,
         claimant: &AccountId,
-        key: &Hash,
-        commit: &CacheCommit,
-        steps: u64,
+        work: &CacheWork,
+        programs: &[u8],
+        machine: &impl StepMachine,
         now: u64,
     ) -> Result<ClaimId, Error> {
-        let p = self.fraud_params()?;
-        self.fraud.open_claim(claimant, Work::Cache { key: *key, commit: *commit }, steps, p.cache_bond, now)
+        self.machine_params(machine)?;
+        machine.check_programs(&work.commit, programs)?;
+        let claimed = Work::Cache { key: work.key, commit: work.commit };
+        let id = self.fraud.open_claim(claimant, claimed, work.steps, now)?;
+        self.fraud.programs.insert(id, programs.to_vec());
+        Ok(id)
     }
 
-    /// Claim (anyone, on the config's header bond) a header with its
-    /// RandomX hash and the steps it takes from a cache claim, at clock time
-    /// `now`. The header is checked as [`Attestation::submit_header`] checks
-    /// one in `Unchecked` mode (links, timestamps, difficulty, transaction
-    /// root, fork bound), its parent may be pending, `work.r` must meet its
+    /// Claim (a staked relayer, `claimant`) a header with its RandomX hash
+    /// and the steps it takes from a cache claim, at clock time `now`. The
+    /// header is checked as [`Attestation::submit_header`] checks one in
+    /// `Unchecked` mode (links, timestamps, difficulty, transaction root,
+    /// fork bound), its parent may be pending, `work.r` must meet its
     /// difficulty, and `work.cache` must be a pending or final cache claim of
-    /// its seed. Returns the claim's id.
+    /// its seed. The block's entry is kept with it for
+    /// [`Attestation::finalize`]. Returns the claim's id.
     pub fn claim_header(
         &mut self,
         claimant: &AccountId,
@@ -658,7 +865,7 @@ impl Attestation {
         work: &HeaderWork,
         now: u64,
     ) -> Result<ClaimId, Error> {
-        let p = self.fraud_params()?;
+        self.fraud_params()?;
         let hashed = hash_block(header, tx_root, tx_count)?;
         let hash = hashed.hash;
         if self.chain.get(&hash).is_some() {
@@ -720,7 +927,7 @@ impl Attestation {
             _ => return Err(Error::BadCacheClaim),
         }
         let claimed = Work::Header { block: hash, parent, cache: work.cache, r: work.r };
-        let id = self.fraud.open_claim(claimant, claimed, work.steps, p.header_bond, now)?;
+        let id = self.fraud.open_claim(claimant, claimed, work.steps, now)?;
         if let Some(w) = window {
             self.fraud.windows.insert(hash, w);
         }
@@ -728,10 +935,11 @@ impl Attestation {
         Ok(id)
     }
 
-    /// Challenge (anyone, on the config's challenger bond) the pending claim
-    /// `claim` while its window runs, at clock time `now`: a dispute of
-    /// `challenger`'s own opens on the whole run, the claimant to move.
-    /// Returns its id.
+    /// Challenge (anyone, on the config's challenger bond, which the program
+    /// collects) the pending claim `claim` while its window runs, at clock
+    /// time `now`: a dispute of `challenger`'s own opens on the whole run,
+    /// the claimant to move. Refused for a claim that is to be dropped
+    /// ([`Attestation::drop_claim`]). Returns its id.
     pub fn challenge(
         &mut self,
         challenger: &AccountId,
@@ -747,6 +955,9 @@ impl Attestation {
         let id = (*claim, *challenger);
         if self.fraud.disputes.contains_key(&id) {
             return Err(Error::DisputeExists);
+        }
+        if self.fraud.drop_reason(&self.chain, &c)?.is_some() {
+            return Err(Error::ClaimDroppable);
         }
         let (start, end) = match c.work {
             Work::Cache { key, commit } => (machine.cache_start(&key), machine.cache_end(&commit)),
@@ -844,7 +1055,9 @@ impl Attestation {
     /// The claimant's last move (`caller`, at clock time `now`), once the
     /// disputed range is one step: the witness of that step. If it steps the
     /// agreed root to the claimed one the claimant wins, else the
-    /// challenger. A witness that does not match the agreed root is refused.
+    /// challenger. A witness that does not match the agreed root is refused,
+    /// changing nothing. A step of a hash part may read the programs stored
+    /// with the claim's cache claim.
     pub fn one_step(
         &mut self,
         caller: &AccountId,
@@ -852,20 +1065,26 @@ impl Attestation {
         witness: &[u8],
         machine: &impl StepMachine,
         now: u64,
-    ) -> Result<Vec<Payout>, Error> {
+    ) -> Result<Settlement, Error> {
         self.machine_params(machine)?;
         let d = self.move_of(id, caller, Party::Claimant, now)?;
         if d.hi - d.lo != 1 {
             return Err(Error::BadMove);
         }
-        let next = machine.step(&d.lo_root, witness)?;
+        let cache = match self.fraud.claims.get(&id.0).map(|c| c.work) {
+            Some(Work::Header { cache, .. }) => Some(cache),
+            _ => None,
+        };
+        let programs = &self.fraud.programs;
+        let stored = || cache.and_then(|c| programs.get(&c)).map(Vec::as_slice);
+        let next = machine.step(&d.lo_root, witness, &stored)?;
         let winner = if next == d.hi_root { Party::Claimant } else { Party::Challenger };
-        Ok(self.resolve(id, winner, now))
+        self.resolve(id, winner, now)
     }
 
     /// Give up the dispute `id` (either party, `caller`, at any time): the
     /// other party wins.
-    pub fn concede(&mut self, caller: &AccountId, id: &DisputeId, now: u64) -> Result<Vec<Payout>, Error> {
+    pub fn concede(&mut self, caller: &AccountId, id: &DisputeId, now: u64) -> Result<Settlement, Error> {
         self.fraud_params()?;
         self.fraud.disputes.get(id).ok_or(Error::UnknownDispute)?;
         let c = self.fraud.claims.get(&id.0).ok_or(Error::UnknownClaim)?;
@@ -876,15 +1095,18 @@ impl Attestation {
         } else {
             return Err(Error::NotYourMove);
         };
-        Ok(self.resolve(id, winner, now))
+        self.resolve(id, winner, now)
     }
 
     /// End the dispute `id` (anyone) once the party to move has let its
-    /// deadline pass by clock time `now`: the other party wins.
-    pub fn timeout(&mut self, id: &DisputeId, now: u64) -> Result<Vec<Payout>, Error> {
+    /// deadline pass by clock time `now`: the other party wins. A claimant
+    /// does not lose this way a claim that is to be dropped
+    /// ([`Attestation::drop_claim`]), which it may be unable to defend (its
+    /// cache claim's programs gone): drop the claim, then close the dispute.
+    pub fn timeout(&mut self, id: &DisputeId, now: u64) -> Result<Settlement, Error> {
         self.fraud_params()?;
         let d = self.fraud.disputes.get(id).ok_or(Error::UnknownDispute)?;
-        self.fraud.claims.get(&id.0).ok_or(Error::UnknownClaim)?;
+        let c = *self.fraud.claims.get(&id.0).ok_or(Error::UnknownClaim)?;
         if now <= d.deadline {
             return Err(Error::DeadlineNotPassed);
         }
@@ -892,25 +1114,32 @@ impl Attestation {
             Party::Claimant => Party::Challenger,
             Party::Challenger => Party::Claimant,
         };
-        Ok(self.resolve(id, winner, now))
+        if winner == Party::Challenger && self.fraud.drop_reason(&self.chain, &c)?.is_some() {
+            return Err(Error::ClaimDroppable);
+        }
+        self.resolve(id, winner, now)
     }
 
     /// Close the dispute `id` (anyone) on a claim that closed meanwhile, by
     /// another dispute or a drop: the challenger's bond is returned.
-    pub fn close_dispute(&mut self, id: &DisputeId) -> Result<Vec<Payout>, Error> {
+    pub fn close_dispute(&mut self, id: &DisputeId) -> Result<Settlement, Error> {
         self.fraud_params()?;
         let d = self.fraud.disputes.get(id).cloned().ok_or(Error::UnknownDispute)?;
         if self.fraud.claims.contains_key(&id.0) {
             return Err(Error::DisputeLive);
         }
         self.fraud.disputes.remove(id);
-        Ok(vec![Payout { to: id.1, amount: d.bond }])
+        Ok(Settlement::pay(id.1, d.bond))
     }
 
     /// End the open dispute `id`, on a pending claim, in `winner`'s favour.
-    fn resolve(&mut self, id: &DisputeId, winner: Party, now: u64) -> Vec<Payout> {
-        let d = self.fraud.disputes.remove(id).expect("an open dispute");
-        let mut c = *self.fraud.claims.get(&id.0).expect("a pending claim");
+    /// A claimant who wins takes the challenger's bond; a challenger who
+    /// wins slashes the claimant's stake, takes its share and its bond back,
+    /// and the claim is rejected.
+    fn resolve(&mut self, id: &DisputeId, winner: Party, now: u64) -> Result<Settlement, Error> {
+        let p = self.fraud_params()?;
+        let d = self.fraud.disputes.remove(id).ok_or(Error::UnknownDispute)?;
+        let mut c = *self.fraud.claims.get(&id.0).ok_or(Error::UnknownClaim)?;
         match winner {
             Party::Claimant => {
                 c.open -= 1;
@@ -918,24 +1147,32 @@ impl Attestation {
                     c.clock.resume(now);
                 }
                 self.fraud.claims.insert(id.0, c);
-                vec![Payout { to: c.claimant, amount: d.bond }]
+                Ok(Settlement::pay(c.claimant, d.bond))
             }
             Party::Challenger => {
-                self.fraud.close(&id.0, &c, Closed::Rejected { winner: id.1 });
-                vec![Payout { to: id.1, amount: d.bond.saturating_add(c.bond) }]
+                self.fraud.close(&id.0, &c, Closed::Rejected);
+                let mut s = *self.fraud.stakes.get(&c.claimant).ok_or(Error::NotStaked)?;
+                let slashed = s.amount;
+                s.amount = 0;
+                s.status = StakeStatus::Slashed;
+                self.fraud.stakes.insert(c.claimant, s);
+                let burnt = p.burnt(slashed);
+                let reward = slashed - burnt;
+                Ok(Settlement { payouts: vec![Payout { to: id.1, amount: d.bond.saturating_add(reward) }], burnt })
             }
         }
     }
 
     /// Make the pending claim `id` final (anyone), at clock time `now`, once
     /// its window has run with no dispute open, and for a header claim once
-    /// its cache claim and its parent block are final. The claimant's bond
-    /// is returned. A header joins the chain, which moves the tip if it is
-    /// the heaviest (the stall history records it); if it can no longer join
-    /// (its branch fell past the fork bound or was pruned), its claim closes
-    /// stale. A claim of a block made final meanwhile by another claim just
-    /// closes.
-    pub fn finalize(&mut self, id: &ClaimId, now: u64) -> Result<Vec<Payout>, Error> {
+    /// its cache claim and its parent block are final. A header joins the
+    /// chain with the entry its claim computed (see the module
+    /// documentation), which moves the tip if it is the heaviest (the stall
+    /// history records it); if it can no longer join (its branch fell past
+    /// the fork bound or was pruned), its claim closes stale. A claim of a
+    /// block made final meanwhile by another claim just closes. Refused for
+    /// a claim to be dropped ([`Attestation::drop_claim`]).
+    pub fn finalize(&mut self, id: &ClaimId, now: u64) -> Result<(), Error> {
         let p = self.fraud_params()?;
         let mut c = *self.fraud.claims.get(id).ok_or(Error::UnknownClaim)?;
         if c.state != ClaimState::Pending {
@@ -944,11 +1181,14 @@ impl Attestation {
         if c.open > 0 || c.clock.elapsed_at(now) < p.challenge_window {
             return Err(Error::NotFinalYet);
         }
-        let refund = vec![Payout { to: c.claimant, amount: c.bond }];
+        if matches!(self.fraud.stakes.get(&c.claimant), Some(Stake { status: StakeStatus::Slashed, .. })) {
+            return Err(Error::ClaimDroppable);
+        }
         let Work::Header { block, parent, cache, .. } = c.work else {
             c.state = ClaimState::Final;
             self.fraud.claims.insert(*id, c);
-            return Ok(refund);
+            self.fraud.release_stake(&c.claimant);
+            return Ok(());
         };
         match self.fraud.claims.get(&cache) {
             Some(WorkClaim { state: ClaimState::Final, .. }) => {}
@@ -966,7 +1206,7 @@ impl Attestation {
                 None => true,
                 Some(pc) => match (self.fraud.claims.contains_key(&pc), self.fraud.closed.get(&pc)) {
                     // Pending, or rejected: wait, or drop.
-                    (true, _) | (false, Some(Closed::Rejected { .. })) => return Err(Error::NotFinalYet),
+                    (true, _) | (false, Some(Closed::Rejected)) => return Err(Error::NotFinalYet),
                     // Stale, or final and pruned since.
                     (false, _) => true,
                 },
@@ -974,8 +1214,10 @@ impl Attestation {
         };
         if !stale && self.chain.get(&block).is_none() {
             let before = self.tip_time();
-            match self.chain.submit_header(&b.header, &b.tx_root, b.tx_count, &Settled) {
-                Ok(_) => {
+            let windows = &self.fraud.windows;
+            let child_window = || windows.get(&block).cloned().ok_or(Error::InsufficientHistory);
+            match self.chain.insert_settled(b.entry, b.difficulty, child_window) {
+                Ok(()) => {
                     let after = self.tip_time();
                     self.stalls.advance(now, before, after);
                 }
@@ -986,43 +1228,31 @@ impl Attestation {
             self.fraud.close(id, &c, Closed::Stale);
         } else {
             self.fraud.claims.remove(id);
+            self.fraud.release_stake(&c.claimant);
             self.fraud.release_block(&block);
         }
-        Ok(refund)
+        Ok(())
     }
 
-    /// Drop (anyone) the pending header claim `id` whose cache claim was
-    /// rejected, or whose parent claim was closed while its parent block is
-    /// not final. Relying on a rejected claim, it is rejected too, and its
-    /// bond goes to the challenger who won against the claim relied on
-    /// (disputes open on it are closed with [`Attestation::close_dispute`]);
-    /// relying on a stale one, it is stale too, once no dispute on it is
-    /// open, and its bond is returned.
-    pub fn drop_claim(&mut self, id: &ClaimId) -> Result<Vec<Payout>, Error> {
+    /// Drop (anyone) the pending claim `id` if its claimant was slashed, if
+    /// it is a header claim whose cache claim was rejected, or whose parent
+    /// claim was closed while its parent block is not final. It closes as
+    /// the claim relied on did: rejected (disputes open on it are then
+    /// closed with [`Attestation::close_dispute`], their bonds returned), or
+    /// stale, once no dispute on it is open. Nobody is slashed for a dropped
+    /// claim.
+    pub fn drop_claim(&mut self, id: &ClaimId) -> Result<(), Error> {
         self.fraud_params()?;
         let c = *self.fraud.claims.get(id).ok_or(Error::UnknownClaim)?;
-        let Work::Header { block, parent, cache, .. } = c.work else {
+        if c.state != ClaimState::Pending {
             return Err(Error::NotDroppable);
-        };
-        let rejected_cache = match self.fraud.closed.get(&cache) {
-            Some(r @ Closed::Rejected { .. }) => Some(*r),
-            _ => None,
-        };
-        let prev = self.fraud.pending.get(&block).map(|b| b.entry.prev).ok_or(Error::UnknownBlock)?;
-        let how = match (rejected_cache, parent) {
-            (Some(r), _) => r,
-            (None, Some(pc)) if self.chain.get(&prev).is_none() => {
-                *self.fraud.closed.get(&pc).ok_or(Error::NotDroppable)?
-            }
-            _ => return Err(Error::NotDroppable),
-        };
-        let to = match how {
-            Closed::Rejected { winner } => winner,
-            Closed::Stale if c.open > 0 => return Err(Error::NotDroppable),
-            Closed::Stale => c.claimant,
-        };
+        }
+        let how = self.fraud.drop_reason(&self.chain, &c)?.ok_or(Error::NotDroppable)?;
+        if how == Closed::Stale && c.open > 0 {
+            return Err(Error::NotDroppable);
+        }
         self.fraud.close(id, &c, how);
-        Ok(vec![Payout { to, amount: c.bond }])
+        Ok(())
     }
 }
 

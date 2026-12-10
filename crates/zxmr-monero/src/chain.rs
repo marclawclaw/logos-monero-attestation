@@ -616,22 +616,70 @@ impl HeaderChain {
                 .checked_add(difficulty)
                 .ok_or(Error::DifficultyOverflow)?,
         };
+        self.insert_entry(entry, &parent, fork_height, difficulty, || {
+            let mut child = window;
+            child.push(entry.timestamp, difficulty, DIFFICULTY_BLOCKS_COUNT)?;
+            Ok(child)
+        })?;
+        Ok(entry.hash)
+    }
+
+    /// Add a header checked earlier, when the attestation took a claim of it
+    /// ([`crate::fraud`]): its `entry` and `difficulty` as computed then from
+    /// its parent, and `child_window`, the difficulty window up to it, which
+    /// only a block off the main chain needs. Every check
+    /// [`HeaderChain::submit_header`] makes is a function of the header and
+    /// its ancestors, which the block hash fixes, except two that depend on
+    /// the chain as it is now and are made again: the parent must be in the
+    /// chain (not pruned) and its branch within the fork bound. A block
+    /// already in the chain is accepted again.
+    pub(crate) fn insert_settled(
+        &mut self,
+        entry: HeaderEntry,
+        difficulty: u128,
+        child_window: impl FnOnce() -> Result<Window, Error>,
+    ) -> Result<(), Error> {
+        if self.get(&entry.hash).is_some() {
+            return Ok(());
+        }
+        let parent = *self.get(&entry.prev).ok_or(Error::UnknownParent)?;
+        if parent.height + 1 != entry.height
+            || parent.cumulative_difficulty.checked_add(difficulty) != Some(entry.cumulative_difficulty)
+        {
+            return Err(Error::UnknownParent);
+        }
+        let fork_height = self.fork_height_of(&parent)?;
+        if self.too_deep(fork_height) {
+            return Err(Error::ForkTooDeep);
+        }
+        self.insert_entry(entry, &parent, fork_height, difficulty, child_window)
+    }
+
+    /// Add the checked `entry`, a child of `parent` on a branch from
+    /// `fork_height`, moving the tip if it is the heaviest; `child_window`
+    /// gives the difficulty window up to it, kept if it is off the main chain.
+    fn insert_entry(
+        &mut self,
+        entry: HeaderEntry,
+        parent: &HeaderEntry,
+        fork_height: u64,
+        difficulty: u128,
+        child_window: impl FnOnce() -> Result<Window, Error>,
+    ) -> Result<(), Error> {
         self.entries.insert(entry.hash, entry);
         if parent.hash == self.head.tip.hash {
             // The common case: the main chain grows.
             let mut main = self.main_window.get(&()).cloned().ok_or(Error::InsufficientHistory)?;
             main.push(entry.timestamp, difficulty, self.main_window_len())?;
             self.main_window.insert((), main);
-            self.main.insert(height, entry.hash);
+            self.main.insert(entry.height, entry.hash);
             self.set_tip(entry);
         } else if entry.cumulative_difficulty > self.head.tip.cumulative_difficulty {
             self.reorganise_to(entry)?;
         } else {
-            let mut child = window;
-            child.push(entry.timestamp, difficulty, DIFFICULTY_BLOCKS_COUNT)?;
-            self.windows.insert(entry.hash, Branch { fork_height, window: child });
+            self.windows.insert(entry.hash, Branch { fork_height, window: child_window()? });
         }
-        Ok(entry.hash)
+        Ok(())
     }
 
     /// Make `tip`, off the main chain, its tip. The blocks it displaces get

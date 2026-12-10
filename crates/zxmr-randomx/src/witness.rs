@@ -192,7 +192,7 @@ impl Memory for WitnessMemory<'_> {
 
 /// Whether `programs` are eight superscalar programs [`superscalar::execute`]
 /// runs without going out of bounds.
-fn programs_well_formed(programs: &[superscalar::Program]) -> bool {
+pub fn programs_well_formed(programs: &[superscalar::Program]) -> bool {
     programs.len() == CACHE_ACCESSES
         && programs.iter().all(|p| {
             p.instructions.len() <= SUPERSCALAR_MAX_SIZE

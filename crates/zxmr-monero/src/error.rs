@@ -127,6 +127,21 @@ pub enum Error {
     DeadlineNotPassed,
     /// The witness does not match the state it steps from.
     BadWitness,
+    /// A cache claim's programs are not those its commitments name.
+    BadPrograms,
+    /// The relayer has a stake already, or had one slashed.
+    StakeExists,
+    /// The relayer has no stake it may claim on: none, or it is leaving.
+    NotStaked,
+    /// The relayer's stake was slashed.
+    StakeSlashed,
+    /// The stake cannot be withdrawn yet: the relayer has not unstaked, the
+    /// delay has not passed, or a claim of its is pending.
+    StakeLocked,
+    /// The claim is to be dropped (its claimant was slashed, or it relies on
+    /// a rejected claim): it can be neither challenged, won by a timeout,
+    /// nor finalized.
+    ClaimDroppable,
 }
 
 impl fmt::Display for Error {
