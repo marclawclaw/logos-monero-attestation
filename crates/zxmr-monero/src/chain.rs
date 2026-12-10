@@ -13,9 +13,14 @@
 //! the main chain; a heavier fork reorganises it, so competing headers settle
 //! as soon as one branch outweighs the other. Transaction validity and the
 //! miner transaction are not checked, so the client assumes an honest majority
-//! of hash power, and the future-timestamp limit is not checked because there
-//! is no trusted clock. Without a proof-of-work check, "heaviest" means
-//! nothing: anyone can forge a heavier chain.
+//! of hash power. Monero's future-timestamp limit (two hours ahead of the
+//! node's clock) is checked against the caller's clock by
+//! [`HeaderChain::submit_header_at`]. Without a proof-of-work check,
+//! "heaviest" means nothing: anyone can forge a heavier chain.
+//!
+//! A client follows one [`Network`], fixed when it starts, and has an
+//! attestation id ([`ChainHead::attestation`]): what a bridge market names to
+//! say which source of Monero chain state it trusts.
 //!
 //! The state is kept in [`Table`]s so that a program can load only the
 //! records a header needs (see [`crate::store`]): the tip lives in the small
@@ -30,7 +35,9 @@
 //! point falls deeper, its blocks can no longer be extended or become the main
 //! chain, and anyone may delete them with [`HeaderChain::prune_fork`]. Without
 //! a proof-of-work check this bounds what fake forks can cost only in time:
-//! they stay until pruned.
+//! they stay until pruned. A pruned block leaves a small marker for good, so
+//! that it still reads as orphaned ([`BlockStatus::Orphaned`]) rather than
+//! unknown.
 
 use alloc::vec::Vec;
 
@@ -40,7 +47,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     block::{hash_block, InclusionProof},
     difficulty::{next_difficulty, DIFFICULTY_BLOCKS_COUNT},
+    keys::Network,
     store::{Misses, Partial, StoreError, StoredChange, Table},
+    util::keccak256,
     Error, Hash,
 };
 
@@ -55,6 +64,9 @@ pub const TIMESTAMP_CHECK_WINDOW: usize = 60;
 /// Main-chain blocks kept in the height index (with their entries), about 30
 /// days: evidence about an older block is refused as unknown.
 pub const KEEP_HEADERS: u64 = 21_600;
+/// Monero's limit on how far ahead of a node's clock a block's timestamp may
+/// be (`CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT`), in seconds.
+pub const FUTURE_TIME_LIMIT: u64 = 7200;
 /// The default for [`ChainHead::max_fork_depth`]. Monero's deepest
 /// reorganisation so far was 18 blocks.
 pub const DEFAULT_MAX_FORK_DEPTH: u64 = 50;
@@ -87,12 +99,40 @@ pub struct Inclusion {
     pub confirmations: u64,
 }
 
-/// A view of the Monero chain that can place a transaction in it.
+/// What a chain view knows of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub enum BlockStatus {
+    /// On the main chain.
+    Main,
+    /// Known, and off the main chain: a reorganisation left it behind.
+    Orphaned,
+    /// Never seen, or forgotten (pruned): nothing can be said about it.
+    Unknown,
+}
+
+/// A view of the Monero chain that can place a transaction in it: a source of
+/// chain state a bridge market trusts.
 pub trait ChainView {
     /// Check `proof` places `tx_hash` in a main-chain block and say where.
     fn verify_inclusion(&self, tx_hash: &Hash, proof: &InclusionProof) -> Result<Inclusion, Error>;
+    /// What is known of the block `hash`.
+    fn block_status(&self, hash: &Hash) -> BlockStatus;
     /// Whether the block `hash` is known and on the main chain.
-    fn is_on_main_chain(&self, hash: &Hash) -> bool;
+    fn is_on_main_chain(&self, hash: &Hash) -> bool {
+        self.block_status(hash) == BlockStatus::Main
+    }
+    /// The source's identity: what a market records to name it.
+    fn attestation(&self) -> Hash;
+    /// The Monero network it follows.
+    fn network(&self) -> Network;
+    /// How far below the tip a fork may start and still become the main
+    /// chain: a reorganisation deeper than this is never followed.
+    fn max_fork_depth(&self) -> u64;
+    /// Main-chain blocks below the tip whose transactions it can still place
+    /// (older evidence is refused as unknown).
+    fn retention(&self) -> u64 {
+        KEEP_HEADERS
+    }
 }
 
 /// A known header.
@@ -225,6 +265,12 @@ pub struct ChainHead {
     /// blocks of difficulty history, so a fork from up to this depth can be
     /// checked; a fork from deeper is refused, and its blocks may be pruned.
     pub max_fork_depth: u64,
+    /// The Monero network followed, fixed when the client starts.
+    pub network: Network,
+    /// The client's attestation id ([`ChainView::attestation`]), fixed when it
+    /// starts: by default a hash of its network, fork bound and checkpoint
+    /// ([`HeaderChain::default_attestation`]).
+    pub attestation: Hash,
 }
 
 /// Table tags of the light client's records (see [`crate::store`]).
@@ -239,6 +285,8 @@ pub mod tags {
     pub const SEED: u8 = 0x04;
     /// The main chain's difficulty window: one record, key `()`.
     pub const MAIN_WINDOW: u8 = 0x05;
+    /// Markers of pruned fork blocks (their height), by hash.
+    pub const ORPHAN: u8 = 0x06;
 }
 
 /// The light client's state (see the module documentation).
@@ -250,6 +298,7 @@ pub struct HeaderChain {
     windows: Table<Hash, Branch>,
     seeds: Table<u64, Hash>,
     main_window: Table<(), Window>,
+    orphans: Table<Hash, u64>,
 }
 
 impl HeaderChain {
@@ -266,6 +315,18 @@ impl HeaderChain {
     /// `max_fork_depth` blocks below the tip (less than [`KEEP_HEADERS`]).
     /// The bound cannot change afterwards.
     pub fn from_checkpoint_with(
+        checkpoint: &[CheckpointEntry],
+        seeds: &[(u64, Hash)],
+        max_fork_depth: u64,
+    ) -> Result<Self, Error> {
+        Self::from_checkpoint_on(Network::Mainnet, checkpoint, seeds, max_fork_depth)
+    }
+
+    /// [`HeaderChain::from_checkpoint_with`] following `network`. The
+    /// attestation id is [`HeaderChain::default_attestation`]; replace it with
+    /// [`HeaderChain::with_attestation`].
+    pub fn from_checkpoint_on(
+        network: Network,
         checkpoint: &[CheckpointEntry],
         seeds: &[(u64, Hash)],
         max_fork_depth: u64,
@@ -289,13 +350,15 @@ impl HeaderChain {
             timestamp: last.timestamp,
             cumulative_difficulty: last.cumulative_difficulty,
         };
+        let attestation = Self::default_attestation(network, max_fork_depth, &checkpoint[0].hash, &tip.hash);
         let mut chain = HeaderChain {
-            head: ChainHead { tip, base: tip.height, max_fork_depth },
+            head: ChainHead { tip, base: tip.height, max_fork_depth, network, attestation },
             entries: Table::new(),
             main: Table::new(),
             windows: Table::new(),
             seeds: Table::new(),
             main_window: Table::new(),
+            orphans: Table::new(),
         };
         chain.entries.insert(tip.hash, tip);
         chain.main.insert(tip.height, tip.hash);
@@ -313,6 +376,25 @@ impl HeaderChain {
         Ok(chain)
     }
 
+    /// The attestation id a client gets by default: a hash of its network,
+    /// fork bound and checkpoint (first and last block).
+    pub fn default_attestation(network: Network, max_fork_depth: u64, first: &Hash, last: &Hash) -> Hash {
+        let mut data = Vec::with_capacity(48 + 64);
+        data.extend_from_slice(b"zXMR attestation: header chain v1");
+        data.push(network as u8);
+        data.extend_from_slice(&max_fork_depth.to_le_bytes());
+        data.extend_from_slice(first);
+        data.extend_from_slice(last);
+        keccak256(&data)
+    }
+
+    /// The same client under attestation id `attestation`: for instance the
+    /// account of the program that runs it.
+    pub fn with_attestation(mut self, attestation: Hash) -> Self {
+        self.head.attestation = attestation;
+        self
+    }
+
     /// A chain holding only `head`, its records to be loaded (see
     /// [`crate::store`]).
     pub fn partial(head: ChainHead) -> Self {
@@ -323,6 +405,7 @@ impl HeaderChain {
             windows: Table::partial(),
             seeds: Table::partial(),
             main_window: Table::partial(),
+            orphans: Table::partial(),
         }
     }
 
@@ -340,6 +423,7 @@ impl HeaderChain {
         self.windows.stored_records(tags::WINDOW, &mut out);
         self.seeds.stored_records(tags::SEED, &mut out);
         self.main_window.stored_records(tags::MAIN_WINDOW, &mut out);
+        self.orphans.stored_records(tags::ORPHAN, &mut out);
         out
     }
 
@@ -350,6 +434,7 @@ impl HeaderChain {
         self.windows.settle();
         self.seeds.settle();
         self.main_window.settle();
+        self.orphans.settle();
     }
 
     /// The tip of the main chain.
@@ -428,8 +513,29 @@ impl HeaderChain {
         }
     }
 
+    /// [`HeaderChain::submit_header`], refusing a header timestamped more than
+    /// [`FUTURE_TIME_LIMIT`] after `now` (Unix seconds), as a Monero node
+    /// refuses one ahead of its clock. A program must use this: a far-future
+    /// tip would make a stalled client look up to date.
+    pub fn submit_header_at(
+        &mut self,
+        header: &[u8],
+        tx_root: &Hash,
+        tx_count: u64,
+        pow: &impl PowVerifier,
+        now: u64,
+    ) -> Result<Hash, Error> {
+        let hashed = hash_block(header, tx_root, tx_count)?;
+        if self.get(&hashed.hash).is_none() && hashed.header.timestamp > now.saturating_add(FUTURE_TIME_LIMIT) {
+            return Err(Error::TimestampTooLate);
+        }
+        self.submit_header(header, tx_root, tx_count, pow)
+    }
+
     /// Check and add a header, given the root of its transaction tree and its
-    /// transaction count (both from the block). Returns the block hash.
+    /// transaction count (both from the block). Returns the block hash. The
+    /// future-timestamp limit is not checked: see
+    /// [`HeaderChain::submit_header_at`].
     ///
     /// Anyone may submit a header; one already known is accepted again
     /// without checks.
@@ -552,8 +658,10 @@ impl HeaderChain {
     /// within the bound, refuses the whole call. Returns how many blocks
     /// were deleted.
     ///
-    /// Nothing else needs these blocks: evidence must be in the main chain,
-    /// and a block that is gone counts as off it.
+    /// Nothing else needs these blocks: evidence must be in the main chain.
+    /// Each leaves a marker for good (its hash and height, about 40 bytes) so
+    /// that it still reads as [`BlockStatus::Orphaned`]: a bridge may need to
+    /// know, at any later time, that a justified spend's block was orphaned.
     pub fn prune_fork(&mut self, hashes: &[Hash]) -> Result<u64, Error> {
         let mut pruned = 0;
         for hash in hashes {
@@ -567,6 +675,9 @@ impl HeaderChain {
             }
             self.entries.remove(hash);
             self.windows.remove(hash);
+            if let Some(e) = entry {
+                self.orphans.insert(*hash, e.height);
+            }
             pruned += 1;
         }
         Ok(pruned)
@@ -597,6 +708,7 @@ impl Partial for HeaderChain {
             tags::WINDOW => self.windows.load_stored(k, value),
             tags::SEED => self.seeds.load_stored(k, value),
             tags::MAIN_WINDOW => self.main_window.load_stored(k, value),
+            tags::ORPHAN => self.orphans.load_stored(k, value),
             _ => Err(StoreError::UnknownTag),
         }
     }
@@ -607,6 +719,7 @@ impl Partial for HeaderChain {
         self.windows.stored_misses(tags::WINDOW, out);
         self.seeds.stored_misses(tags::SEED, out);
         self.main_window.stored_misses(tags::MAIN_WINDOW, out);
+        self.orphans.stored_misses(tags::ORPHAN, out);
     }
 
     fn make_strict(&mut self) {
@@ -615,6 +728,7 @@ impl Partial for HeaderChain {
         self.windows.make_strict(tags::WINDOW);
         self.seeds.make_strict(tags::SEED);
         self.main_window.make_strict(tags::MAIN_WINDOW);
+        self.orphans.make_strict(tags::ORPHAN);
     }
 
     fn changes(&self, out: &mut Vec<StoredChange>) {
@@ -623,6 +737,7 @@ impl Partial for HeaderChain {
         self.windows.stored_changes(tags::WINDOW, out);
         self.seeds.stored_changes(tags::SEED, out);
         self.main_window.stored_changes(tags::MAIN_WINDOW, out);
+        self.orphans.stored_changes(tags::ORPHAN, out);
     }
 }
 
@@ -641,7 +756,24 @@ impl ChainView for HeaderChain {
         })
     }
 
-    fn is_on_main_chain(&self, hash: &Hash) -> bool {
-        self.get(hash).copied().is_some_and(|e| self.on_main(&e))
+    fn block_status(&self, hash: &Hash) -> BlockStatus {
+        match self.get(hash) {
+            Some(e) if self.on_main(e) => BlockStatus::Main,
+            Some(_) => BlockStatus::Orphaned,
+            None if self.orphans.contains_key(hash) => BlockStatus::Orphaned,
+            None => BlockStatus::Unknown,
+        }
+    }
+
+    fn attestation(&self) -> Hash {
+        self.head.attestation
+    }
+
+    fn network(&self) -> Network {
+        self.head.network
+    }
+
+    fn max_fork_depth(&self) -> u64 {
+        self.head.max_fork_depth
     }
 }

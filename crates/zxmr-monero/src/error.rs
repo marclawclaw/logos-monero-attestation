@@ -63,6 +63,8 @@ pub enum Error {
     UnsupportedHardFork,
     /// The header's timestamp is below the median of the previous 60 blocks.
     TimestampTooEarly,
+    /// A header's timestamp is more than two hours after the caller's clock.
+    TimestampTooLate,
     /// The difficulty computation overflowed.
     DifficultyOverflow,
     /// The proof of work does not meet the difficulty.

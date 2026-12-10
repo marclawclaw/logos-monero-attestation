@@ -349,8 +349,24 @@ impl SimChain {
         Self::with_max_fork_depth(crate::chain::DEFAULT_MAX_FORK_DEPTH)
     }
 
+    /// [`SimChain::new`] under another attestation id, as a second source of
+    /// chain state would be.
+    pub fn with_attestation(mut self, attestation: Hash) -> Self {
+        self.chain = self.chain.with_attestation(attestation);
+        self
+    }
+
+    /// [`SimChain::new`] following `network`.
+    pub fn on_network(network: crate::keys::Network) -> Self {
+        Self::build(network, crate::chain::DEFAULT_MAX_FORK_DEPTH)
+    }
+
     /// [`SimChain::new`] whose forks may start up to `max_fork_depth` blocks deep.
     pub fn with_max_fork_depth(max_fork_depth: u64) -> Self {
+        Self::build(crate::keys::Network::Mainnet, max_fork_depth)
+    }
+
+    fn build(network: crate::keys::Network, max_fork_depth: u64) -> Self {
         let base = 3_000_000u64;
         let n = crate::difficulty::DIFFICULTY_BLOCKS_COUNT as u64;
         let checkpoint: Vec<CheckpointEntry> = (0..n)
@@ -366,7 +382,8 @@ impl SimChain {
             .filter(|&h| h < base)
             .map(|h| (h, keccak256(h.to_le_bytes())))
             .collect();
-        let chain = HeaderChain::from_checkpoint_with(&checkpoint, &seeds, max_fork_depth).expect("valid checkpoint");
+        let chain =
+            HeaderChain::from_checkpoint_on(network, &checkpoint, &seeds, max_fork_depth).expect("valid checkpoint");
         SimChain { chain, blocks: BTreeMap::new(), tx_blocks: BTreeMap::new(), nonce: 0 }
     }
 
