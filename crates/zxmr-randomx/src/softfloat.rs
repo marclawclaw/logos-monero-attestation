@@ -14,7 +14,7 @@
 //! 4.6.4), so the IEEE behaviour here gives the same hashes.
 //!
 //! Each result is computed exactly to at least 64 significant bits plus a
-//! sticky bit, then rounded once by [`round_pack`].
+//! sticky bit, then rounded once (`round_pack`).
 
 /// IEEE-754 rounding modes, numbered as RandomX's `fprc` register (and as the
 /// x86 MXCSR rounding-control field).
