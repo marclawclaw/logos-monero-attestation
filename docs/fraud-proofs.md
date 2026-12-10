@@ -20,8 +20,8 @@ Status: design. The stages at the end say what is built.
 * As before, Monero's honest majority of hash power: a proof of work shows
   work was done, not that the transactions are valid.
 
-Nobody else is trusted. Anyone may submit headers, claim caches or
-challenge.
+Nobody else is trusted. Anyone may challenge. Anyone who stakes may submit
+headers and claim caches ([relayer stakes](#relayer-stakes)).
 
 ## RandomX as a step machine
 
@@ -108,14 +108,16 @@ to the exact machine its disputes run.
   not open the root, a state no run reaches, or programs that do not hash
   to the commitment are refused.
 * **The superscalar programs** are needed by every loop end (each dataset
-  item runs all eight) and by nothing else. They are 31 KB, so they ride in
-  the witness of loop ends only: a loop end's witness is 40 KB, 4% of a
-  transaction, and checking the programs is part of its 1.07M cycles. The
-  alternative, storing them in the cache claim's account for the guest to
-  read, would put 31 KB on chain for every seed epoch whether disputed or
-  not, and loading an account costs cycles like reading a message does
-  (about 85k per 12 KB record in `Prune`). Disputes are rare and one-step
-  moves rarer, so the witness pays.
+  item runs all eight) and by nothing else. They are 31 KB. **Decision:**
+  a cache claim stores them on chain, in its own record, checked against
+  `CacheCommit.programs`, and a loop end's one-step check reads them from
+  that record instead of the witness. That costs about 3.5M fee units per
+  seed epoch at the floor fee ([economics](#economics)), about 0.01% of
+  relaying the epoch's headers, and shrinks a loop end's witness from
+  40 KB to about 9 KB. Loading a record costs cycles about as reading a
+  message does (about 85k per 12 KB in `Prune`), so the check's cycles
+  barely change. The measurements below are of the earlier layout, with
+  the programs in the witness.
 * **Provers.** `zxmr_randomx::prover::Run` keeps full memory and its trees,
   rehashed lazily, and gives the root and witness at any step. Going back
   restores the nearest checkpoint: the hash part takes one every 65,536
@@ -167,7 +169,7 @@ and the dispute's records and messages, which the attestation guest adds.
 
 * **A cache claim** `(K, cache root, superscalar hash, steps)` says that
   running the machine's cache part from `K` ends in that state. It is made
-  once per seed epoch, by anyone, on a bond.
+  once per seed epoch, by any staked relayer.
 * **A header claim** is a header plus `(R, steps)`. The attestation checks
   everything it checks today, and also that `R` meets the header's
   difficulty, that `R`'s final state is reachable from the agreed start, and
@@ -225,38 +227,132 @@ sequenceDiagram
 * **Several claims at once.** A claim is identified by its claimant and its
   content, so a block or a seed may have several claims. A false claim on a
   real block never stands in the way of a true one: the first true claim to
-  become final makes the block final, and the others then close with their
-  bonds returned.
+  become final makes the block final, and the others then close, with
+  nothing slashed.
 * **What a lost claim takes with it.** A header claim whose parent is
   pending names the parent claim it builds on, and every header claim names
   its cache claim. A rejected header takes with it the claims built on it
   (unless their parent block became final through another claim), and a
   rejected cache claim takes every header claim that names it; no new claim
-  can name a rejected one. Anyone drops them, one generation at a time, and
-  each dropped claim's bond goes to the challenger who won against the claim
-  it relied on. So a watcher need only defeat the first header of a fake
-  branch to collect the bonds of all of it.
-* **Losing a dispute.** If the challenger wins, the claim is rejected and the
-  challenger takes the claimant's bond (and its own back). Other disputes on
-  that claim close with their bonds returned. If the claimant wins, it takes
-  the challenger's bond, and the claim goes on.
+  can name a rejected one. Anyone drops them, one generation at a time.
+  Every pending claim of the slashed relayer is rejected with it; claims of
+  other relayers are dropped without slashing. So a watcher need only
+  defeat one claim of a relayer to remove all of that relayer's claims.
+* **Losing a dispute.** If the challenger wins, the claim is rejected, the
+  relayer's stake is slashed, and the challenger takes its share of the
+  stake (and its own bond back). Other disputes on that claim close with
+  their bonds returned. If the claimant wins, it takes the challenger's
+  bond, and the claim goes on.
 * **Stale claims.** A pending branch hangs from a final block within the fork
   bound. If the final chain moves on past the bound, or the final block it
   hangs from is pruned, before the branch is final, the branch can never
-  join. Its claims close **stale** when their windows have run, with their
-  bonds returned: nobody was shown wrong.
-* **Bonds.** The winner takes the loser's bond. The attestation keeps bonds
-  as amounts set by its config (a header claimant's, a cache claimant's, a
-  challenger's), and each call that settles them returns the payouts for
-  the program to make. What bonds are paid in (a token the config names,
-  through LEZ's token programs, or native balance) is decided with the
-  guest's messages.
+  join. Its claims close **stale** when their windows have run, with
+  nothing slashed: nobody was shown wrong.
+* **Bonds.** The winner takes the loser's bond. Bonds and stakes are in
+  LEZ's **native token**, held by the attestation program's own accounts.
+  Each call that settles them returns the payouts for the program to make.
+  Claimants put up a [relayer stake](#relayer-stakes) instead of a bond
+  per claim; challengers put up a bond per dispute.
 * **The machine.** The step machine has an id, and the attestation refuses
   to run a dispute on a machine other than the one its config names.
 
 The bisection can split into more than two parts per move, which means fewer
 rounds but bigger messages. The split factor is a config value: a range
 shorter than it splits into single steps.
+
+## Relayer stakes
+
+To submit header claims or cache claims, a relayer first deposits a stake
+in the native token. It may withdraw it only after a delay longer than a
+challenge window plus the longest dispute, and only with no claim of its
+pending.
+
+* **Slashing.** When a challenger wins a dispute against any of a relayer's
+  claims, the relayer's whole stake is slashed and every claim it has
+  pending is rejected. The winning challenger receives a share of the stake
+  (and its own bond back), and the rest is burnt.
+* **Why a stake, not a bond per claim.** A relayer has a claim pending for
+  every header of the last challenge window: 180 with a six-hour window.
+  Bonds per claim would lock 180 bonds; a stake is slashed whole on the
+  first lie, so one stake covers them all.
+* **Why part is burnt.** A relayer about to be caught could challenge its
+  own claim from another account and win its stake back. Burning part of
+  the stake means a caught lie always costs at least that part.
+* **Claims built on a slashed relayer's claims.** Another relayer's claims
+  that build on a rejected claim are dropped without slashing: that relayer
+  did not lie. Relayers check the parent claims they build on, which costs
+  one RandomX hash each (about a second).
+* **Honest relayers must stay online.** A relayer that misses a response
+  deadline loses the dispute like a liar, and its stake with it.
+
+## Economics
+
+Fees on LEZ are execution gas (cycles) times the execution base fee, plus
+the transaction's bytes times the storage base fee, plus a tip. Both base
+fees have a floor of 8, and each moves by at most an eighth per block
+toward a target of 5M cycles and 500,000 bytes per 10-second block
+(`lez/programs/fee/core/src/market.rs`, testnet's
+`block_create_timeout`). The figures below are fee units at the floor;
+multiply by base fee ÷ 8 for other fee levels. Measured figures are marked;
+the others are estimates until the guest's messages exist.
+
+| Message | Cycles | Bytes | Fee at the floor |
+|---|---:|---:|---:|
+| Header claim (about a `Submit`, measured 0.89M) | 0.9M | ~4 KB | ~7.2M |
+| Finalize (reruns the header's checks) | 0.9M | ~4 KB | ~7.2M |
+| Cache claim with the programs | ~0.4M | ~31.5 KB | ~3.5M |
+| Challenge, a bisection move, a timeout | ~0.3M | ~1 KB | ~2.4M |
+| One-step check, the costliest step (measured 1.74M + record loads) | ~2.0M | ≤ ~20 KB | ~16.6M |
+
+**What a dispute costs each side** (over a whole hash, 4.24M steps):
+
+| Split per move | Rounds | Challenger's fees | Claimant's fees |
+|---:|---:|---:|---:|
+| 2 | 23 | ~58M | ~72M |
+| 4 | 12 | ~31M | ~46M |
+| 16 | 6 | ~17M | ~31M |
+
+A split of 16 is the default to aim for: fewest rounds, so the shortest
+dispute (6 rounds × 2 response windows), and 15 roots per move add only
+480 bytes.
+
+**Sizing.** With `f` the fee ceiling the attestation is sized for, as a
+multiple of the floor, and `b` the share of a slashed stake that is burnt:
+
+* **Relayer stake:** the winning challenger must recover its fees with a
+  profit, so `stake × (1 − b) ≥ (1 + margin) × 17M × f`. With `b` = 0.5,
+  a margin of 1 (the challenger doubles its fees) and `f` = 100, a stake of
+  about **6.8G fee units**.
+* **Challenger bond:** a griefed claimant must recover its defence, so
+  `bond ≥ (1 + margin) × 31M × f`: about **6.2G** on the same terms.
+* **Base fees climb fast under full blocks:** an eighth per block,
+  so 100 times the floor after about 40 full blocks (under 7 minutes).
+  Keeping that up through a dispute of hours means paying for full blocks
+  throughout, so `f` = 100 is a judgment of what an attacker would
+  pay, not a bound.
+
+**What honest relaying costs.** A header claim plus its finalization is
+about 14.5M at the floor: 10.4G a day, 29.6G per seed epoch, and about 3%
+of LEZ's target throughput per relayer. Two things follow:
+
+* **Fees.** Nothing pays relayers yet. Operators need headers to prove
+  their own deposits and payments, and curators their market's liveness,
+  so they are the natural relayers. A share of the operator fee could fund
+  them.
+* **Finalizing.** It costs as much as claiming because it reruns the header's
+  checks. Storing the checked result with the pending claim would make
+  finalizing a cheap record move. That is worth doing in the guest.
+
+**What watchers earn.** Only when someone lies. If the stakes deter lying,
+watchers earn nothing, the "verifier's dilemma". Watchers here are those
+with something to lose: operators (their collateral answers for unbacked
+zXMR), curators (their stake), and large holders. A watcher's standing
+cost is a Monero node and the step machine. Answering a dispute takes
+about 2 seconds of CPU per run, plus its fees and bond.
+
+**Programs on chain.** A cache claim with its 31 KB of programs costs about
+3.5M at the floor, once per seed epoch (2048 blocks, about 2.8 days):
+about 0.01% of relaying the epoch's headers.
 
 ## What the bridge sees
 
@@ -270,7 +366,9 @@ The attestation config gains:
 * the machine id;
 * the challenge window;
 * the response window;
-* the claimant and challenger bonds for headers and for caches;
+* the relayer stake, the share of a slashed stake that is burnt, and the
+  delay before a stake can be withdrawn;
+* the challenger bond;
 * the bisection split factor.
 
 `PowMode` gains `FraudProof`. The bridge's `devnet` gate keeps refusing
@@ -283,8 +381,10 @@ The attestation config gains:
 | Fake header, no challenger | The trust assumption: one honest watcher is online for every window |
 | Fake header, colluding challenger who loses on purpose | The window is paused, not reset, and other challengers can open their own disputes meanwhile |
 | Fake cache claim | Disputable in the same way; headers relying on it stay pending until it is final |
-| Griefing honest headers | Each dispute costs the challenger its bond. It delays the header by at most about rounds × 2 × response window, and deadlines pause meanwhile |
-| Spamming fake headers | Each costs its submitter a bond. Watchers need enough bond capital to fund that many challenges, and bonds are sized for it |
+| Griefing honest headers | Each dispute costs the challenger its bond, sized to pay the claimant's defence. It delays the header by at most about rounds × 2 × response window, and deadlines pause meanwhile |
+| Spamming fake headers | One won dispute slashes the relayer's whole stake and drops all its claims, so each spamming identity costs a stake |
+| A caught relayer challenging itself to win its own stake back | Part of every slashed stake is burnt, so fraud always costs at least that part |
+| Raising LEZ's base fee during a dispute | Stakes and bonds are sized for a fee ceiling well above the floor; filling blocks to push the fee up costs the attacker those fees |
 | Censoring the watcher | A long enough response window, and LEZ's own censorship resistance |
 | Rounding-mode or float differences | Software floats with all four rounding modes, checked bit for bit against the reference library on test vectors and mainnet blocks |
 
@@ -310,7 +410,9 @@ The attestation config gains:
 3. **Disputes in the attestation:** pending and final claims, cache claims,
    bisection, deadlines and bonds, written against an abstract step machine
    and tested with a toy one (`zxmr_monero::fraud`, `PowMode::FraudProof`):
-   **done**. Then the attestation guest's messages: **not yet**.
+   **done**. Then the attestation guest's messages, with the native-token
+   relayer stakes, the challenger bonds and the programs stored with cache
+   claims: **not yet**.
 4. **The watcher:** in the core module, it follows Monero, checks pending
    claims, challenges and answers disputes. Then a smoke run on a local
    sequencer with a forged header that is caught.
