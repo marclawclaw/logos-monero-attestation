@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use monero_oxide::block::BlockHeader;
 use zxmr_monero::{
     chain::{
-        seed_height, tags, ChainHead, ChainView, CheckpointEntry, HeaderChain, PowVerifier, DEFAULT_MAX_FORK_DEPTH,
-        KEEP_HEADERS, SEEDHASH_EPOCH_BLOCKS,
+        seed_height, tags, BlockStatus, ChainHead, ChainView, CheckpointEntry, HeaderChain, PowVerifier,
+        DEFAULT_MAX_FORK_DEPTH, KEEP_HEADERS, SEEDHASH_EPOCH_BLOCKS,
     },
     merkle,
     sim::{SimChain, UncheckedPow, SIM_BLOCK_TIME},
@@ -380,8 +380,14 @@ fn deep_forks_are_pruned() {
     assert_eq!(stored.prune(&fork), Ok(1));
     for h in &fork {
         assert_eq!(fork_records(&stored, h), 0);
+        // A marker stays, so the block still reads as orphaned.
+        assert!(stored.records.keys().any(|k| k[0] == tags::ORPHAN && k[1..] == h[..]));
     }
-    assert_eq!(stored.records.keys().cloned().collect::<Vec<_>>(), kept);
+    assert_eq!(stored.records.keys().filter(|k| k[0] != tags::ORPHAN).cloned().collect::<Vec<_>>(), kept);
+    sim.chain.prune_fork(&fork).unwrap();
+    for h in &fork {
+        assert_eq!(sim.chain.block_status(h), BlockStatus::Orphaned);
+    }
     // The main chain goes on.
     mine_on(&mut sim, &mut stored, a);
 }
@@ -417,6 +423,8 @@ fn reorganised_blocks_are_pruned_once_deep() {
     }
     // B's tip is now 5 above the fork point: A's blocks are past the bound.
     assert_eq!(stored.prune(&displaced), Ok(2));
+    assert_eq!(stored.records.keys().filter(|k| k[0] == tags::ORPHAN).count(), 2);
+    stored.records.retain(|k, _| k[0] != tags::ORPHAN);
     assert_eq!(stored.records, {
         let mut r = Stored::of(&sim.chain).records;
         r.retain(|k, _| !displaced.iter().any(|h| k[1..] == h[..]));
