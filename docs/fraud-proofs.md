@@ -113,27 +113,63 @@ sequenceDiagram
     A-->>S: if so: the challenger's bond
 ```
 
-* **Who moves.** The claimant posts the root at the midpoint of the disputed
-  range. The challenger says whether it agrees, which halves the range. When
-  the range is one step, the claimant supplies the witness for that step and
-  the attestation runs it.
-* **Deadlines.** Every move has a response window. A party that misses one
-  loses the dispute.
+* **Who moves.** The claimant posts the roots that split the disputed range
+  into `k` parts (the split factor; `k = 2` is the midpoint). The challenger
+  picks the part whose start it agrees with and whose end it does not, which
+  becomes the range. When the range is one step, the claimant supplies the
+  witness for that step and the attestation runs it: if it steps the agreed
+  root to the claimed one the claimant wins, if it steps elsewhere the
+  challenger wins at once, and a witness that does not match the agreed root
+  is refused (the claimant may send another before its deadline). Either
+  party may concede at any time.
+* **Deadlines.** Every move has a response window, counted from the last
+  move. Once it has passed, anyone may call the timeout, and the party that
+  was to move loses.
 * **Ending a run.** A claim's final state must be a halted state carrying `R`
   (or the cache roots), and a halted state steps to itself. So a claim with
-  the wrong step count is caught like any other wrong step.
-* **Several disputes at once.** A claim may face several disputes at once, so
-  nobody can block honest challengers by occupying a single dispute slot. A
-  claim's window is paused while any dispute on it is open.
-* **What a lost claim takes with it.** A rejected header takes its
-  descendants with it. A rejected cache claim takes every header that relies
-  on it.
-* **Bonds.** The winner takes the loser's bond. Stage 3 decides what bonds
-  are paid in: a token the config names, through LEZ's token programs, or
-  native balance.
+  the wrong step count is caught like any other wrong step. A claim of more
+  steps than the run takes is true; one of zero steps is refused.
+* **Several disputes at once.** A claim may face several disputes at once,
+  one per challenger, so nobody can block honest challengers by occupying a
+  single dispute slot. A claim's window is paused while any dispute on it is
+  open, and resumes where it stopped, not from zero, when the last closes. A
+  claim can be challenged only while its window has not run out, and becomes
+  final only after it has, with no dispute open.
+* **Several claims at once.** A claim is identified by its claimant and its
+  content, so a block or a seed may have several claims. A false claim on a
+  real block never stands in the way of a true one: the first true claim to
+  become final makes the block final, and the others then close with their
+  bonds returned.
+* **What a lost claim takes with it.** A header claim whose parent is
+  pending names the parent claim it builds on, and every header claim names
+  its cache claim. A rejected header takes with it the claims built on it
+  (unless their parent block became final through another claim), and a
+  rejected cache claim takes every header claim that names it; no new claim
+  can name a rejected one. Anyone drops them, one generation at a time, and
+  each dropped claim's bond goes to the challenger who won against the claim
+  it relied on. So a watcher need only defeat the first header of a fake
+  branch to collect the bonds of all of it.
+* **Losing a dispute.** If the challenger wins, the claim is rejected and the
+  challenger takes the claimant's bond (and its own back). Other disputes on
+  that claim close with their bonds returned. If the claimant wins, it takes
+  the challenger's bond, and the claim goes on.
+* **Stale claims.** A pending branch hangs from a final block within the fork
+  bound. If the final chain moves on past the bound, or the final block it
+  hangs from is pruned, before the branch is final, the branch can never
+  join. Its claims close **stale** when their windows have run, with their
+  bonds returned: nobody was shown wrong.
+* **Bonds.** The winner takes the loser's bond. The attestation keeps bonds
+  as amounts set by its config (a header claimant's, a cache claimant's, a
+  challenger's), and each call that settles them returns the payouts for
+  the program to make. What bonds are paid in (a token the config names,
+  through LEZ's token programs, or native balance) is decided with the
+  guest's messages.
+* **The machine.** The step machine has an id, and the attestation refuses
+  to run a dispute on a machine other than the one its config names.
 
 The bisection can split into more than two parts per move, which means fewer
-rounds but bigger messages. The split factor is a config value.
+rounds but bigger messages. The split factor is a config value: a range
+shorter than it splits into single steps.
 
 ## What the bridge sees
 
@@ -178,7 +214,8 @@ The attestation config gains:
    chosen.
 3. **Disputes in the attestation:** pending and final claims, cache claims,
    bisection, deadlines and bonds, written against an abstract step machine
-   and tested with a toy one. Then the attestation guest's messages.
+   and tested with a toy one (`zxmr_monero::fraud`, `PowMode::FraudProof`):
+   **done**. Then the attestation guest's messages: **not yet**.
 4. **The watcher:** in the core module, it follows Monero, checks pending
    claims, challenges and answers disputes. Then a smoke run on a local
    sequencer with a forged header that is caught.

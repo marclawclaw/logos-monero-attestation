@@ -15,6 +15,9 @@
 //! * [`chain`]: a header-chain light client that tracks the heaviest chain from
 //!   a trusted checkpoint, checking linkage, difficulty, timestamps and (through
 //!   a [`chain::PowVerifier`]) RandomX proof of work.
+//! * [`attestation`]: the light client as a state attestation, with its
+//!   config and stall history; [`fraud`]: its optimistic headers, settled by
+//!   bisection disputes over a RandomX step machine.
 //!
 //! The crate is `no_std` (with `alloc`) so that it can run inside a RISC Zero
 //! guest. The `randomx` feature adds a host-only RandomX verifier; `sim` adds
@@ -30,6 +33,7 @@ pub mod block;
 pub mod chain;
 pub mod difficulty;
 mod error;
+pub mod fraud;
 pub mod key_image;
 pub mod keys;
 pub mod merkle;
