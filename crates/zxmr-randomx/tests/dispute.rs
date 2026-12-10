@@ -11,7 +11,8 @@ use zxmr_monero::{
     block::hash_block,
     chain::seed_height,
     fraud::{
-        AccountId, CacheCommit, Closed, Dispute, DisputeId, FraudProofParams, HeaderWork, Payout, Root, StepMachine,
+        AccountId, CacheCommit, CacheWork, Closed, Dispute, DisputeId, FraudProofParams, HeaderWork, Payout, Root,
+        Settlement, StepMachine,
     },
     merkle,
     sim::SimChain,
@@ -26,8 +27,7 @@ use zxmr_randomx::{
 };
 
 const RESPONSE: u64 = 100;
-const HEADER_BOND: u128 = 50;
-const CACHE_BOND: u128 = 70;
+const STAKE: u128 = 1000;
 const CHALLENGER_BOND: u128 = 30;
 const RELAY: AccountId = [1; 32];
 const LIAR: AccountId = [3; 32];
@@ -41,12 +41,23 @@ fn attestation(split: u32) -> (Attestation, u64) {
         machine: RandomX.id(),
         challenge_window: 1000,
         response_window: RESPONSE,
-        header_bond: HEADER_BOND,
-        cache_bond: CACHE_BOND,
+        stake: STAKE,
+        burn_bps: 5000,
+        withdraw_delay: 1000,
         challenger_bond: CHALLENGER_BOND,
         split,
     };
-    (Attestation::from_chain(sim.chain, PowMode::FraudProof(params), 1, now), now)
+    let mut att = Attestation::from_chain(sim.chain, PowMode::FraudProof(params), 1, now);
+    for relayer in [RELAY, LIAR] {
+        att.stake(&relayer, now).unwrap();
+    }
+    (att, now)
+}
+
+/// What the watcher who won takes: its bond back and half the stake; the
+/// other half is burnt.
+fn won() -> Settlement {
+    Settlement { payouts: vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + STAKE / 2 }], burnt: STAKE / 2 }
 }
 
 /// How a challenger picks a part.
@@ -76,7 +87,7 @@ fn play(
     truth: &mut Run,
     forge_from: u64,
     challenger: Challenger,
-) -> (Vec<Payout>, u32) {
+) -> (Settlement, u32) {
     let split = att.fraud_params().unwrap().split;
     let mut rounds = 0;
     loop {
@@ -148,7 +159,9 @@ fn a_forged_hash_loses_a_real_dispute() {
     let key: Hash = SimChain::checkpoint_hash(seed_height(tip.height + 1));
     let sealed = Arc::new(SealedCache::new(cache(&key).unwrap().0));
     let commit = CacheCommit { root: sealed.root(), programs: sealed.programs_hash };
-    let cache_claim = att.claim_cache(&RELAY, &key, &commit, 786_440, now).unwrap();
+    let programs = borsh::to_vec(&sealed.programs).unwrap();
+    let cache_claim =
+        att.claim_cache(&RELAY, &CacheWork { key, commit, steps: 786_440 }, &programs, &RandomX, now).unwrap();
 
     let mut truth = Run::hash(sealed, &blob);
     let steps = truth.run_to_end();
@@ -163,8 +176,8 @@ fn a_forged_hash_loses_a_real_dispute() {
     let id = att.challenge(&WATCHER, &claim, &RandomX, now).unwrap();
     let (out, rounds) = play(&mut att, &mut now, &id, &LIAR, &mut truth, forge_from, Challenger::Honest);
     println!("{steps} steps, {rounds} rounds");
-    assert_eq!(out, vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + HEADER_BOND }]);
-    assert_eq!(att.fraud().closed(&claim), Some(&Closed::Rejected { winner: WATCHER }));
+    assert_eq!(out, won());
+    assert_eq!(att.fraud().closed(&claim), Some(&Closed::Rejected));
     assert!(rounds >= 22);
 }
 
@@ -182,23 +195,37 @@ fn a_forged_cache_loses_and_a_true_one_survives() {
     assert_eq!(steps, 786_440);
     let (root, programs) = truth.cache_commit().unwrap();
     let commit = CacheCommit { root, programs };
+    let programs = borsh::to_vec(&truth.state().superscalar).unwrap();
+    // Programs that are not the commitment's are refused.
+    let mut other = truth.state().superscalar.clone();
+    other.swap(0, 1);
+    let other = borsh::to_vec(&other).unwrap();
+    assert_eq!(
+        att.claim_cache(&RELAY, &CacheWork { key, commit, steps }, &other, &RandomX, now),
+        Err(Error::BadPrograms)
+    );
+    assert_eq!(
+        att.claim_cache(&RELAY, &CacheWork { key, commit, steps }, &[1, 2], &RandomX, now),
+        Err(Error::BadPrograms)
+    );
     assert_eq!(truth.root(), RandomX.cache_end(&commit));
 
     let mut forged_commit = commit;
     forged_commit.root[0] ^= 1;
-    let claim = att.claim_cache(&LIAR, &key, &forged_commit, steps, now).unwrap();
+    let claim =
+        att.claim_cache(&LIAR, &CacheWork { key, commit: forged_commit, steps }, &programs, &RandomX, now).unwrap();
     let id = att.challenge(&WATCHER, &claim, &RandomX, now).unwrap();
     let (out, rounds) = play(&mut att, &mut now, &id, &LIAR, &mut truth, 400_000, Challenger::Honest);
     println!("forged cache: {rounds} rounds");
-    assert_eq!(out, vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + CACHE_BOND }]);
-    assert_eq!(att.fraud().closed(&claim), Some(&Closed::Rejected { winner: WATCHER }));
+    assert_eq!(out, won());
+    assert_eq!(att.fraud().closed(&claim), Some(&Closed::Rejected));
     assert!(rounds >= 5);
 
-    let claim = att.claim_cache(&RELAY, &key, &commit, steps, now).unwrap();
+    let claim = att.claim_cache(&RELAY, &CacheWork { key, commit, steps }, &programs, &RandomX, now).unwrap();
     let id = att.challenge(&SHILL, &claim, &RandomX, now).unwrap();
     truth.retain_checkpoints(0..=0);
     let (out, rounds) = play(&mut att, &mut now, &id, &RELAY, &mut truth, u64::MAX, Challenger::Liar);
     println!("true cache: {rounds} rounds");
-    assert_eq!(out, vec![Payout { to: RELAY, amount: CHALLENGER_BOND }]);
+    assert_eq!(out, Settlement::pay(RELAY, CHALLENGER_BOND));
     assert!(att.fraud().claim(&claim).is_some());
 }

@@ -9,8 +9,8 @@ use zxmr_monero::{
     block::{hash_block, InclusionProof},
     chain::{seed_height, BlockStatus, ChainView, HeaderEntry, SEEDHASH_EPOCH_BLOCKS},
     fraud::{
-        AccountId, CacheCommit, ClaimId, ClaimState, Closed, Dispute, DisputeId, FraudProofParams, HeaderWork, Party,
-        Payout, Root, StepMachine,
+        AccountId, CacheCommit, CacheWork, ClaimId, ClaimState, Closed, Dispute, DisputeId, FraudProofParams,
+        HeaderWork, Party, Payout, Root, Settlement, Stake, StakeStatus, StepMachine, MAX_SPLIT,
     },
     merkle,
     sim::SimChain,
@@ -91,6 +91,8 @@ struct Toy;
 
 const CACHE_STEPS: u64 = 37;
 const HASH_STEPS: u64 = 50;
+/// The hash part's step that reads the programs its cache claim stores.
+const PROGRAMS_STEP: u64 = 7;
 
 impl Toy {
     fn next(s: &S) -> S {
@@ -105,6 +107,10 @@ impl Toy {
                 let mut r = keccak256(acc);
                 r[24..].fill(0);
                 S::HashDone(r)
+            }
+            // The step that reads the cache's programs (a loop end, in RandomX).
+            S::Hash { commit, i, acc } if *i == PROGRAMS_STEP => {
+                S::Hash { commit: *commit, i: i + 1, acc: keccak256([&acc[..], &commit.programs].concat()) }
             }
             S::Hash { commit, i, acc } => S::Hash { commit: *commit, i: i + 1, acc: keccak256(acc) },
             done => done.clone(),
@@ -160,11 +166,26 @@ impl StepMachine for Toy {
     fn hash_end(&self, r: &Hash) -> Root {
         S::HashDone(*r).root()
     }
-    fn step(&self, root: &Root, witness: &[u8]) -> Result<Root, Error> {
+    /// A toy cache's programs are its key: they hash to `programs`.
+    fn check_programs(&self, cache: &CacheCommit, programs: &[u8]) -> Result<(), Error> {
+        if keccak256(programs) == cache.programs {
+            Ok(())
+        } else {
+            Err(Error::BadPrograms)
+        }
+    }
+    fn step<'p>(&self, root: &Root, witness: &[u8], programs: &dyn Fn() -> Option<&'p [u8]>) -> Result<Root, Error> {
         if keccak256(witness) != *root {
             return Err(Error::BadWitness);
         }
-        Ok(Toy::next(&S::decode(witness).ok_or(Error::BadWitness)?).root())
+        let s = S::decode(witness).ok_or(Error::BadWitness)?;
+        if let S::Hash { commit, i: PROGRAMS_STEP, .. } = &s {
+            match programs() {
+                Some(p) if keccak256(p) == commit.programs => {}
+                _ => return Err(Error::BadWitness),
+            }
+        }
+        Ok(Toy::next(&s).root())
     }
 }
 
@@ -187,10 +208,13 @@ impl StepMachine for Forgeable {
     fn hash_end(&self, r: &Hash) -> Root {
         Toy.hash_end(r)
     }
-    fn step(&self, root: &Root, witness: &[u8]) -> Result<Root, Error> {
+    fn check_programs(&self, cache: &CacheCommit, programs: &[u8]) -> Result<(), Error> {
+        Toy.check_programs(cache, programs)
+    }
+    fn step<'p>(&self, root: &Root, witness: &[u8], programs: &dyn Fn() -> Option<&'p [u8]>) -> Result<Root, Error> {
         match witness {
             [0xff, rest @ ..] if rest.len() == 32 => Ok(rest.try_into().unwrap()),
-            _ => Toy.step(root, witness),
+            _ => Toy.step(root, witness, programs),
         }
     }
 }
@@ -200,8 +224,11 @@ impl StepMachine for Forgeable {
 
 const WINDOW: u64 = 1000;
 const RESPONSE: u64 = 100;
-const HEADER_BOND: u128 = 50;
-const CACHE_BOND: u128 = 70;
+const STAKE: u128 = 1000;
+/// 40% of a slashed stake is burnt, 60% goes to the challenger.
+const BURN_BPS: u16 = 4000;
+const BURNT: u128 = 400;
+const DELAY: u64 = 5000;
 const CHALLENGER_BOND: u128 = 30;
 
 const RELAY: AccountId = [1; 32];
@@ -216,8 +243,9 @@ fn params(split: u32, machine: Hash) -> FraudProofParams {
         machine,
         challenge_window: WINDOW,
         response_window: RESPONSE,
-        header_bond: HEADER_BOND,
-        cache_bond: CACHE_BOND,
+        stake: STAKE,
+        burn_bps: BURN_BPS,
+        withdraw_delay: DELAY,
         challenger_bond: CHALLENGER_BOND,
         split,
     }
@@ -252,7 +280,10 @@ struct Net {
 impl Net {
     fn with(sim: SimChain, split: u32, machine: Hash) -> Self {
         let now = sim.chain.tip().timestamp;
-        let att = Attestation::from_chain(sim.chain, PowMode::FraudProof(params(split, machine)), 1, now);
+        let mut att = Attestation::from_chain(sim.chain, PowMode::FraudProof(params(split, machine)), 1, now);
+        for relayer in [RELAY, RELAY2, LIAR] {
+            assert_eq!(att.stake(&relayer, now), Ok(STAKE));
+        }
         Net { att, now, nonce: 0, split }
     }
 
@@ -310,7 +341,16 @@ impl Net {
     }
 
     fn claim_cache(&mut self, who: &AccountId, key: &Hash, commit: &CacheCommit) -> ClaimId {
-        self.att.claim_cache(who, key, commit, CACHE_STEPS, self.now).unwrap()
+        let now = self.now;
+        if self.att.fraud_params().unwrap().machine == Forgeable.id() {
+            self.att
+                .claim_cache(who, &CacheWork { key: *key, commit: *commit, steps: CACHE_STEPS }, key, &Forgeable, now)
+                .unwrap()
+        } else {
+            self.att
+                .claim_cache(who, &CacheWork { key: *key, commit: *commit, steps: CACHE_STEPS }, key, &Toy, now)
+                .unwrap()
+        }
     }
 
     /// A true cache claim of the seed of blocks at `height`.
@@ -361,7 +401,7 @@ impl Net {
         story: &[Root],
         states: &[S],
         pick: impl Fn(&Dispute, u64) -> u64,
-    ) -> (Vec<Payout>, u32) {
+    ) -> (Settlement, u32) {
         let mut rounds = 0;
         loop {
             let d = self.dispute(id);
@@ -386,6 +426,12 @@ impl Net {
 
 fn roots(states: &[S]) -> Vec<Root> {
     states.iter().map(S::root).collect()
+}
+
+/// What a challenger who won takes: its bond back and the unburnt part of
+/// the slashed stake.
+fn won(challenger: AccountId) -> Settlement {
+    Settlement { payouts: vec![Payout { to: challenger, amount: CHALLENGER_BOND + STAKE - BURNT }], burnt: BURNT }
 }
 
 /// An honest challenger: the first part whose end root is not the truth.
@@ -422,8 +468,9 @@ fn the_config_hash_covers_the_fraud_proof_parameters() {
         FraudProofParams { machine: Forgeable.id(), ..p },
         FraudProofParams { challenge_window: WINDOW + 1, ..p },
         FraudProofParams { response_window: RESPONSE + 1, ..p },
-        FraudProofParams { header_bond: HEADER_BOND + 1, ..p },
-        FraudProofParams { cache_bond: CACHE_BOND + 1, ..p },
+        FraudProofParams { stake: STAKE + 1, ..p },
+        FraudProofParams { burn_bps: BURN_BPS + 1, ..p },
+        FraudProofParams { withdraw_delay: DELAY + 1, ..p },
         FraudProofParams { challenger_bond: CHALLENGER_BOND + 1, ..p },
         FraudProofParams { split: 3, ..p },
     ];
@@ -434,7 +481,7 @@ fn the_config_hash_covers_the_fraud_proof_parameters() {
     assert_eq!(borsh::to_vec(&PowMode::Unchecked).unwrap(), vec![0]);
     // Amounts are decimal strings in JSON.
     let json = serde_json::to_string(&p).unwrap();
-    assert!(json.contains("\"header_bond\":\"50\""), "{json}");
+    assert!(json.contains("\"stake\":\"1000\""), "{json}");
     assert_eq!(serde_json::from_str::<FraudProofParams>(&json).unwrap(), p);
 }
 
@@ -455,6 +502,8 @@ fn each_mode_takes_its_own_messages() {
         FraudProofParams { split: 1, ..params(2, Toy.id()) },
         FraudProofParams { challenge_window: 0, ..params(2, Toy.id()) },
         FraudProofParams { response_window: 0, ..params(2, Toy.id()) },
+        FraudProofParams { split: MAX_SPLIT + 1, ..params(2, Toy.id()) },
+        FraudProofParams { burn_bps: 10_001, ..params(2, Toy.id()) },
     ] {
         let start =
             Attestation::start(zxmr_monero::keys::Network::Mainnet, &entries, &[], 50, PowMode::FraudProof(bad), 1, 0);
@@ -462,7 +511,12 @@ fn each_mode_takes_its_own_messages() {
     }
     // Unchecked takes no claims.
     let mut unchecked = Attestation::from_chain(sim.chain.clone(), PowMode::Unchecked, 1, 0);
-    assert_eq!(unchecked.claim_cache(&RELAY, &[0; 32], &Toy::true_commit(&[0; 32]), 1, 0), Err(Error::WrongPowMode));
+    let commit = Toy::true_commit(&[0; 32]);
+    assert_eq!(
+        unchecked.claim_cache(&RELAY, &CacheWork { key: [0; 32], commit, steps: 1 }, &[0; 32], &Toy, 0),
+        Err(Error::WrongPowMode)
+    );
+    assert_eq!(unchecked.stake(&RELAY, 0), Err(Error::WrongPowMode));
     assert_eq!(unchecked.finalize(&[0; 32], 0), Err(Error::WrongPowMode));
     // FraudProof takes no plain headers.
     let mut net = Net::new(2);
@@ -500,7 +554,7 @@ fn an_honest_header_finalizes_after_its_window() {
     net.wait(WINDOW - 10);
     assert_eq!(net.att.finalize(&claim, net.now), Err(Error::NotFinalYet));
     assert_eq!(net.att.challenge(&WATCHER, &cache.0, &Toy, net.now), Err(Error::ChallengeWindowClosed));
-    assert_eq!(net.att.finalize(&cache.0, net.now), Ok(vec![Payout { to: RELAY, amount: CACHE_BOND }]));
+    assert_eq!(net.att.finalize(&cache.0, net.now), Ok(()));
     assert_eq!(net.att.fraud().claim(&cache.0).unwrap().state, ClaimState::Final);
     assert_eq!(net.att.finalize(&cache.0, net.now), Err(Error::AlreadyFinal));
     // One unit short of the header's window.
@@ -508,7 +562,7 @@ fn an_honest_header_finalizes_after_its_window() {
     assert_eq!(net.att.finalize(&claim, net.now), Err(Error::NotFinalYet));
     net.wait(1);
     assert_eq!(net.att.challenge(&WATCHER, &claim, &Toy, net.now), Err(Error::ChallengeWindowClosed));
-    assert_eq!(net.att.finalize(&claim, net.now), Ok(vec![Payout { to: RELAY, amount: HEADER_BOND }]));
+    assert_eq!(net.att.finalize(&claim, net.now), Ok(()));
 
     // Final: the tip, evidence and the stall history.
     assert_eq!(net.tip().hash, h.hash);
@@ -609,7 +663,7 @@ fn a_block_claimed_twice_finalizes_once() {
     // The block's record stays for the other claim.
     assert_eq!(net.att.fraud().pending_block(&h.hash).unwrap().claims, 1);
     let tip_before = net.tip();
-    assert_eq!(net.att.finalize(&b, net.now), Ok(vec![Payout { to: RELAY2, amount: HEADER_BOND }]));
+    assert_eq!(net.att.finalize(&b, net.now), Ok(()));
     assert_eq!(net.tip(), tip_before);
     assert!(net.att.fraud().pending_block(&h.hash).is_none());
 }
@@ -618,8 +672,10 @@ fn a_block_claimed_twice_finalizes_once() {
 // Disputes.
 
 /// A header with a false `R` is caught by bisection down to one step: the
-/// challenger takes the liar's bond, the claim and its descendants go, and a
-/// true claim of the same block goes on.
+/// challenger takes its share of the liar's stake (the rest is burnt) and
+/// its bond back. The liar's every pending claim is rejected; another
+/// relayer's claims built on the fake one are dropped, generation by
+/// generation, without slashing; a true claim of the same block goes on.
 #[test]
 fn a_fake_header_is_rejected_with_its_descendants() {
     let mut net = Net::new(2);
@@ -635,32 +691,50 @@ fn a_fake_header_is_rejected_with_its_descendants() {
     let fake = net.claim(&LIAR, &h, fake_r, cache.0, None).unwrap();
     let mut story = truth.clone();
     story[HASH_STEPS as usize] = Toy.hash_end(&fake_r);
-    // An honest relay claims the same block, and the liar builds a branch
-    // on its fake claim.
+    // An honest relay claims the same block, and another builds a branch
+    // on the fake claim.
     let honest_claim = net.claim_true(&RELAY, &h, cache, None);
     let c1 = net.header_on(&h.hash);
-    let c1_claim = net.claim_true(&LIAR, &c1, cache, Some(fake));
+    let c1_claim = net.claim_true(&RELAY2, &c1, cache, Some(fake));
     let c2 = net.header_on(&c1.hash);
-    let c2_claim = net.claim_true(&LIAR, &c2, cache, Some(c1_claim));
-    // A relay's claim of c1 on the honest claim survives.
+    let c2_claim = net.claim_true(&RELAY2, &c2, cache, Some(c1_claim));
+    // The liar's true claim of c1, on the honest claim, and the relay's.
+    let liar_true = net.claim_true(&LIAR, &c1, cache, Some(honest_claim));
     let c1_honest = net.claim_true(&RELAY, &c1, cache, Some(honest_claim));
+    assert_eq!(net.att.fraud().stake(&LIAR).unwrap().pending, 2);
+    assert_eq!(net.att.fraud().stake(&RELAY2).unwrap().pending, 2);
 
     net.wait(10);
     let id = net.challenge(&WATCHER, &fake);
     assert_eq!(id, (fake, WATCHER));
     let (payouts, rounds) = net.run(&id, &LIAR, &story, &run, honest(truth.clone()));
     assert_eq!(rounds, 6, "ceil(log2(50))");
-    assert_eq!(payouts, vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + HEADER_BOND }]);
-    assert_eq!(net.att.fraud().closed(&fake), Some(&Closed::Rejected { winner: WATCHER }));
+    assert_eq!(payouts, won(WATCHER));
+    assert_eq!(payouts.total(), CHALLENGER_BOND + STAKE, "the whole stake and the bond leave");
+    assert_eq!(net.att.fraud().closed(&fake), Some(&Closed::Rejected));
     assert!(net.att.fraud().claim(&fake).is_none());
     assert!(net.att.fraud().dispute(&id).is_none());
+    assert_eq!(net.att.fraud().stake(&LIAR), Some(&Stake { amount: 0, pending: 1, status: StakeStatus::Slashed }));
 
-    // The descendants of the fake claim are dropped, their bonds to the
-    // watcher; the claim relying on the true one is not droppable.
+    // The liar's other claim is rejected with it, true or not: it can be
+    // neither challenged nor finalized, only dropped.
+    assert_eq!(net.att.challenge(&WATCHER2, &liar_true, &Toy, net.now), Err(Error::ClaimDroppable));
+    assert_eq!(net.att.drop_claim(&liar_true), Ok(()));
+    assert_eq!(net.att.fraud().closed(&liar_true), Some(&Closed::Rejected));
+    assert_eq!(net.att.fraud().stake(&LIAR).unwrap().pending, 0);
+    // A slashed account can neither claim nor stake again.
+    let r = Toy::true_r(&cache.1, &c2.blob);
+    assert_eq!(net.claim(&LIAR, &c2, r, cache.0, Some(c1_honest)), Err(Error::StakeSlashed));
+    assert_eq!(net.att.stake(&LIAR, net.now), Err(Error::StakeExists));
+    assert_eq!(net.att.withdraw(&LIAR, net.now + 10 * DELAY), Err(Error::StakeSlashed));
+
+    // The other relay's claims on the fake one are dropped one generation
+    // at a time, nothing slashed; the claim relying on the true one stays.
     assert_eq!(net.att.drop_claim(&c2_claim), Err(Error::NotDroppable));
-    assert_eq!(net.att.drop_claim(&c1_claim), Ok(vec![Payout { to: WATCHER, amount: HEADER_BOND }]));
-    assert_eq!(net.att.drop_claim(&c2_claim), Ok(vec![Payout { to: WATCHER, amount: HEADER_BOND }]));
-    assert_eq!(net.att.fraud().closed(&c2_claim), Some(&Closed::Rejected { winner: WATCHER }));
+    assert_eq!(net.att.drop_claim(&c1_claim), Ok(()));
+    assert_eq!(net.att.drop_claim(&c2_claim), Ok(()));
+    assert_eq!(net.att.fraud().closed(&c2_claim), Some(&Closed::Rejected));
+    assert_eq!(net.att.fraud().stake(&RELAY2), Some(&Stake { amount: STAKE, pending: 0, status: StakeStatus::Active }));
     assert_eq!(net.att.drop_claim(&c1_honest), Err(Error::NotDroppable));
     assert_eq!(net.att.drop_claim(&c2_claim), Err(Error::UnknownClaim));
     assert!(net.att.fraud().pending_block(&c2.hash).is_none(), "the last claim takes the block");
@@ -668,7 +742,7 @@ fn a_fake_header_is_rejected_with_its_descendants() {
     // Claims can no longer rely on the rejected one.
     let c2b = net.header_on(&c1.hash);
     let r = Toy::true_r(&cache.1, &c2b.blob);
-    assert_eq!(net.claim(&LIAR, &c2b, r, cache.0, Some(fake)), Err(Error::BadParentClaim));
+    assert_eq!(net.claim(&RELAY2, &c2b, r, cache.0, Some(fake)), Err(Error::BadParentClaim));
 
     // Nothing of it reached the chain; the true claims finalize.
     assert_eq!(net.tip(), start);
@@ -678,6 +752,7 @@ fn a_fake_header_is_rejected_with_its_descendants() {
     net.att.finalize(&honest_claim, net.now).unwrap();
     net.att.finalize(&c1_honest, net.now).unwrap();
     assert_eq!(net.tip().hash, c1.hash);
+    assert_eq!(net.att.fraud().stake(&RELAY).unwrap().pending, 0);
 }
 
 /// A challenger who disputes an honest header loses its bond to the
@@ -694,7 +769,7 @@ fn a_challenger_loses_on_an_honest_header() {
         let claim = net.claim_true(&RELAY, &h, cache, None);
         let id = net.challenge(&WATCHER, &claim);
         let (payouts, _) = net.run(&id, &RELAY, &truth, &run, |_, parts| pick.min(parts - 1));
-        assert_eq!(payouts, vec![Payout { to: RELAY, amount: CHALLENGER_BOND }]);
+        assert_eq!(payouts, Settlement::pay(RELAY, CHALLENGER_BOND));
         let c = net.att.fraud().claim(&claim).unwrap();
         assert_eq!((c.open, c.state), (0, ClaimState::Pending));
         // The claim goes on to finalize.
@@ -727,7 +802,7 @@ fn the_step_count_is_checked_through_the_halted_state() {
         let pick = honest(truth.clone());
         let (payouts, _) = net.run(&id, &RELAY, &story, &run, |d, parts| if honest_wins { 0 } else { pick(d, parts) });
         let winner = if honest_wins { RELAY } else { WATCHER };
-        assert_eq!(payouts[0].to, winner, "{steps} steps");
+        assert_eq!(payouts.payouts[0].to, winner, "{steps} steps");
     }
 }
 
@@ -749,7 +824,7 @@ fn a_missed_deadline_loses_the_dispute() {
     assert_eq!(net.att.timeout(&id, net.now), Err(Error::DeadlineNotPassed));
     net.wait(1);
     assert_eq!(net.att.bisect(&LIAR, &id, vec![truth[25]], net.now), Err(Error::DeadlinePassed));
-    assert_eq!(net.att.timeout(&id, net.now), Ok(vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + HEADER_BOND }]));
+    assert_eq!(net.att.timeout(&id, net.now), Ok(won(WATCHER)));
     assert!(net.att.fraud().claim(&silent).is_none());
 
     // The challenger does not answer.
@@ -763,7 +838,7 @@ fn a_missed_deadline_loses_the_dispute() {
     assert_eq!(net.att.choose(&WATCHER, &id, 2, net.now), Err(Error::BadMove));
     net.wait(RESPONSE + 1);
     assert_eq!(net.att.choose(&WATCHER, &id, 0, net.now), Err(Error::DeadlinePassed));
-    assert_eq!(net.att.timeout(&id, net.now), Ok(vec![Payout { to: RELAY, amount: CHALLENGER_BOND }]));
+    assert_eq!(net.att.timeout(&id, net.now), Ok(Settlement::pay(RELAY, CHALLENGER_BOND)));
 
     // The claimant does not give the last witness.
     let id = net.challenge(&WATCHER2, &claim);
@@ -784,7 +859,7 @@ fn a_missed_deadline_loses_the_dispute() {
     net.wait(RESPONSE + 1);
     let w = run[d.lo as usize].encode();
     assert_eq!(net.att.one_step(&RELAY, &id, &w, &Toy, net.now), Err(Error::DeadlinePassed));
-    assert_eq!(net.att.timeout(&id, net.now), Ok(vec![Payout { to: WATCHER2, amount: CHALLENGER_BOND + HEADER_BOND }]));
+    assert_eq!(net.att.timeout(&id, net.now), Ok(won(WATCHER2)));
 }
 
 /// Several disputes run on one claim: a challenger colluding with the liar
@@ -812,17 +887,17 @@ fn concurrent_disputes_beat_a_colluding_challenger() {
     // Outsiders cannot concede for either side.
     assert_eq!(net.att.concede(&RELAY, &shill, net.now), Err(Error::NotYourMove));
     // The shill concedes: the liar takes its bond, the claim stays paused.
-    assert_eq!(net.att.concede(&SHILL, &shill, net.now), Ok(vec![Payout { to: LIAR, amount: CHALLENGER_BOND }]));
+    assert_eq!(net.att.concede(&SHILL, &shill, net.now), Ok(Settlement::pay(LIAR, CHALLENGER_BOND)));
     assert_eq!(net.att.fraud().claim(&fake).unwrap().open, 2);
     assert_eq!(net.att.fraud().claim(&fake).unwrap().clock.running_since, None);
     // The honest watcher wins.
     assert_eq!(net.att.close_dispute(&third), Err(Error::DisputeLive));
     let (payouts, _) = net.run(&honest_id, &LIAR, &story, &run, honest(truth.clone()));
-    assert_eq!(payouts, vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + HEADER_BOND }]);
+    assert_eq!(payouts, won(WATCHER));
     // The third dispute closes with its bond returned; no move is possible.
     assert_eq!(net.att.bisect(&LIAR, &third, vec![truth[25]], net.now), Err(Error::UnknownClaim));
     assert_eq!(net.att.timeout(&third, net.now + 10 * RESPONSE), Err(Error::UnknownClaim));
-    assert_eq!(net.att.close_dispute(&third), Ok(vec![Payout { to: WATCHER2, amount: CHALLENGER_BOND }]));
+    assert_eq!(net.att.close_dispute(&third), Ok(Settlement::pay(WATCHER2, CHALLENGER_BOND)));
     assert_eq!(net.att.close_dispute(&third), Err(Error::UnknownDispute));
 }
 
@@ -835,11 +910,8 @@ fn a_claimant_may_concede() {
     let cache = net.true_cache(h.height);
     let fake = net.claim(&LIAR, &h, [0; 32], cache.0, None).unwrap();
     let id = net.challenge(&WATCHER, &fake);
-    assert_eq!(
-        net.att.concede(&LIAR, &id, net.now),
-        Ok(vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + HEADER_BOND }])
-    );
-    assert_eq!(net.att.fraud().closed(&fake), Some(&Closed::Rejected { winner: WATCHER }));
+    assert_eq!(net.att.concede(&LIAR, &id, net.now), Ok(won(WATCHER)));
+    assert_eq!(net.att.fraud().closed(&fake), Some(&Closed::Rejected));
 }
 
 /// A dispute pauses the claim's window; when the claimant wins, the window
@@ -868,12 +940,12 @@ fn the_window_pauses_and_resumes() {
     // A fresh challenge is still possible within what remains.
     net.wait(WINDOW - 400 - 1);
     let late = net.challenge(&WATCHER2, &claim);
-    assert_eq!(net.att.concede(&WATCHER2, &late, net.now).unwrap()[0].to, RELAY);
+    assert_eq!(net.att.concede(&WATCHER2, &late, net.now).unwrap().payouts[0].to, RELAY);
     net.att.finalize(&cache.0, net.now).unwrap();
     assert_eq!(net.att.finalize(&claim, net.now), Err(Error::NotFinalYet));
     net.wait(1);
     assert_eq!(net.att.challenge(&SHILL, &claim, &Toy, net.now), Err(Error::ChallengeWindowClosed));
-    assert_eq!(net.att.finalize(&claim, net.now), Ok(vec![Payout { to: RELAY, amount: HEADER_BOND }]));
+    assert_eq!(net.att.finalize(&claim, net.now), Ok(()));
 }
 
 /// A claim cannot finalize while a dispute on it is open, even past its
@@ -897,9 +969,10 @@ fn an_open_dispute_holds_the_claim() {
 // ---------------------------------------------------------------------------
 // Caches.
 
-/// A false cache claim is caught like a header; the headers relying on it
-/// are dropped, its winner taking their bonds, and no header can use it
-/// after. Headers on a true cache claim of the same seed go on.
+/// A false cache claim is caught like a header, and its programs record
+/// goes with it; the headers relying on it are dropped, their relayer not
+/// slashed, and no header can use it after. Headers on a true cache claim
+/// of the same seed go on.
 #[test]
 fn a_rejected_cache_claim_takes_its_headers() {
     let mut net = Net::new(3);
@@ -909,11 +982,12 @@ fn a_rejected_cache_claim_takes_its_headers() {
     let true_commit = Toy::true_commit(&key);
     let fake_commit = CacheCommit { root: [0xcc; 32], programs: true_commit.programs };
     let fake_cache = net.claim_cache(&LIAR, &key, &fake_commit);
-    // The liar's header computes truly from its false cache: only the cache
+    assert_eq!(net.att.fraud().programs(&fake_cache), Some(&key[..]));
+    // A relay's header computes truly from the false cache: only the cache
     // claim is wrong.
-    let on_fake = net.claim_true(&LIAR, &h, (fake_cache, fake_commit), None);
+    let on_fake = net.claim_true(&RELAY2, &h, (fake_cache, fake_commit), None);
     let child = net.header_on(&h.hash);
-    let child_on_fake = net.claim_true(&LIAR, &child, (fake_cache, fake_commit), Some(on_fake));
+    let child_on_fake = net.claim_true(&RELAY2, &child, (fake_cache, fake_commit), Some(on_fake));
     // An honest relay claims the true cache and the same header.
     let true_cache = net.true_cache(h.height);
     let honest_claim = net.claim_true(&RELAY, &h, true_cache, None);
@@ -925,23 +999,187 @@ fn a_rejected_cache_claim_takes_its_headers() {
     let id = net.challenge(&WATCHER, &fake_cache);
     let (payouts, rounds) = net.run(&id, &LIAR, &story, &cache_run, honest(truth));
     assert_eq!(rounds, 4, "ceil(log3(37))");
-    assert_eq!(payouts, vec![Payout { to: WATCHER, amount: CHALLENGER_BOND + CACHE_BOND }]);
+    assert_eq!(payouts, won(WATCHER));
+    assert_eq!(net.att.fraud().programs(&fake_cache), None);
 
     // The header on it can be neither challenged nor finalized: it is dropped.
-    assert_eq!(net.att.challenge(&WATCHER2, &on_fake, &Toy, net.now), Err(Error::BadCacheClaim));
+    assert_eq!(net.att.challenge(&WATCHER2, &on_fake, &Toy, net.now), Err(Error::ClaimDroppable));
     net.wait(WINDOW);
     assert_eq!(net.att.finalize(&on_fake, net.now), Err(Error::BadCacheClaim));
-    assert_eq!(net.att.drop_claim(&child_on_fake), Ok(vec![Payout { to: WATCHER, amount: HEADER_BOND }]));
-    assert_eq!(net.att.drop_claim(&on_fake), Ok(vec![Payout { to: WATCHER, amount: HEADER_BOND }]));
+    assert_eq!(net.att.drop_claim(&child_on_fake), Ok(()));
+    assert_eq!(net.att.drop_claim(&on_fake), Ok(()));
     assert_eq!(net.att.drop_claim(&honest_claim), Err(Error::NotDroppable));
     assert_eq!(net.att.drop_claim(&true_cache.0), Err(Error::NotDroppable));
+    assert_eq!(net.att.fraud().stake(&RELAY2).unwrap().status, StakeStatus::Active);
     // No new header may use it.
     let r = Toy::true_r(&fake_commit, &child.blob);
-    assert_eq!(net.claim(&LIAR, &child, r, fake_cache, Some(honest_claim)), Err(Error::BadCacheClaim));
-    // The true ones finalize.
+    assert_eq!(net.claim(&RELAY2, &child, r, fake_cache, Some(honest_claim)), Err(Error::BadCacheClaim));
+    // The true ones finalize; a final cache claim keeps its programs.
     net.att.finalize(&true_cache.0, net.now).unwrap();
     net.att.finalize(&honest_claim, net.now).unwrap();
     assert_eq!(net.tip().hash, h.hash);
+    assert_eq!(net.att.fraud().programs(&true_cache.0), Some(&key[..]));
+}
+
+/// A cache claim stores the programs its commitments name, and nothing
+/// else.
+#[test]
+fn a_cache_claim_stores_its_programs() {
+    let mut net = Net::new(2);
+    let key = Net::key(net.tip().height + 1);
+    let commit = Toy::true_commit(&key);
+    let claim = |net: &mut Net, programs: &[u8]| {
+        net.att.claim_cache(&RELAY, &CacheWork { key, commit, steps: CACHE_STEPS }, programs, &Toy, 0)
+    };
+    assert_eq!(claim(&mut net, &[7; 32]), Err(Error::BadPrograms));
+    assert_eq!(
+        net.att.claim_cache(&RELAY, &CacheWork { key, commit, steps: CACHE_STEPS }, &key, &Forgeable, 0),
+        Err(Error::WrongMachine)
+    );
+    assert_eq!(net.att.fraud().stake(&RELAY).unwrap().pending, 0);
+    let id = claim(&mut net, &key).unwrap();
+    assert_eq!(net.att.fraud().programs(&id), Some(&key[..]));
+    assert_eq!(net.att.fraud().stake(&RELAY).unwrap().pending, 1);
+}
+
+/// A dispute over a header that ends on the step reading the cache's
+/// programs is settled from the programs the cache claim stores.
+#[test]
+fn a_step_reads_the_programs_its_cache_claim_stores() {
+    let mut net = Net::new(2);
+    let tip = net.tip().hash;
+    let h = net.header_on(&tip);
+    let cache = net.true_cache(h.height);
+    let run = hash_run(&cache.1, &h);
+    let truth = roots(&run);
+    let claim = net.claim_true(&RELAY, &h, cache, None);
+    // A challenger steers to the step that reads the programs, and loses.
+    let id = net.challenge(&WATCHER, &claim);
+    let to_programs_step = |d: &Dispute, parts: u64| {
+        let points = d.points(parts);
+        (0..parts).find(|&j| points[j as usize] <= PROGRAMS_STEP && PROGRAMS_STEP < points[j as usize + 1]).unwrap()
+    };
+    loop {
+        let d = net.dispute(&id);
+        if d.hi - d.lo == 1 {
+            assert_eq!(d.lo, PROGRAMS_STEP);
+            // The step needs the stored programs: a machine given none
+            // refuses it, and the toy's run does read them.
+            assert_eq!(Toy.step(&d.lo_root, &run[d.lo as usize].encode(), &|| None), Err(Error::BadWitness));
+            break;
+        }
+        let parts = d.parts(2);
+        let roots: Vec<Root> = d.points(parts)[1..parts as usize].iter().map(|&p| truth[p as usize]).collect();
+        net.att.bisect(&RELAY, &id, roots, net.now).unwrap();
+        let index = to_programs_step(&net.dispute(&id), parts);
+        net.att.choose(&WATCHER, &id, index, net.now).unwrap();
+    }
+    let d = net.dispute(&id);
+    let out = net.att.one_step(&RELAY, &id, &run[d.lo as usize].encode(), &Toy, net.now).unwrap();
+    assert_eq!(out, Settlement::pay(RELAY, CHALLENGER_BOND));
+}
+
+// ---------------------------------------------------------------------------
+// Stakes.
+
+/// A relayer claims only on an active stake, and takes it back only after
+/// unstaking, the delay, and with no claim pending.
+#[test]
+fn a_stake_backs_claims_until_withdrawn() {
+    let mut net = Net::new(2);
+    let tip = net.tip().hash;
+    let h = net.header_on(&tip);
+    let key = Net::key(h.height);
+    let commit = Toy::true_commit(&key);
+    // No stake, no claim.
+    assert_eq!(
+        net.att.claim_cache(&WATCHER, &CacheWork { key, commit, steps: CACHE_STEPS }, &key, &Toy, net.now),
+        Err(Error::NotStaked)
+    );
+    assert_eq!(net.att.stake(&RELAY, net.now), Err(Error::StakeExists));
+    let cache = net.true_cache(h.height);
+    let claim = net.claim_true(&RELAY, &h, cache, None);
+    assert_eq!(net.att.fraud().stake(&RELAY).unwrap().pending, 2);
+    // Not leaving yet.
+    assert_eq!(net.att.withdraw(&RELAY, net.now + 10 * DELAY), Err(Error::StakeLocked));
+    net.att.unstake(&RELAY, net.now).unwrap();
+    let left = net.now;
+    assert_eq!(net.att.unstake(&RELAY, net.now), Err(Error::NotStaked));
+    // Leaving: no new claims, but the pending ones go on.
+    let child = net.header_on(&h.hash);
+    let r = Toy::true_r(&cache.1, &child.blob);
+    assert_eq!(net.claim(&RELAY, &child, r, cache.0, Some(claim)), Err(Error::NotStaked));
+    net.wait(WINDOW);
+    net.att.finalize(&cache.0, net.now).unwrap();
+    assert_eq!(net.att.withdraw(&RELAY, left + DELAY), Err(Error::StakeLocked), "a claim is pending");
+    net.att.finalize(&claim, net.now).unwrap();
+    assert_eq!(net.att.withdraw(&RELAY, left + DELAY - 1), Err(Error::StakeLocked), "the delay");
+    assert_eq!(net.att.withdraw(&RELAY, left + DELAY), Ok(Settlement::pay(RELAY, STAKE)));
+    assert_eq!(net.att.fraud().stake(&RELAY), None);
+    // It may stake again.
+    assert_eq!(net.att.stake(&RELAY, net.now), Ok(STAKE));
+    assert_eq!(net.att.withdraw(&WATCHER, net.now), Err(Error::NotStaked));
+}
+
+/// A claimant whose claim relies on a rejected cache claim cannot defend a
+/// step that reads the cache's programs, gone with the claim: it does not
+/// lose its stake by timing out; the claim is dropped and the dispute
+/// closed instead, the challenger's bond returned.
+#[test]
+fn a_claim_to_drop_is_not_lost_by_a_timeout() {
+    let mut net = Net::new(2);
+    let tip = net.tip().hash;
+    let h = net.header_on(&tip);
+    let key = Net::key(h.height);
+    let fake_commit = CacheCommit { root: [0xcc; 32], programs: Toy::true_commit(&key).programs };
+    let fake_cache = net.claim_cache(&LIAR, &key, &fake_commit);
+    let on_fake = net.claim_true(&RELAY, &h, (fake_cache, fake_commit), None);
+    let id = net.challenge(&WATCHER, &on_fake);
+    // The liar concedes its cache claim; the header claim's dispute lapses.
+    let lost = net.challenge(&WATCHER2, &fake_cache);
+    assert_eq!(net.att.concede(&LIAR, &lost, net.now), Ok(won(WATCHER2)));
+    net.wait(RESPONSE + 1);
+    assert_eq!(net.att.timeout(&id, net.now), Err(Error::ClaimDroppable));
+    assert_eq!(net.att.close_dispute(&id), Err(Error::DisputeLive));
+    net.att.drop_claim(&on_fake).unwrap();
+    assert_eq!(net.att.close_dispute(&id), Ok(Settlement::pay(WATCHER, CHALLENGER_BOND)));
+    assert_eq!(net.att.fraud().stake(&RELAY), Some(&Stake { amount: STAKE, pending: 0, status: StakeStatus::Active }));
+}
+
+/// Finalizing adds the entry the claim computed, without checking the
+/// header again: the chain ends exactly as if the same headers had been
+/// submitted with their checks, through a fork and a reorganisation.
+#[test]
+fn finalizing_adds_what_submitting_would() {
+    let sim = SimChain::new();
+    let mut plain = Attestation::from_chain(sim.chain.clone(), PowMode::Unchecked, 1, sim.chain.tip().timestamp);
+    let mut net = Net::with(sim, 2, Toy.id());
+    let base = net.tip();
+    let cache = net.true_cache(base.height + 1);
+    // A main branch of two, then a heavier fork of three from the base.
+    let mut order = Vec::new();
+    for (parent, dt) in [(base.hash, 120), (base.hash, 121)] {
+        let mut p = (parent, None);
+        let n = if dt == 120 { 2 } else { 3 };
+        for _ in 0..n {
+            let h = net.header_after(&p.0, dt, &[]);
+            let c = net.claim_true(&RELAY, &h, cache, p.1);
+            p = (h.hash, Some(c));
+            order.push((h, c));
+        }
+    }
+    net.wait(WINDOW);
+    net.att.finalize(&cache.0, net.now).unwrap();
+    for (h, c) in &order {
+        net.att.finalize(c, net.now).unwrap();
+        plain.submit_header(&h.bytes, &h.root, h.count, h.timestamp).unwrap();
+        let mut expected = plain.chain().head();
+        expected.attestation = net.att.config_hash();
+        assert_eq!(net.att.chain().head(), expected);
+        assert_eq!(net.att.chain().records(), plain.chain().records(), "after {}", h.height);
+    }
+    assert_eq!(net.tip(), *plain.chain().tip());
+    assert_eq!(net.tip().hash, order.last().unwrap().0.hash);
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,18 +1297,18 @@ fn pending_branches_past_the_fork_bound_go_stale() {
     assert_eq!(net.claim(&RELAY, &late, r, cache.0, None), Err(Error::ForkTooDeep));
 
     // S1's window has run: it cannot join, so it closes stale, refunded.
-    assert_eq!(net.att.finalize(&s1_claim, net.now), Ok(vec![Payout { to: LIAR, amount: HEADER_BOND }]));
+    assert_eq!(net.att.finalize(&s1_claim, net.now), Ok(()));
     assert_eq!(net.att.fraud().closed(&s1_claim), Some(&Closed::Stale));
     assert_eq!(net.att.block_status(&s1.hash), BlockStatus::Unknown);
     // S2 may be dropped as stale at once, refunded; S3 only once its
     // dispute is over.
-    assert_eq!(net.att.drop_claim(&s2_claim), Ok(vec![Payout { to: LIAR, amount: HEADER_BOND }]));
+    assert_eq!(net.att.drop_claim(&s2_claim), Ok(()));
     assert_eq!(net.att.drop_claim(&s3_claim), Err(Error::NotDroppable));
 
     // F is past the bound: anyone prunes it, and its pending child goes stale.
     assert_eq!(net.att.prune_fork(&[f.hash]), Ok(1));
     net.wait(WINDOW);
-    assert_eq!(net.att.finalize(&f_child_claim, net.now), Ok(vec![Payout { to: RELAY2, amount: HEADER_BOND }]));
+    assert_eq!(net.att.finalize(&f_child_claim, net.now), Ok(()));
     assert_eq!(net.att.fraud().closed(&f_child_claim), Some(&Closed::Stale));
     assert!(net.att.fraud().pending_block(&f_child.hash).is_none());
 }
@@ -1099,12 +1337,12 @@ fn a_k_ary_split_takes_fewer_rounds() {
         let parts = d.parts(split);
         assert_eq!(parts, u64::from(split).min(HASH_STEPS));
         let (payouts, rounds) = net.run(&id, &LIAR, &story, &run, honest(truth.clone()));
-        assert_eq!((rounds, payouts[0].to), (expected, WATCHER), "split {split}");
+        assert_eq!((rounds, payouts.payouts[0].to), (expected, WATCHER), "split {split}");
         // An honest claimant, challenged in the middle part each time.
         let honest_claim = net.claim_true(&RELAY, &h, cache, None);
         let id = net.challenge(&WATCHER, &honest_claim);
         let (payouts, rounds) = net.run(&id, &RELAY, &truth, &run, |_, parts| parts / 2);
-        assert_eq!(payouts[0].to, RELAY, "split {split}");
+        assert_eq!(payouts.payouts[0].to, RELAY, "split {split}");
         assert!(rounds <= expected + 1, "split {split}: {rounds}");
     }
     // The split points cover the range in increasing order.
@@ -1163,7 +1401,7 @@ fn disputes_run_on_the_named_machine() {
     }
     let d = net.dispute(&id);
     let forged = [&[0xff][..], &d.hi_root].concat();
-    assert_eq!(net.att.one_step(&LIAR, &id, &forged, &Forgeable, net.now).unwrap()[0].to, LIAR);
+    assert_eq!(net.att.one_step(&LIAR, &id, &forged, &Forgeable, net.now).unwrap().payouts[0].to, LIAR);
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,11 +1457,14 @@ fn a_pending_block_seeds_its_descendants() {
 struct Stored {
     head: AttestationHead,
     records: BTreeMap<StoredKey, Vec<u8>>,
+    /// The records the last run used.
+    used: Vec<StoredKey>,
 }
 
 impl Stored {
     fn of(att: &Attestation) -> Self {
-        Stored { head: att.head(), records: att.records().into_iter().map(|(k, v)| (k, v.unwrap())).collect() }
+        let records = att.records().into_iter().map(|(k, v)| (k, v.unwrap())).collect();
+        Stored { head: att.head(), records, used: Vec::new() }
     }
 
     /// Run `f` as a program would, on only the records it needs, strictly,
@@ -1250,6 +1491,7 @@ impl Stored {
             };
         }
         self.head = att.head();
+        self.used = used.into_iter().map(|(k, _)| k).collect();
         out
     }
 }
@@ -1279,7 +1521,16 @@ fn a_program_runs_disputes_on_the_records_it_needs() {
             a
         }};
     }
-    let cache = both!(|a: &mut Attestation| a.claim_cache(&RELAY, &key, &commit, CACHE_STEPS, now)).unwrap();
+    let cache = both!(|a: &mut Attestation| a.claim_cache(
+        &RELAY,
+        &CacheWork { key, commit, steps: CACHE_STEPS },
+        &key,
+        &Toy,
+        now
+    ))
+    .unwrap();
+    let programs_key = [&[zxmr_monero::fraud::tags::PROGRAMS][..], &cache].concat();
+    assert_eq!(stored.records.get(&programs_key), Some(&borsh::to_vec(&key.to_vec()).unwrap()));
     let r = Toy::true_r(&commit, &h.blob);
     let fake_work = HeaderWork { r: [0; 32], steps: HASH_STEPS, cache, parent: None };
     let work = HeaderWork { r, steps: HASH_STEPS, cache, parent: None };
@@ -1295,7 +1546,9 @@ fn a_program_runs_disputes_on_the_records_it_needs() {
         if d.hi - d.lo == 1 {
             let w = run[d.lo as usize].encode();
             let out = both!(|a: &mut Attestation| a.one_step(&LIAR, &id, &w, &Toy, now)).unwrap();
-            assert_eq!(out[0].to, WATCHER);
+            assert_eq!(out.payouts[0].to, WATCHER);
+            // The last step reads no programs: their record is not loaded.
+            assert!(!stored.used.contains(&programs_key), "{:?}", stored.used);
             break;
         }
         let mid = d.points(2)[1];
@@ -1305,6 +1558,24 @@ fn a_program_runs_disputes_on_the_records_it_needs() {
         both!(|a: &mut Attestation| a.choose(&WATCHER, &id, index, now)).unwrap();
     }
     both!(|a: &mut Attestation| a.close_dispute(&other)).unwrap();
+    // A dispute on the true claim steered to the step reading the programs:
+    // that one-step loads their record.
+    let steered = both!(|a: &mut Attestation| a.challenge(&SHILL, &claim, &Toy, now)).unwrap();
+    loop {
+        let d = net.dispute(&steered);
+        if d.hi - d.lo == 1 {
+            let w = run[d.lo as usize].encode();
+            let out = both!(|a: &mut Attestation| a.one_step(&RELAY, &steered, &w, &Toy, now)).unwrap();
+            assert_eq!(out, Settlement::pay(RELAY, CHALLENGER_BOND));
+            assert!(stored.used.contains(&programs_key));
+            break;
+        }
+        let points = d.points(2);
+        let roots = vec![truth[points[1] as usize]];
+        both!(|a: &mut Attestation| a.bisect(&RELAY, &steered, roots.clone(), now)).unwrap();
+        let index = u64::from(points[1] <= PROGRAMS_STEP);
+        both!(|a: &mut Attestation| a.choose(&SHILL, &steered, index, now)).unwrap();
+    }
     let later = now + WINDOW;
     both!(|a: &mut Attestation| a.finalize(&cache, later)).unwrap();
     both!(|a: &mut Attestation| a.finalize(&claim, later)).unwrap();

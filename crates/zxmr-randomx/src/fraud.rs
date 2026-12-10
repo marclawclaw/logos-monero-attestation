@@ -13,7 +13,13 @@ use zxmr_monero::{
     Error, Hash,
 };
 
-use crate::{commit, witness::verified_step};
+use alloc::vec::Vec;
+
+use crate::{
+    commit,
+    superscalar::Program,
+    witness::{programs_well_formed, verified_step},
+};
 
 /// RandomX light mode with Monero's parameters, as a step machine over
 /// [`crate::commit`]'s roots and [`crate::witness`]'s witnesses.
@@ -41,7 +47,18 @@ impl StepMachine for RandomX {
         commit::hash_end(r)
     }
 
-    fn step(&self, root: &Root, witness: &[u8]) -> Result<Root, Error> {
+    /// The programs are the borsh of the eight `superscalar::Program`s, as a
+    /// cache part generates them: well formed, and hashing to
+    /// `cache.programs` ([`commit::programs_hash`]).
+    fn check_programs(&self, cache: &CacheCommit, programs: &[u8]) -> Result<(), Error> {
+        let p: Vec<Program> = borsh::from_slice(programs).map_err(|_| Error::BadPrograms)?;
+        if !programs_well_formed(&p) || commit::programs_hash(&p) != cache.programs {
+            return Err(Error::BadPrograms);
+        }
+        Ok(())
+    }
+
+    fn step<'p>(&self, root: &Root, witness: &[u8], _programs: &dyn Fn() -> Option<&'p [u8]>) -> Result<Root, Error> {
         verified_step(root, witness).map_err(|_| Error::BadWitness)
     }
 }
