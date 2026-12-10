@@ -474,8 +474,8 @@ fn loop_start<M: Memory>(s: &mut State, mem: &mut M) {
     s.sp_addr0 = (s.sp_addr0 ^ sp_mix as u32) & L3_MASK64;
     s.sp_addr1 = (s.sp_addr1 ^ (sp_mix >> 32) as u32) & L3_MASK64;
     let line = mem.read(Region::Scratchpad, s.sp_addr0 / 64);
-    for i in 0..8 {
-        s.regs.r[i] ^= word(&line, i);
+    for (i, r) in s.regs.r.iter_mut().enumerate() {
+        *r ^= word(&line, i);
     }
     let line = mem.read(Region::Scratchpad, s.sp_addr1 / 64);
     vm::load_float_registers(&mut s.regs, &s.config, &line);
