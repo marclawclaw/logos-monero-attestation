@@ -60,8 +60,8 @@ A **step** does a bounded piece of work:
 
 `step(state, witness) -> state'` takes the lines the step reads, with their
 Merkle proofs against the state's roots. It checks them, does the work and
-returns the new root. Steps are chosen small enough that one runs well inside
-the 10M-cycle cap. The final choice of chunk sizes waits for measurement.
+returns the new root. Every kind of step runs well inside the 10M-cycle cap
+(measured below), with the chunks at 256 lines.
 Floating point is IEEE double in software, with all four rounding modes, so
 the guest and every watcher compute the same bits as Monero's x86 code.
 
@@ -69,12 +69,99 @@ The step machine's code is versioned. Its **machine id**, the hash of its
 version and constants, is part of the attestation config, so a market commits
 to the exact machine its disputes run.
 
-Rough sizes, to be measured:
-
-| Claim | Steps | Bisection rounds |
+| Claim | Steps | Bisection rounds (split 2 / 16) |
 |---|---:|---:|
-| A cache (per seed) | ~790,000 (Argon2d) + 8 | ~20 |
-| A hash (per header) | ~4.2M (VM instructions) + ~50,000 | ~23 |
+| A cache (per seed) | 786,440: 786,432 Argon2d blocks, 8 programs | 20 / 5 |
+| A hash (per header) | about 4,237,000: 4.20M VM instructions, 33,041 others | 22-23 / 6 |
+
+### Commitments and witnesses
+
+`zxmr_randomx::commit`, `merkle` and `witness`:
+
+* **Trees.** A leaf is SHA-256's compression function on the line (one
+  64-byte block) and a node the compression of its two children, each from
+  an initial state derived from a tag ("leaf", "node"), with no padding
+  block: one compression per node, which risc0 accelerates. The roots of
+  all-zero trees are compile-time constants.
+* **State root.** `SHA-256(tag || programs || cache root || scratchpad root
+  || borsh(small state))`. **Programs** is a hash chain over the
+  superscalar programs, one link per program: in the cache part the
+  programs generated so far (so a superscalar step carries none of the
+  earlier ones), in the hash part the cache's eight, which is what a cache
+  claim's `CacheCommit.programs` names.
+* **Start and end.** `cache_start(K)` and `hash_start(commit, H)` are state
+  roots over zero regions (constants) or the claimed cache root: no memory
+  work. The halted roots are tagged hashes of the result only,
+  `cache_end(cache root, programs)` and `hash_end(R)`. The last step lands
+  on exactly those, and a halted root steps to itself given what it
+  commits to.
+* **Witness.** The small state and the three hashes, which must hash to the
+  agreed root; one opening per line the step touches, in the order it first
+  touches it (the line if first read, only its old leaf hash if first
+  written); and per region a multiproof of those lines (the siblings the
+  walk to the root cannot compute). The step runs on the openings; a line
+  touched again is served from what the step already read or wrote, so a
+  line read twice (a loop start), read and rewritten (`ISTORE`) or written
+  twice (a loop end) is opened once. Addresses that depend on earlier reads
+  come out of the step itself. Then the multiproof gives the old roots,
+  which must be the committed ones, and the new ones. A witness that does
+  not open the root, a state no run reaches, or programs that do not hash
+  to the commitment are refused.
+* **The superscalar programs** are needed by every loop end (each dataset
+  item runs all eight) and by nothing else. They are 31 KB, so they ride in
+  the witness of loop ends only: a loop end's witness is 40 KB, 4% of a
+  transaction, and checking the programs is part of its 1.07M cycles. The
+  alternative, storing them in the cache claim's account for the guest to
+  read, would put 31 KB on chain for every seed epoch whether disputed or
+  not, and loading an account costs cycles like reading a message does
+  (about 85k per 12 KB record in `Prune`). Disputes are rare and one-step
+  moves rarer, so the witness pays.
+* **Provers.** `zxmr_randomx::prover::Run` keeps full memory and its trees,
+  rehashed lazily, and gives the root and witness at any step. Going back
+  restores the nearest checkpoint: the hash part takes one every 65,536
+  steps (2 MiB each), the cache part (256 MiB) one where the party asks,
+  at the range it agrees on. A whole dispute over a hash (22 rounds) or a
+  cache (5 rounds, split 16) takes seconds on the host.
+
+### Measured
+
+The one-step check in the RISC Zero executor
+(`program/cycles`, `cargo run --release -p zxmr-cycles --bin randomx`),
+the most over real witnesses of each kind (897 witnesses from one cache and
+one hash), against LEZ v0.4.1's caps: 10,000,000 cycles per transaction
+(`MAX_GAS_EXEC`) and about 1 MB per transaction (a block's storage gas,
+its bytes, is at most `MAX_GAS_STOR` = 1,000,000, in
+`lez/programs/fee/core/src/market.rs`; the transaction size cap at the
+default `max_block_size` is 1 MiB - 2 KiB, `DEFAULT_MAX_BLOCK_SIZE` in
+`lez/system_accounts/src/lib.rs` less `BLOCK_OVERHEAD` in
+`lez/sequencer/core/src/config.rs`).
+
+| Step | Per run | Cycles | Witness bytes |
+|---|---:|---:|---:|
+| Argon2d block 0 or 1 (Blake2b from `H0`) | 2 | 441,441 | 1,757 |
+| Argon2d block, pass 0 (2 blocks read) | 262,142 | 357,198 | 4,445 |
+| Argon2d block, passes 1-2 (3 blocks read) | 524,288 | 400,528 | 5,181 |
+| SuperscalarHash program generation | 8 | 975,596 | 650 |
+| `Hash512` of the input | 1 | 34,180 | 710 |
+| Fill chunk (256 lines written) | 128 | 1,648,456 | 9,310 |
+| VM program generation | 8 | 191,372 | 3,194 |
+| Loop start (2 lines read) | 16,384 | 148,311 | 4,220 |
+| VM instruction on registers (any rounding mode; `CBRANCH`, `CFROUND`) | | 95,117 | 3,194 |
+| `FSQRT_R` | | 106,228 | 3,194 |
+| VM instruction with a memory operand | | 121,551 | 3,739 |
+| `FDIV_M` | | 124,085 | 3,739 |
+| `ISTORE` | | 130,656 | 3,739 |
+| Loop end (dataset item: 8 programs, 8 cache lines; 2 lines written) | 16,384 | 1,068,064 | 40,184 |
+| `Hash512` between programs | 7 | 114,286 | 3,194 |
+| Hash chunk (256 lines read) | 128 | 1,737,376 | 20,062 |
+| Finalize (`AesHash1R`, `Hash256`) | 1 | 87,196 | 3,194 |
+| A halted state | | 3,014 | 65 |
+
+The costliest step uses 17% of the cycle cap and the largest witness 4% of
+a transaction, so the chunk sizes stay at 256 lines. About 94k cycles of
+every step are decoding the witness and hashing the small state twice (its
+VM program is 2.6 KB of it). Not counted: reading the witness into the guest
+and the dispute's records and messages, which the attestation guest adds.
 
 ## Two kinds of claim
 
@@ -210,10 +297,16 @@ The attestation config gains:
    (the guest). **Done:** RandomX's vectors and two mainnet blocks match; a
    cache is 786,440 steps (1.8 s on the host), a hash 4.24M (4.20M VM
    instructions, 1.0 s).
-2. **Commitments and the one-step check:** the Merkle state and the witness
-   format, then each kind of step measured in the RISC Zero executor against
-   the cycle cap and LEZ's message size. This is where the chunk sizes are
-   chosen.
+2. **Commitments and the one-step check** (`zxmr_randomx::{merkle, commit,
+   witness, prover}`, and the `fraud-proof` feature's `StepMachine`): the
+   Merkle state, the witness format, the verified step, a prover with
+   checkpoints, each kind of step measured in the RISC Zero executor against
+   the cycle cap and LEZ's transaction size. **Done:** honest witnesses of
+   every kind of step verify against full runs and tampered ones are
+   refused; real disputes in the attestation convict a forged `R` after 22
+   rounds over a whole hash, and a forged cache claim, in seconds; the
+   costliest step takes 1.74M cycles, the largest witness 40 KB, so the
+   chunks stay at 256 lines ([measured](#measured)).
 3. **Disputes in the attestation:** pending and final claims, cache claims,
    bisection, deadlines and bonds, written against an abstract step machine
    and tested with a toy one (`zxmr_monero::fraud`, `PowMode::FraudProof`):
