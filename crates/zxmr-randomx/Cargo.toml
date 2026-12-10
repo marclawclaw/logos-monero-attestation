@@ -7,8 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The machine as zxmr_monero's fraud::StepMachine, for the attestation.
+fraud-proof = ["dep:zxmr-monero"]
+
 [dependencies]
 borsh.workspace = true
+# Merkle trees and state roots. A RISC Zero guest patches it with risc0's
+# accelerated fork (see program/cycles/methods/guest-randomx/Cargo.toml).
+sha2 = { version = "0.10.9", default-features = false, features = ["compress"] }
+zxmr-monero = { workspace = true, optional = true }
 
 [dev-dependencies]
 rand.workspace = true
@@ -16,4 +24,6 @@ hex.workspace = true
 randomx-rs.workspace = true
 serde_json.workspace = true
 monero-oxide = { workspace = true, features = ["std"] }
-zxmr-monero = { workspace = true, features = ["std"] }
+zxmr-monero = { workspace = true, features = ["std", "sim"] }
+# The dispute tests run the machine in the attestation.
+zxmr-randomx = { path = ".", features = ["fraud-proof"] }

@@ -275,6 +275,40 @@ impl State {
         s
     }
 
+    /// The start of the hash part for `input`, without the superscalar
+    /// programs: the state a commitment hashes, the programs being committed
+    /// apart ([`crate::commit`]).
+    pub fn hash_start(input: &[u8]) -> Self {
+        let mut s = Self::empty(Phase::HashInput);
+        s.input = input.to_vec();
+        s
+    }
+
+    /// Whether the state is one [`step`] runs without going out of bounds:
+    /// counters, indices and the current program in range. Every state of a
+    /// run from [`State::cache`] or [`State::hash`] is; the guest refuses to
+    /// step any other.
+    pub fn is_well_formed(&self) -> bool {
+        let program = self.program.instructions.len() == PROGRAM_SIZE
+            && self.program.branch_targets.len() == PROGRAM_SIZE
+            && self.program.branch_targets.iter().all(|&t| (-1..PROGRAM_SIZE as i16 - 1).contains(&t))
+            && self.config.read_reg.iter().all(|&r| r < 8)
+            && self.config.dataset_offset <= vm::DATASET_EXTRA_ITEMS * 64
+            && self.ic < PROGRAM_ITERATIONS
+            && self.program_index < PROGRAM_COUNT;
+        let phase = match self.phase {
+            Phase::Argon { block } => block < ARGON_STEPS,
+            Phase::Superscalar { index } => (index as usize) < CACHE_ACCESSES,
+            Phase::FillScratchpad { line } => line < SCRATCHPAD_LINES && line.is_multiple_of(FILL_CHUNK_LINES),
+            Phase::HashScratchpad { line } => line < SCRATCHPAD_LINES && line.is_multiple_of(HASH_CHUNK_LINES),
+            Phase::LoopStart | Phase::LoopEnd => program,
+            Phase::Instruction => program && (self.ip as usize) < PROGRAM_SIZE,
+            Phase::ProgramEnd => self.program_index < PROGRAM_COUNT,
+            Phase::HashInput | Phase::GenerateProgram | Phase::Finalize | Phase::CacheDone | Phase::Done { .. } => true,
+        };
+        phase && self.key.len() <= MAX_KEY_LEN && self.fprc < 4
+    }
+
     /// Whether the run has halted.
     pub fn is_halted(&self) -> bool {
         matches!(self.phase, Phase::CacheDone | Phase::Done { .. })
