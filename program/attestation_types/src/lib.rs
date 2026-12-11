@@ -39,14 +39,53 @@
 //! record claimed absent, which has no account yet, is admitted. Any false
 //! claim fails the transaction. Nothing is written.
 //!
+//! # Fraud proofs
+//!
+//! In [`PowMode::FraudProof`] headers are not submitted but claimed by
+//! staked relayers and final once no one has shown them false in time
+//! (`zxmr_monero::fraud`; the design is `docs/fraud-proofs.md`). The disputes
+//! run on the RandomX step machine (`zxmr_randomx::fraud::RandomX`), whose
+//! id the config must name. The messages from [`AttestationMessage::Stake`]
+//! on are this mode's; each carries the records it uses as claims, like
+//! `Submit`.
+//!
+//! Stakes and bonds are in LEZ's native token, held by the program in the
+//! native balance of its root PDA (the *vault*, [`vault_account`]):
+//!
+//! * `Stake` and `Challenge` move the config's stake or challenger bond from
+//!   the party's own native balance to the vault: the party marks its
+//!   native balance actor `(party, native token program)` as a signer, and
+//!   the root lends that grant to a native `Transfer` (as LEZ's
+//!   `sequencer_stake` program does).
+//! * What a message pays out ([`zxmr_monero::fraud::Settlement`]) leaves the
+//!   vault by `custody_transfer` under the root's seed, a native `Transfer`
+//!   whose `Credit` to the payee is asynchronous: the transaction declares
+//!   the payee's native balance actor, or the credit fails it.
+//! * The burnt share of a slashed stake goes to the *burn sink*, the native
+//!   balance of the program's PDA with seed [`BURN_SEED`]
+//!   ([`burn_account`]). The program never sends a message under that seed,
+//!   and no key exists for a PDA, so nothing can ever move those funds: they
+//!   are out of supply, as LEZ's `sequencer_stake` slashes to a sink no one
+//!   debits. A transaction that burns declares the sink's native actor, with
+//!   `PublicAccountEvidence::Pda` for the sink until it exists.
+//!
+//! A party (relayer, challenger, the party to move in a dispute) signs as
+//! its actor under this program, `(party, attestation program)`, as the
+//! bridge's callers do. `Withdraw`, `Timeout`, `CloseDispute`, `Finalize`
+//! and `DropClaim` are open to anyone.
+//!
+//! A message the attestation refuses (an [`zxmr_monero::Error`]) halts the
+//! guest with exit code `1 +` the error's index, so the transaction fails
+//! and pays only the cycles it ran; malformed messages and claims panic.
+//!
 //! # Fixed at deployment
 //!
-//! The proof-of-work mode is the guest's ([`zxmr_monero::attestation::PowMode`];
-//! only `Unchecked` exists, so **this is a devnet attestation**). The network,
-//! checkpoint and fork bound are fixed by [`AttestationMessage::Initialize`],
-//! which anyone may send once: a deployer whose initialization was
-//! front-run deploys again, and markets, which commit to the config's hash,
-//! see the difference. The program has no admin and no upgrade path of its
+//! The proof-of-work mode ([`PowMode`]), network, checkpoint and fork bound
+//! are fixed by [`AttestationMessage::Initialize`], which anyone may send
+//! once: a deployer whose initialization was front-run deploys again, and
+//! markets, which commit to the config's hash, see the difference. An
+//! `Unchecked` attestation is a devnet's: the bridge refuses markets on it
+//! unless built with `devnet`. The program has no admin and no upgrade path of its
 //! own; deploy it immutable (LEZ's program loader `immutable` flag) and
 //! publish its image id, which markets record as declared.
 
@@ -58,6 +97,9 @@ use alloc::{collections::BTreeMap, vec::Vec};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use zxmr_monero::attestation::{Attestation, AttestationConfig, AttestationHead, PowMode, StallHistory};
+pub use zxmr_monero::fraud::{
+    CacheCommit, CacheWork, ClaimId, DisputeId, FraudProofParams, HeaderWork, Root as StepRoot, Settlement,
+};
 use zxmr_monero::{
     chain::{CheckpointEntry, HeaderChain},
     keys::Network,
@@ -71,6 +113,9 @@ pub type AccountId = [u8; 32];
 
 /// The seed of the root actor's PDA.
 pub const STATE_SEED: &str = "state";
+/// The seed of the burn sink's PDA, whose native balance takes the burnt
+/// share of slashed stakes and which the program never spends from.
+pub const BURN_SEED: &str = "burn";
 /// Time units per second of LEZ timestamps (milliseconds).
 pub const CLOCK_UNITS_PER_SECOND: u64 = 1000;
 /// How long after a message's `now` its transaction stays valid, in
@@ -82,17 +127,22 @@ pub const MAX_CLOCK_SKEW: u64 = 120_000;
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum AttestationMessage {
     /// Start the light client, once, from `checkpoint` (borsh of
-    /// [`Checkpoint`]) at LEZ time `now`. Anyone may send it. The transaction
-    /// declares the root, with the root PDA's evidence, and the accounts of
-    /// [`Attestation::records`] of the new state.
+    /// [`Checkpoint`]) at LEZ time `now`, checking proofs of work as `pow`
+    /// says (a `FraudProof` config must name the RandomX step machine).
+    /// Anyone may send it. The transaction declares the root, with the root
+    /// PDA's evidence, and the accounts of [`Attestation::records`] of the
+    /// new state.
     Initialize {
         /// Borsh of a [`Checkpoint`].
         checkpoint: Vec<u8>,
         /// The current LEZ time (milliseconds), as in `Submit`.
         now: u64,
+        /// How proofs of work are checked.
+        pow: PowMode,
     },
     /// Add a Monero block header (anyone), given its transaction tree's root
-    /// and count, at LEZ time `now`, on the records claimed.
+    /// and count, at LEZ time `now`, on the records claimed. `Unchecked`
+    /// mode only.
     Submit {
         /// The current LEZ time (milliseconds); the transaction is valid only
         /// in blocks stamped in `[now, now + MAX_CLOCK_SKEW)`.
@@ -140,6 +190,201 @@ pub enum AttestationMessage {
         /// What it holds.
         value: Option<Vec<u8>>,
     },
+    /// Stake (`relayer`, signing) the config's stake, from its native
+    /// balance (its native actor signing too) into the vault: it may then
+    /// claim.
+    Stake {
+        /// The relayer.
+        relayer: AccountId,
+        /// The current LEZ time (milliseconds), as in `Submit`.
+        now: u64,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Stop claiming (`relayer`, signing): the stake may be withdrawn after
+    /// the config's delay, once no claim of the relayer's is pending.
+    Unstake {
+        /// The relayer.
+        relayer: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Pay an unstaked relayer its stake back (anyone), to its native
+    /// balance.
+    Withdraw {
+        /// The relayer.
+        relayer: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Claim (`claimant`, staked, signing) that the cache part from a seed
+    /// key ends with a commitment, storing the cache's superscalar programs
+    /// (borsh of the eight `zxmr_randomx::superscalar::Program`s), which
+    /// must be those the commitment names.
+    ClaimCache {
+        /// The claimant.
+        claimant: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The seed key, commitment and steps.
+        work: CacheWork,
+        /// The programs.
+        programs: Vec<u8>,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Claim (`claimant`, staked, signing) a header, given its transaction
+    /// tree's root and count, with its RandomX result and the claims it
+    /// relies on.
+    ClaimHeader {
+        /// The claimant.
+        claimant: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The serialized block header.
+        header: Vec<u8>,
+        /// The root of the block's transaction tree.
+        tx_root: Hash,
+        /// The block's transaction count, coinbase included.
+        tx_count: u64,
+        /// `R`, the hash part's steps, the cache claim and the parent's claim.
+        work: HeaderWork,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Challenge a pending claim (`challenger`, signing), on the config's
+    /// challenger bond, from its native balance (its native actor signing
+    /// too) into the vault. The dispute's id is `(claim, challenger)`.
+    Challenge {
+        /// The challenger.
+        challenger: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The claim.
+        claim: ClaimId,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// The claimant's move (`caller`, signing): the roots at the inner
+    /// split points of the disputed range.
+    Bisect {
+        /// The claimant.
+        caller: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The dispute.
+        dispute: DisputeId,
+        /// The roots.
+        roots: Vec<StepRoot>,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// The challenger's move (`caller`, signing): the part it disputes.
+    Choose {
+        /// The challenger.
+        caller: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The dispute.
+        dispute: DisputeId,
+        /// The part's index.
+        index: u64,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// The claimant's last move (`caller`, signing) on a range of one step:
+    /// the step's witness, checked by the step machine; the dispute is
+    /// settled by what it gives.
+    OneStep {
+        /// The claimant.
+        caller: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The dispute.
+        dispute: DisputeId,
+        /// Borsh of a `zxmr_randomx::Witness`.
+        witness: Vec<u8>,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Give up a dispute (`caller`, the party to move, signing).
+    Concede {
+        /// The party giving up.
+        caller: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The dispute.
+        dispute: DisputeId,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Settle a dispute whose party to move let its deadline pass (anyone).
+    Timeout {
+        /// The current LEZ time (milliseconds); the transaction is valid
+        /// only from it on, so it cannot be early.
+        now: u64,
+        /// The dispute.
+        dispute: DisputeId,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Close a dispute on a claim that was closed meanwhile, returning the
+    /// challenger's bond (anyone).
+    CloseDispute {
+        /// The dispute.
+        dispute: DisputeId,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Make a claim final once its challenge window ran out with no dispute
+    /// open (anyone); a header joins the chain.
+    Finalize {
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The claim.
+        claim: ClaimId,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Drop a pending claim that relies on a rejected claim, or whose
+    /// claimant was slashed (anyone).
+    DropClaim {
+        /// The claim.
+        claim: ClaimId,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+}
+
+impl AttestationMessage {
+    /// The records a message carries, if it carries any.
+    pub fn claims(&self) -> Option<&[Claim]> {
+        use AttestationMessage::*;
+        match self {
+            Initialize { .. } | Apply { .. } | Check { .. } => None,
+            Submit { claims, .. }
+            | Prune { claims, .. }
+            | Expect { claims, .. }
+            | Stake { claims, .. }
+            | Unstake { claims, .. }
+            | Withdraw { claims, .. }
+            | ClaimCache { claims, .. }
+            | ClaimHeader { claims, .. }
+            | Challenge { claims, .. }
+            | Bisect { claims, .. }
+            | Choose { claims, .. }
+            | OneStep { claims, .. }
+            | Concede { claims, .. }
+            | Timeout { claims, .. }
+            | CloseDispute { claims, .. }
+            | Finalize { claims, .. }
+            | DropClaim { claims, .. } => Some(claims),
+        }
+    }
 }
 
 /// A record a message uses: its stored key and the value the sender says it
@@ -288,8 +533,29 @@ pub fn state_account(program_account: &[u8; 32]) -> [u8; 32] {
 
 /// The state seed as LEZ's `PdaSeed` bytes.
 pub fn state_seed() -> [u8; 32] {
+    padded_seed(STATE_SEED)
+}
+
+/// The vault: the account whose native balance holds the stakes and bonds,
+/// the root's ([`state_account`]).
+pub fn vault_account(program_account: &[u8; 32]) -> [u8; 32] {
+    state_account(program_account)
+}
+
+/// The burn seed as LEZ's `PdaSeed` bytes.
+pub fn burn_seed() -> [u8; 32] {
+    padded_seed(BURN_SEED)
+}
+
+/// The burn sink: the program's PDA with seed [`BURN_SEED`], whose native
+/// balance nothing can spend.
+pub fn burn_account(program_account: &[u8; 32]) -> [u8; 32] {
+    pda(program_account, &burn_seed())
+}
+
+fn padded_seed(s: &str) -> [u8; 32] {
     let mut seed = [0u8; 32];
-    seed[..STATE_SEED.len()].copy_from_slice(STATE_SEED.as_bytes());
+    seed[..s.len()].copy_from_slice(s.as_bytes());
     seed
 }
 
