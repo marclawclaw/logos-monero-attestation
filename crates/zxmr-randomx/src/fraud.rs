@@ -6,7 +6,8 @@
 //! one) and does not pull RandomX into every user of `zxmr-monero`; the
 //! attestation guest enables this feature to settle disputes. The machine
 //! needs nothing from the chain but what the trait passes: the claim's seed
-//! key, the cache commitments, the header's hashing blob and the witness.
+//! key, the cache commitments, the header's hashing blob, the witness, and
+//! for a loop end the superscalar programs the cache claim stores.
 
 use zxmr_monero::{
     fraud::{CacheCommit, Root, StepMachine},
@@ -58,7 +59,10 @@ impl StepMachine for RandomX {
         Ok(())
     }
 
-    fn step<'p>(&self, root: &Root, witness: &[u8], _programs: &dyn Fn() -> Option<&'p [u8]>) -> Result<Root, Error> {
-        verified_step(root, witness).map_err(|_| Error::BadWitness)
+    /// A loop end reads the programs stored with the cache claim, decoding
+    /// them as [`StepMachine::check_programs`] checked them.
+    fn step<'p>(&self, root: &Root, witness: &[u8], programs: &dyn Fn() -> Option<&'p [u8]>) -> Result<Root, Error> {
+        verified_step(root, witness, || programs().and_then(|p| borsh::from_slice::<Vec<Program>>(p).ok()))
+            .map_err(|_| Error::BadWitness)
     }
 }

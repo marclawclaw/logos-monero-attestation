@@ -42,7 +42,7 @@ pub type Root = [u8; 32];
 /// The version of the commitments and the witness format. Part of
 /// [`machine_id`]: bump it with any change to how a step runs or is
 /// committed.
-pub const VERSION: &[u8] = b"zXMR RandomX step machine v1";
+pub const VERSION: &[u8] = b"zXMR RandomX step machine v2";
 
 const STATE_TAG: &[u8] = b"zXMR RandomX state v1";
 const CACHE_END_TAG: &[u8] = b"zXMR RandomX cache end v1";

@@ -114,10 +114,10 @@ to the exact machine its disputes run.
   that record instead of the witness. That costs about 3.5M fee units per
   seed epoch at the floor fee ([economics](#economics)), about 0.01% of
   relaying the epoch's headers, and shrinks a loop end's witness from
-  40 KB to about 9 KB. Loading a record costs cycles about as reading a
-  message does (about 85k per 12 KB in `Prune`), so the check's cycles
-  barely change. The measurements below are of the earlier layout, with
-  the programs in the witness.
+  40 KB to about 9.5 KB. The witness format (machine version 2) carries
+  no programs; `verified_step` asks its caller for them, only at a loop
+  end. Decoding them from the record's borsh adds about 3k cycles to the
+  check (measured below, with the decode).
 * **Provers.** `zxmr_randomx::prover::Run` keeps full memory and its trees,
   rehashed lazily, and gives the root and witness at any step. Going back
   restores the nearest checkpoint: the hash part takes one every 65,536
@@ -153,13 +153,13 @@ default `max_block_size` is 1 MiB - 2 KiB, `DEFAULT_MAX_BLOCK_SIZE` in
 | VM instruction with a memory operand | | 121,551 | 3,739 |
 | `FDIV_M` | | 124,085 | 3,739 |
 | `ISTORE` | | 130,656 | 3,739 |
-| Loop end (dataset item: 8 programs, 8 cache lines; 2 lines written) | 16,384 | 1,068,064 | 40,184 |
+| Loop end (dataset item: 8 programs from the cache claim, 8 cache lines; 2 lines written) | 16,384 | 1,071,081 | 9,507 |
 | `Hash512` between programs | 7 | 114,286 | 3,194 |
 | Hash chunk (256 lines read) | 128 | 1,737,376 | 20,062 |
 | Finalize (`AesHash1R`, `Hash256`) | 1 | 87,196 | 3,194 |
 | A halted state | | 3,014 | 65 |
 
-The costliest step uses 17% of the cycle cap and the largest witness 4% of
+The costliest step uses 17% of the cycle cap and the largest witness 2% of
 a transaction, so the chunk sizes stay at 256 lines. About 94k cycles of
 every step are decoding the witness and hashing the small state twice (its
 VM program is 2.6 KB of it). Not counted: reading the witness into the guest
@@ -405,7 +405,7 @@ The attestation config gains:
    every kind of step verify against full runs and tampered ones are
    refused; real disputes in the attestation convict a forged `R` after 22
    rounds over a whole hash, and a forged cache claim, in seconds; the
-   costliest step takes 1.74M cycles, the largest witness 40 KB, so the
+   costliest step takes 1.74M cycles, the largest witness 20 KB, so the
    chunks stay at 256 lines ([measured](#measured)).
 3. **Disputes in the attestation:** pending and final claims, cache claims,
    bisection, deadlines and bonds, written against an abstract step machine
