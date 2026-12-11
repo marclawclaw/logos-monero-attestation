@@ -2,27 +2,31 @@
 //! anyone extends, which bridge markets name as their source of Monero chain
 //! state. Its root actor holds the tip, the published config and the stall
 //! history; each light-client record is an actor of its own. See
-//! `zxmr_attestation_types` for the messages, the state, and how another
-//! program reads it (`Expect`).
+//! `zxmr_attestation_types` for the messages, the state, the native-token
+//! vault and burn sink, and how another program reads it (`Expect`).
 //!
-//! **The proof of work is not checked** ([`POW`]): this is a devnet
-//! attestation. The mode is fixed here, at build time, and published in the
-//! config every market commits to.
+//! The proof-of-work mode is chosen at `Initialize` and published in the
+//! config every market commits to. `Unchecked` (a devnet's) takes headers
+//! by `Submit`; `FraudProof` takes them as claims of staked relayers,
+//! disputed on the RandomX step machine.
 //!
-//! A refused message panics: the transaction fails and changes nothing.
+//! A message the attestation refuses halts the guest with a non-zero exit
+//! code (`1 +` the `zxmr_monero::Error`'s index), so the transaction fails,
+//! changes nothing and pays only the cycles it ran; a malformed message,
+//! claim or record panics.
 
 use lee_core::{
     account::{AccountId, Actor},
+    native_token::{self, custody_transfer},
     program::{PdaSeed, ReceiveInput, Response, SyncMessage},
 };
+use risc0_zkvm::guest::env;
 use zxmr_attestation_types::{
-    applies, record_account, record_seed, state_seed, Attestation, AttestationHead, AttestationMessage, Checkpoint,
-    Claim, PowMode, Write, MAX_CLOCK_SKEW,
+    applies, burn_account, record_account, record_seed, state_seed, Attestation, AttestationHead, AttestationMessage,
+    Checkpoint, Claim, PowMode, Settlement, Write, MAX_CLOCK_SKEW,
 };
-use zxmr_monero::store::Partial;
-
-/// How this build checks proofs of work: not at all.
-const POW: PowMode = PowMode::Unchecked;
+use zxmr_monero::{fraud::StepMachine, store::Partial, Error};
+use zxmr_randomx::fraud::RandomX;
 
 lee_core::actor_entrypoint!(handle_message);
 
@@ -37,33 +41,38 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
         _ => {}
     }
     assert_eq!(input.receiver, root_actor, "attestation: messages go to the program's root actor");
+    let root = Root { input, program, vault: root_actor.account_id };
+    use AttestationMessage as M;
     match message {
-        AttestationMessage::Initialize { checkpoint, now } => {
+        M::Initialize { checkpoint, now, pow } => {
             assert!(input.pre_state.is_empty(), "attestation: already initialized");
             let checkpoint: Checkpoint = borsh::from_slice(&checkpoint).expect("attestation: checkpoint encoding");
-            let att = checkpoint.start(POW, now).unwrap_or_else(|e| panic!("attestation: checkpoint: {e:?}"));
+            if let PowMode::FraudProof(p) = pow {
+                if p.machine != RandomX.id() {
+                    refuse(Error::WrongMachine);
+                }
+            }
+            let att = checkpoint.start(pow, now).unwrap_or_else(|e| refuse(e));
             let mut response = Response::set_state(borsh::to_vec(&att.head()).expect("encodes"));
             for (key, value) in att.records() {
                 let write = value.map_or(Write::Delete, Write::Put);
                 response = response.send(apply_message(program, key, None, write));
             }
-            response.try_timestamp_window(now..now.saturating_add(MAX_CLOCK_SKEW)).expect("attestation: time window")
+            within(response, now)
         }
-        AttestationMessage::Submit { now, header, tx_root, tx_count, claims } => {
-            let mut att = load(input, &claims);
-            att.submit_header(&header, &tx_root, tx_count, now).unwrap_or_else(|e| panic!("attestation: {e:?}"));
-            finish(program, &att, claims)
-                .try_timestamp_window(now..now.saturating_add(MAX_CLOCK_SKEW))
-                .expect("attestation: time window")
+        M::Submit { now, header, tx_root, tx_count, claims } => {
+            let mut att = root.load(&claims);
+            ok(att.submit_header(&header, &tx_root, tx_count, now));
+            within(root.finish(&att, claims), now)
         }
-        AttestationMessage::Prune { blocks, claims } => {
-            let mut att = load(input, &claims);
-            att.prune_fork(&blocks).unwrap_or_else(|e| panic!("attestation: {e:?}"));
-            finish(program, &att, claims)
+        M::Prune { blocks, claims } => {
+            let mut att = root.load(&claims);
+            ok(att.prune_fork(&blocks));
+            root.finish(&att, claims)
         }
-        AttestationMessage::Expect { root, claims } => {
+        M::Expect { root: bytes, claims } => {
             assert!(!input.pre_state.is_empty(), "attestation: not initialized");
-            assert_eq!(&root[..], &input.pre_state[..], "attestation: the root does not hold what was claimed");
+            assert_eq!(&bytes[..], &input.pre_state[..], "attestation: the root does not hold what was claimed");
             let mut response = Response::keep_state();
             for (i, c) in claims.iter().enumerate() {
                 assert!(
@@ -74,34 +83,176 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             }
             response
         }
-        AttestationMessage::Apply { .. } | AttestationMessage::Check { .. } => unreachable!("handled above"),
+        M::Apply { .. } | M::Check { .. } => unreachable!("handled above"),
+
+        M::Stake { relayer, now, claims } => {
+            root.signer(relayer);
+            let mut att = root.load(&claims);
+            let amount = ok(att.stake(&relayer, now));
+            let response = root.finish(&att, claims).send(root.deposit(relayer, amount));
+            within(response, now)
+        }
+        M::Unstake { relayer, now, claims } => {
+            root.signer(relayer);
+            let mut att = root.load(&claims);
+            ok(att.unstake(&relayer, now));
+            within(root.finish(&att, claims), now)
+        }
+        M::Withdraw { relayer, now, claims } => {
+            let mut att = root.load(&claims);
+            let paid = ok(att.withdraw(&relayer, now));
+            within(root.settle(root.finish(&att, claims), &paid), now)
+        }
+        M::ClaimCache { claimant, now, work, programs, claims } => {
+            root.signer(claimant);
+            let mut att = root.load(&claims);
+            ok(att.claim_cache(&claimant, &work, &programs, &RandomX, now));
+            within(root.finish(&att, claims), now)
+        }
+        M::ClaimHeader { claimant, now, header, tx_root, tx_count, work, claims } => {
+            root.signer(claimant);
+            let mut att = root.load(&claims);
+            ok(att.claim_header(&claimant, &header, &tx_root, tx_count, &work, now));
+            within(root.finish(&att, claims), now)
+        }
+        M::Challenge { challenger, now, claim, claims } => {
+            root.signer(challenger);
+            let mut att = root.load(&claims);
+            ok(att.challenge(&challenger, &claim, &RandomX, now));
+            let bond = ok(att.fraud_params()).challenger_bond;
+            let response = root.finish(&att, claims).send(root.deposit(challenger, bond));
+            within(response, now)
+        }
+        M::Bisect { caller, now, dispute, roots, claims } => {
+            root.signer(caller);
+            let mut att = root.load(&claims);
+            ok(att.bisect(&caller, &dispute, roots, now));
+            within(root.finish(&att, claims), now)
+        }
+        M::Choose { caller, now, dispute, index, claims } => {
+            root.signer(caller);
+            let mut att = root.load(&claims);
+            ok(att.choose(&caller, &dispute, index, now));
+            within(root.finish(&att, claims), now)
+        }
+        M::OneStep { caller, now, dispute, witness, claims } => {
+            root.signer(caller);
+            let mut att = root.load(&claims);
+            let paid = ok(att.one_step(&caller, &dispute, &witness, &RandomX, now));
+            within(root.settle(root.finish(&att, claims), &paid), now)
+        }
+        M::Concede { caller, now, dispute, claims } => {
+            root.signer(caller);
+            let mut att = root.load(&claims);
+            let paid = ok(att.concede(&caller, &dispute, now));
+            within(root.settle(root.finish(&att, claims), &paid), now)
+        }
+        M::Timeout { now, dispute, claims } => {
+            let mut att = root.load(&claims);
+            let paid = ok(att.timeout(&dispute, now));
+            within(root.settle(root.finish(&att, claims), &paid), now)
+        }
+        M::CloseDispute { dispute, claims } => {
+            let mut att = root.load(&claims);
+            let paid = ok(att.close_dispute(&dispute));
+            root.settle(root.finish(&att, claims), &paid)
+        }
+        M::Finalize { now, claim, claims } => {
+            let mut att = root.load(&claims);
+            ok(att.finalize(&claim, now));
+            within(root.finish(&att, claims), now)
+        }
+        M::DropClaim { claim, claims } => {
+            let mut att = root.load(&claims);
+            ok(att.drop_claim(&claim));
+            root.finish(&att, claims)
+        }
     }
 }
 
-/// A strict partial attestation holding the claimed records.
-fn load(input: &ReceiveInput, claims: &[Claim]) -> Attestation {
-    assert!(!input.pre_state.is_empty(), "attestation: not initialized");
-    let head: AttestationHead = borsh::from_slice(&input.pre_state).expect("attestation: root encoding");
-    let mut att = Attestation::partial(head);
-    for (i, c) in claims.iter().enumerate() {
-        assert!(i == 0 || claims[i - 1].key < c.key, "attestation: claims must be in strictly increasing key order");
-        att.load(&c.key, c.value.as_deref()).unwrap_or_else(|e| panic!("attestation: claim {i}: {e:?}"));
-    }
-    att.make_strict();
-    att
+/// Halt with the refusal `e`: exit code `1 +` its index, so the transaction
+/// fails and pays only the cycles it ran (a panic pays the whole budget).
+fn refuse(e: Error) -> ! {
+    eprintln!("attestation: refused: {e:?}");
+    env::exit(1 + e as u8)
 }
 
-/// The new root, and an `Apply` to every claimed record.
-fn finish(program: AccountId, att: &Attestation, claims: Vec<Claim>) -> Response {
-    let mut response = Response::set_state(borsh::to_vec(&att.head()).expect("encodes"));
-    let mut changes = Vec::new();
-    att.changes(&mut changes);
-    let writes =
-        applies(&claims, changes).unwrap_or_else(|k| panic!("attestation: changed record {k:02x?} not claimed"));
-    for (key, expect, write) in writes {
-        response = response.send(apply_message(program, key, expect, write));
+fn ok<T>(r: Result<T, Error>) -> T {
+    r.unwrap_or_else(|e| refuse(e))
+}
+
+/// The transaction is valid only in blocks stamped in
+/// `[now, now + MAX_CLOCK_SKEW)`.
+fn within(response: Response, now: u64) -> Response {
+    response.try_timestamp_window(now..now.saturating_add(MAX_CLOCK_SKEW)).expect("attestation: time window")
+}
+
+/// The root actor handling a message.
+struct Root<'a> {
+    input: &'a ReceiveInput,
+    program: AccountId,
+    /// The vault: the root PDA's account, whose native balance holds stakes
+    /// and bonds.
+    vault: AccountId,
+}
+
+impl Root<'_> {
+    /// `who` signed as its actor under this program.
+    fn signer(&self, who: [u8; 32]) {
+        let actor = Actor::new(AccountId::new(who), self.program);
+        assert!(self.input.grants.contains(&actor), "attestation: the party must sign as its actor under the program");
     }
-    response
+
+    /// A strict partial attestation holding the claimed records.
+    fn load(&self, claims: &[Claim]) -> Attestation {
+        assert!(!self.input.pre_state.is_empty(), "attestation: not initialized");
+        let head: AttestationHead = borsh::from_slice(&self.input.pre_state).expect("attestation: root encoding");
+        let mut att = Attestation::partial(head);
+        for (i, c) in claims.iter().enumerate() {
+            assert!(
+                i == 0 || claims[i - 1].key < c.key,
+                "attestation: claims must be in strictly increasing key order"
+            );
+            att.load(&c.key, c.value.as_deref()).unwrap_or_else(|e| panic!("attestation: claim {i}: {e:?}"));
+        }
+        att.make_strict();
+        att
+    }
+
+    /// The new root, and an `Apply` to every claimed record.
+    fn finish(&self, att: &Attestation, claims: Vec<Claim>) -> Response {
+        let mut response = Response::set_state(borsh::to_vec(&att.head()).expect("encodes"));
+        let mut changes = Vec::new();
+        att.changes(&mut changes);
+        let writes =
+            applies(&claims, changes).unwrap_or_else(|k| panic!("attestation: changed record {k:02x?} not claimed"));
+        for (key, expect, write) in writes {
+            response = response.send(apply_message(self.program, key, expect, write));
+        }
+        response
+    }
+
+    /// `amount` from `from`'s native balance into the vault, on the grant
+    /// `from`'s native actor gave by signing, which the root lends.
+    fn deposit(&self, from: [u8; 32], amount: u128) -> SyncMessage {
+        let funding = Actor::native_balance(AccountId::new(from));
+        SyncMessage::new(funding, &native_token::Message::Transfer { to: self.vault, amount }).with_grants([funding])
+    }
+
+    /// The payouts out of the vault, and the burnt share to the burn sink.
+    fn settle(&self, mut response: Response, paid: &Settlement) -> Response {
+        let seed = PdaSeed::new(state_seed());
+        for p in &paid.payouts {
+            if p.amount > 0 {
+                response = response.send(custody_transfer(self.vault, seed, AccountId::new(p.to), p.amount));
+            }
+        }
+        if paid.burnt > 0 {
+            let sink = AccountId::new(burn_account(self.program.value()));
+            response = response.send(custody_transfer(self.vault, seed, sink, paid.burnt));
+        }
+        response
+    }
 }
 
 fn record_actor(program: AccountId, key: &[u8]) -> (Actor, PdaSeed) {

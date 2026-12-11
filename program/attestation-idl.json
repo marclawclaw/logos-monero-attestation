@@ -5,7 +5,7 @@
     {
       "name": "Initialize",
       "tag": 0,
-      "docs": "Start the light client, once, from `checkpoint` (borsh of\n`Checkpoint`) at LEZ time `now`. Anyone may send it. The transaction\ndeclares the root, with the root PDA's evidence, and the accounts of\nthe new state's records.",
+      "docs": "Start the light client, once, from `checkpoint` (borsh of\n`Checkpoint`) at LEZ time `now`, checking proofs of work as `pow`\nsays (a `FraudProof` config must name the RandomX step machine).\nAnyone may send it. The transaction declares the root, with the root\nPDA's evidence, and the accounts of the new state's records.",
       "fields": [
         {
           "name": "checkpoint",
@@ -18,13 +18,20 @@
           "name": "now",
           "type": "u64",
           "docs": "The current LEZ time (milliseconds), as in `Submit`."
+        },
+        {
+          "name": "pow",
+          "type": {
+            "defined": "PowMode"
+          },
+          "docs": "How proofs of work are checked."
         }
       ]
     },
     {
       "name": "Submit",
       "tag": 1,
-      "docs": "Add a Monero block header (anyone), given its transaction tree's root\nand count, at LEZ time `now`, on the records claimed.",
+      "docs": "Add a Monero block header (anyone), given its transaction tree's root\nand count, at LEZ time `now`, on the records claimed. `Unchecked`\nmode only.",
       "fields": [
         {
           "name": "now",
@@ -167,6 +174,607 @@
           "docs": "What it holds."
         }
       ]
+    },
+    {
+      "name": "Stake",
+      "tag": 6,
+      "docs": "Stake (`relayer`, signing) the config's stake, from its native\nbalance (its native actor signing too) into the vault: it may then\nclaim.",
+      "fields": [
+        {
+          "name": "relayer",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The relayer."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Unstake",
+      "tag": 7,
+      "docs": "Stop claiming (`relayer`, signing): the stake may be withdrawn after\nthe config's delay, once no claim of the relayer's is pending.",
+      "fields": [
+        {
+          "name": "relayer",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The relayer."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Withdraw",
+      "tag": 8,
+      "docs": "Pay an unstaked relayer its stake back (anyone), to its native\nbalance.",
+      "fields": [
+        {
+          "name": "relayer",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The relayer."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "ClaimCache",
+      "tag": 9,
+      "docs": "Claim (`claimant`, staked, signing) that the cache part from a seed\nkey ends with a commitment, storing the cache's superscalar programs\n(borsh of the eight `zxmr_randomx::superscalar::Program`s), which\nmust be those the commitment names.",
+      "fields": [
+        {
+          "name": "claimant",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claimant."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "work",
+          "type": {
+            "defined": "CacheWork"
+          },
+          "docs": "The seed key, commitment and steps."
+        },
+        {
+          "name": "programs",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The programs."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "ClaimHeader",
+      "tag": 10,
+      "docs": "Claim (`claimant`, staked, signing) a header, given its transaction\ntree's root and count, with its RandomX result and the claims it\nrelies on.",
+      "fields": [
+        {
+          "name": "claimant",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claimant."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "header",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The serialized block header."
+        },
+        {
+          "name": "tx_root",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The root of the block's transaction tree."
+        },
+        {
+          "name": "tx_count",
+          "type": "u64",
+          "docs": "The block's transaction count, coinbase included."
+        },
+        {
+          "name": "work",
+          "type": {
+            "defined": "HeaderWork"
+          },
+          "docs": "`R`, the hash part's steps, the cache claim and the parent's claim."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Challenge",
+      "tag": 11,
+      "docs": "Challenge a pending claim (`challenger`, signing), on the config's\nchallenger bond, from its native balance (its native actor signing\ntoo) into the vault. The dispute's id is `(claim, challenger)`.",
+      "fields": [
+        {
+          "name": "challenger",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The challenger."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "claim",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claim."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Bisect",
+      "tag": 12,
+      "docs": "The claimant's move (`caller`, signing): the roots at the inner\nsplit points of the disputed range.",
+      "fields": [
+        {
+          "name": "caller",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claimant."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "roots",
+          "type": {
+            "vec": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          "docs": "The roots."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Choose",
+      "tag": 13,
+      "docs": "The challenger's move (`caller`, signing): the part it disputes.",
+      "fields": [
+        {
+          "name": "caller",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The challenger."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "index",
+          "type": "u64",
+          "docs": "The part's index."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "OneStep",
+      "tag": 14,
+      "docs": "The claimant's last move (`caller`, signing) on a range of one step:\nthe step's witness, checked by the step machine; the dispute is\nsettled by what it gives.",
+      "fields": [
+        {
+          "name": "caller",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claimant."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "witness",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "Borsh of a `zxmr_randomx::Witness`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Concede",
+      "tag": 15,
+      "docs": "Give up a dispute (`caller`, the party to move, signing).",
+      "fields": [
+        {
+          "name": "caller",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The party giving up."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Timeout",
+      "tag": 16,
+      "docs": "Settle a dispute whose party to move let its deadline pass (anyone).",
+      "fields": [
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid\nonly from it on, so it cannot be early."
+        },
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "CloseDispute",
+      "tag": 17,
+      "docs": "Close a dispute on a claim that was closed meanwhile, returning the\nchallenger's bond (anyone).",
+      "fields": [
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "Finalize",
+      "tag": 18,
+      "docs": "Make a claim final once its challenge window ran out with no dispute\nopen (anyone); a header joins the chain.",
+      "fields": [
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds); the transaction is valid only\nin blocks stamped in `[now, now + MAX_CLOCK_SKEW)`."
+        },
+        {
+          "name": "claim",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claim."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "DropClaim",
+      "tag": 19,
+      "docs": "Drop a pending claim that relies on a rejected claim, or whose\nclaimant was slashed (anyone).",
+      "fields": [
+        {
+          "name": "claim",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claim."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
     }
   ],
   "types": [
@@ -214,6 +822,175 @@
         {
           "name": "Delete",
           "fields": []
+        }
+      ]
+    },
+    {
+      "name": "PowMode",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "Unchecked",
+          "fields": []
+        },
+        {
+          "name": "FraudProof",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "FraudProofParams"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "FraudProofParams",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "machine",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The step machine's id (`zxmr_randomx::commit::machine_id`)."
+        },
+        {
+          "name": "challenge_window",
+          "type": "u64",
+          "docs": "How long a claim stays open to challenges, not counting the time a\ndispute on it is open (ms)."
+        },
+        {
+          "name": "response_window",
+          "type": "u64",
+          "docs": "How long a party has for each move of a dispute (ms)."
+        },
+        {
+          "name": "stake",
+          "type": "u128",
+          "docs": "A relayer's stake, in the native token."
+        },
+        {
+          "name": "burn_bps",
+          "type": "u16",
+          "docs": "The share of a slashed stake that is burnt, in basis points."
+        },
+        {
+          "name": "withdraw_delay",
+          "type": "u64",
+          "docs": "How long after unstaking a relayer may withdraw (ms)."
+        },
+        {
+          "name": "challenger_bond",
+          "type": "u128",
+          "docs": "A challenger's bond, in the native token."
+        },
+        {
+          "name": "split",
+          "type": "u32",
+          "docs": "Parts each bisection splits the disputed range into (2 to 1024)."
+        }
+      ]
+    },
+    {
+      "name": "CacheCommit",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "root",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The cache's Merkle root."
+        },
+        {
+          "name": "programs",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The superscalar programs' hash."
+        }
+      ]
+    },
+    {
+      "name": "CacheWork",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "key",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The seed key."
+        },
+        {
+          "name": "commit",
+          "type": {
+            "defined": "CacheCommit"
+          },
+          "docs": "The cache's commitments."
+        },
+        {
+          "name": "steps",
+          "type": "u64",
+          "docs": "Steps the cache part takes."
+        }
+      ]
+    },
+    {
+      "name": "HeaderWork",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "r",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The RandomX result `R`."
+        },
+        {
+          "name": "steps",
+          "type": "u64",
+          "docs": "Steps the hash part takes."
+        },
+        {
+          "name": "cache",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The cache claim the run starts from."
+        },
+        {
+          "name": "parent",
+          "type": {
+            "option": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          "docs": "The parent's claim, if the parent is pending."
         }
       ]
     }
