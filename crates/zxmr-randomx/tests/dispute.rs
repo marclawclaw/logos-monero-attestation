@@ -229,3 +229,65 @@ fn a_forged_cache_loses_and_a_true_one_survives() {
     assert_eq!(out, Settlement::pay(RELAY, CHALLENGER_BOND));
     assert!(att.fraud().claim(&claim).is_some());
 }
+
+/// A dispute steered by a challenger to a loop end (the step that runs the
+/// superscalar programs) is settled from the programs the cache claim
+/// stores: the loop end's witness carries none, and the claimant, true
+/// there, wins. (Its `R` is forged, all zero to meet the synthetic
+/// difficulty, but the challenger picks a part in the true middle.)
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p zxmr-randomx")]
+fn a_loop_end_reads_the_programs_its_cache_claim_stores() {
+    let (mut att, mut now) = attestation(16);
+    let tip = *att.chain().tip();
+    let bytes = BlockHeader {
+        hardfork_version: 16,
+        hardfork_signal: 16,
+        timestamp: tip.timestamp + 120,
+        previous: tip.hash,
+        nonce: 2,
+    }
+    .serialize();
+    let leaves = vec![keccak256([&tip.hash[..], &[2]].concat())];
+    let root = merkle::root(&leaves).unwrap();
+    let blob = hash_block(&bytes, &root, 1).unwrap().pow_blob;
+    let key: Hash = SimChain::checkpoint_hash(seed_height(tip.height + 1));
+    let sealed = Arc::new(SealedCache::new(cache(&key).unwrap().0));
+    let commit = CacheCommit { root: sealed.root(), programs: sealed.programs_hash };
+    let programs = borsh::to_vec(&sealed.programs).unwrap();
+    let cache_claim =
+        att.claim_cache(&RELAY, &CacheWork { key, commit, steps: 786_440 }, &programs, &RandomX, now).unwrap();
+    assert_eq!(att.fraud().programs(&cache_claim), Some(&programs[..]));
+
+    let mut truth = Run::hash(sealed, &blob);
+    let steps = truth.run_to_end();
+    // A loop end in the middle of the run.
+    truth.seek(2_000_000);
+    while truth.state().kind() != zxmr_randomx::StepKind::LoopEnd {
+        truth.advance();
+    }
+    let target = truth.step_index();
+    let work = HeaderWork { r: [0; 32], steps, cache: cache_claim, parent: None };
+    let claim = att.claim_header(&RELAY, &bytes, &root, 1, &work, now).unwrap();
+    let id = att.challenge(&SHILL, &claim, &RandomX, now).unwrap();
+    loop {
+        let d: Dispute = att.fraud().dispute(&id).unwrap().clone();
+        if d.hi - d.lo == 1 {
+            assert_eq!(d.lo, target);
+            let w = truth.witness_at(d.lo);
+            println!("loop end at {target}: {} witness bytes", w.len());
+            assert!(w.len() < 12_000, "the witness carries no programs");
+            let out = att.one_step(&RELAY, &id, &w, &RandomX, now).unwrap();
+            assert_eq!(out, Settlement::pay(RELAY, CHALLENGER_BOND));
+            break;
+        }
+        let parts = d.parts(16);
+        let points = d.points(parts);
+        let roots: Vec<Root> = points[1..parts as usize].iter().map(|&p| truth.root_at(p)).collect();
+        now += RESPONSE / 2;
+        att.bisect(&RELAY, &id, roots, now).unwrap();
+        let index = (0..parts).find(|&j| points[j as usize] <= target && target < points[j as usize + 1]).unwrap();
+        now += RESPONSE / 2;
+        att.choose(&SHILL, &id, index, now).unwrap();
+    }
+}

@@ -410,7 +410,6 @@ impl Run {
             programs: self.programs,
             cache: self.mem.tree(Region::Cache).root(),
             scratchpad: self.mem.sp_tree.root(),
-            superscalar: (kind == StepKind::LoopEnd).then(|| self.state.superscalar.clone()),
             openings,
             cache_proof,
             scratchpad_proof,

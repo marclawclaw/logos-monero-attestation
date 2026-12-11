@@ -3,6 +3,7 @@
 //! refused. Heavy (a whole cache and a whole hash): run with `--release`.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     sync::{Arc, OnceLock},
 };
@@ -30,6 +31,21 @@ fn sealed() -> Arc<SealedCache> {
     CACHE.get_or_init(|| Arc::new(SealedCache::new(cache(KEY).unwrap().0))).clone()
 }
 
+/// The one-step check, given the cache's programs as the attestation gives
+/// those its cache claim stores: only a loop end asks for them.
+fn verify(root: &[u8; 32], w: &[u8]) -> Result<[u8; 32], StepError> {
+    let asked = Cell::new(false);
+    let r = verified_step(root, w, || {
+        asked.set(true);
+        Some(sealed().programs.clone())
+    });
+    if asked.get() {
+        let loop_end = matches!(borsh::from_slice(w), Ok(Witness::Running(s)) if s.state.kind() == StepKind::LoopEnd);
+        assert!(loop_end, "only a loop end reads the programs");
+    }
+    r
+}
+
 fn decode(w: &[u8]) -> Witness {
     borsh::from_slice(w).unwrap()
 }
@@ -54,7 +70,7 @@ fn check_step(run: &mut Run) -> ([u8; 32], Vec<u8>, [u8; 32]) {
     let before = run.root();
     let w = run.step_witness();
     let after = run.root();
-    assert_eq!(verified_step(&before, &w), Ok(after), "step {}", run.step_index() - 1);
+    assert_eq!(verify(&before, &w), Ok(after), "step {}", run.step_index() - 1);
     (before, w, after)
 }
 
@@ -69,20 +85,20 @@ fn proof_of(s: &mut StepWitness, region: usize) -> &mut Vec<[u8; 32]> {
 /// Tampering with any part of a running witness is refused.
 fn assert_tamper_refused(root: &[u8; 32], w: &[u8], after: &[u8; 32]) {
     let s = running(w);
-    assert_eq!(verified_step(root, w), Ok(*after));
+    assert_eq!(verify(root, w), Ok(*after));
     // Another root.
     let mut other = *root;
     other[0] ^= 1;
-    assert_eq!(verified_step(&other, w), Err(StepError::WrongRoot));
+    assert_eq!(verify(&other, w), Err(StepError::WrongRoot));
     // The state, the programs hash, the region roots.
-    assert_eq!(verified_step(root, &tamper(w, |s| s.state.seed[0] ^= 1)), Err(StepError::WrongRoot));
-    assert_eq!(verified_step(root, &tamper(w, |s| s.programs[0] ^= 1)), Err(StepError::WrongRoot));
-    assert_eq!(verified_step(root, &tamper(w, |s| s.cache[0] ^= 1)), Err(StepError::WrongRoot));
-    assert_eq!(verified_step(root, &tamper(w, |s| s.scratchpad[31] ^= 1)), Err(StepError::WrongRoot));
+    assert_eq!(verify(root, &tamper(w, |s| s.state.seed[0] ^= 1)), Err(StepError::WrongRoot));
+    assert_eq!(verify(root, &tamper(w, |s| s.programs[0] ^= 1)), Err(StepError::WrongRoot));
+    assert_eq!(verify(root, &tamper(w, |s| s.cache[0] ^= 1)), Err(StepError::WrongRoot));
+    assert_eq!(verify(root, &tamper(w, |s| s.scratchpad[31] ^= 1)), Err(StepError::WrongRoot));
     // Trailing bytes.
     let mut long = w.to_vec();
     long.push(0);
-    assert_eq!(verified_step(root, &long), Err(StepError::Decode));
+    assert_eq!(verify(root, &long), Err(StepError::Decode));
     // Openings: one changed, one missing, one too many, a leaf hash read.
     for (i, o) in s.openings.iter().enumerate().step_by(s.openings.len().div_ceil(4).max(1)) {
         let changed = tamper(w, |s| match &mut s.openings[i] {
@@ -91,31 +107,28 @@ fn assert_tamper_refused(root: &[u8; 32], w: &[u8], after: &[u8; 32]) {
         });
         // A changed line may move later addresses, so the openings may no
         // longer fit either.
-        let r = verified_step(root, &changed);
+        let r = verify(root, &changed);
         assert!(matches!(r, Err(StepError::BadProof | StepError::BadOpenings)), "opening {i}: {r:?}");
         if let Opening::Line(l) = o {
             let leaf = tamper(w, |s| s.openings[i] = Opening::Leaf(merkle::leaf(l)));
-            assert_eq!(verified_step(root, &leaf), Err(StepError::BadOpenings));
+            assert_eq!(verify(root, &leaf), Err(StepError::BadOpenings));
         }
     }
     if !s.openings.is_empty() {
         let fewer = tamper(w, |s| {
             s.openings.pop();
         });
-        assert_eq!(verified_step(root, &fewer), Err(StepError::BadOpenings));
+        assert_eq!(verify(root, &fewer), Err(StepError::BadOpenings));
     }
     let more = tamper(w, |s| s.openings.push(Opening::Line([0; 64])));
-    assert_eq!(verified_step(root, &more), Err(StepError::BadOpenings));
+    assert_eq!(verify(root, &more), Err(StepError::BadOpenings));
     // Proofs: a sibling changed, dropped or added.
     for proof in [0, 1] {
         let len = if proof == 0 { s.cache_proof.len() } else { s.scratchpad_proof.len() };
         if len > 0 {
+            assert_eq!(verify(root, &tamper(w, |s| proof_of(s, proof)[len / 2][0] ^= 1)), Err(StepError::BadProof));
             assert_eq!(
-                verified_step(root, &tamper(w, |s| proof_of(s, proof)[len / 2][0] ^= 1)),
-                Err(StepError::BadProof)
-            );
-            assert_eq!(
-                verified_step(
+                verify(
                     root,
                     &tamper(w, |s| {
                         proof_of(s, proof).pop();
@@ -124,16 +137,17 @@ fn assert_tamper_refused(root: &[u8; 32], w: &[u8], after: &[u8; 32]) {
                 Err(StepError::BadProof)
             );
         }
-        assert_eq!(verified_step(root, &tamper(w, |s| proof_of(s, proof).push([7; 32]))), Err(StepError::BadProof));
+        assert_eq!(verify(root, &tamper(w, |s| proof_of(s, proof).push([7; 32]))), Err(StepError::BadProof));
     }
-    // Programs where none are wanted, or wrong ones where they are.
-    if s.superscalar.is_some() {
-        assert_eq!(verified_step(root, &tamper(w, |s| s.superscalar = None)), Err(StepError::BadPrograms));
-        let bad = tamper(w, |s| s.superscalar.as_mut().unwrap()[3].instructions[10].imm32 ^= 1);
-        assert_eq!(verified_step(root, &bad), Err(StepError::BadPrograms));
-    } else {
-        let programs = sealed().programs.clone();
-        assert_eq!(verified_step(root, &tamper(w, |s| s.superscalar = Some(programs))), Err(StepError::BadPrograms));
+    // A loop end refuses missing, changed or ill-formed programs.
+    if s.state.kind() == StepKind::LoopEnd {
+        assert_eq!(verified_step(root, w, || None), Err(StepError::BadPrograms));
+        let mut changed = sealed().programs.clone();
+        changed[3].instructions[10].imm32 ^= 1;
+        assert_eq!(verified_step(root, w, || Some(changed)), Err(StepError::BadPrograms));
+        let mut seven = sealed().programs.clone();
+        seven.pop();
+        assert_eq!(verified_step(root, w, || Some(seven)), Err(StepError::BadPrograms));
     }
 }
 
@@ -202,7 +216,7 @@ fn cache_part_witnesses_verify() {
     assert!(theirs);
     // A halted witness for another cache is refused.
     let w = borsh::to_vec(&Witness::CacheDone { cache: [1; 32], programs: sealed.programs_hash }).unwrap();
-    assert_eq!(verified_step(&end, &w), Err(StepError::WrongRoot));
+    assert_eq!(verify(&end, &w), Err(StepError::WrongRoot));
 }
 
 fn sealed_cache_matches(ours: &SealedCache) -> bool {
@@ -305,7 +319,7 @@ fn hash_part_witnesses_verify() {
     assert_eq!(before, after);
     assert!(matches!(decode(&w), Witness::HashDone { .. }));
     let other = borsh::to_vec(&Witness::HashDone { hash: [0; 32] }).unwrap();
-    assert_eq!(verified_step(&before, &other), Err(StepError::WrongRoot));
+    assert_eq!(verify(&before, &other), Err(StepError::WrongRoot));
 
     // The plain run's hash.
     let mut state = State::hash(sealed.programs.clone(), INPUT);
@@ -363,7 +377,7 @@ fn checkpoints_give_the_same_roots_and_witnesses() {
     }
     assert!(run.checkpoints().count() > 10);
     let w = &first[&4_000_000].1;
-    assert_eq!(verified_step(&first[&4_000_000].0, w), Ok(run.root_at(4_000_001)));
+    assert_eq!(verify(&first[&4_000_000].0, w), Ok(run.root_at(4_000_001)));
 }
 
 /// The id names the version and constants; the claim functions are what
