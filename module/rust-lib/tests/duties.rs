@@ -364,6 +364,7 @@ fn the_duties_find_a_forged_header_and_play_the_disputes() {
             auto_relay: relay,
             auto_watch: watch,
             batch: 2,
+            ..Config::default()
         },
     };
     let (rm, wm, fm) = (module(r, true, false), module(w, false, true), module(f, false, false));

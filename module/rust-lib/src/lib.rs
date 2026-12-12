@@ -29,9 +29,12 @@
 //! traits with the generated module clients, and the tests implement them
 //! with a regtest node and an attestation program held in memory.
 //!
-//! Room is left for a watcher (stage 4 of `docs/fraud-proofs.md`): it would
-//! compare the attestation's records ([`MoneroAttestation::record`]) with the
-//! node's chain and challenge a false header. It is not built.
+//! On a `FraudProof` attestation it relays on a stake, watches every pending
+//! claim and plays the disputes a person starts ([`duties`]).
+//!
+//! Before it sends anything to the configured attestation it checks that
+//! the program deployed there is the reviewed build this module ships with,
+//! and immutable ([`program_check`]): it refuses to send otherwise.
 
 use std::collections::BTreeSet;
 
@@ -54,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod duties;
+pub mod program_check;
 pub mod view;
 
 #[cfg(feature = "logos_module")]
@@ -151,6 +155,13 @@ pub struct Config {
     pub auto_watch: bool,
     /// Headers per `ClaimHeaders` (0: [`duties::DEFAULT_BATCH`]).
     pub batch: u64,
+    /// The image id the attestation program must have, as hex, for a devnet
+    /// that deploys its own build; empty for the reviewed build this module
+    /// ships with ([`program_check::ATTESTATION_IMAGE_ID`]).
+    pub expected_image_id: String,
+    /// Accept a mutable attestation program, for a devnet. Off by default:
+    /// a program its deployer can replace is refused.
+    pub allow_mutable: bool,
 }
 
 impl Config {
@@ -189,6 +200,9 @@ impl Config {
         }
         if !self.attestation.is_empty() {
             self.attestation()?;
+        }
+        if !self.expected_image_id.is_empty() {
+            hash(&self.expected_image_id).map_err(|e| format!("expectedImageId: {e}"))?;
         }
         Ok(())
     }

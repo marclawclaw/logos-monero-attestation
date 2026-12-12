@@ -422,11 +422,12 @@ strings:
 
 | Call | What |
 |---|---|
-| `configure({ network, account, attestation, autoRelay, autoWatch, batch })`, `get_config()` | The node's network, the LEZ account that signs relayed headers, the attestation program to relay to and read; whether to relay and to watch on its own, and the headers per claim. |
+| `configure({ network, account, attestation, autoRelay, autoWatch, batch, expectedImageId, allowMutable })`, `get_config()` | The node's network, the LEZ account that signs relayed headers, the attestation program to relay to and read; whether to relay and to watch on its own, and the headers per claim; for a devnet's own build, its image id and whether a mutable program is accepted ([How to verify the attestation program on LEZ](#how-to-verify-the-attestation-program-on-lez)). `configure` returns the program check. |
+| `program_check()` | Whether the configured attestation is the reviewed build and immutable: `ok`, `code`, `reason`, `imageId`, `expected`, `expectedFrom`, `immutable`, `allowMutable`. Until it is `ok` the module sends nothing to it. |
 | `height()`, `block(height)` | From the node: its height; a block's hash, header, transaction root and hashes. |
 | `evidence(txid)` | A transaction's pruned form, its inclusion proof, height and node confirmations, all of it as borsh hex, and where the configured attestation places it (`attested`). |
 | `checkpoint(top, max_fork_depth)` | The 735-block checkpoint an attestation's `Initialize` carries, as borsh hex. |
-| `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash. |
+| `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash; for the configured one, `programCheck`. |
 | `place(program, txid)` | Where an attestation places a transaction, as a program reading it would see it. |
 | `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each. |
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
@@ -436,6 +437,72 @@ strings:
 | `challenge(program, claim)` | A person's call: post the bond and start a dispute, which the module then plays to the end. Refused unless the module finds the claim false. |
 | `dispute_status(program, claim)`, `disputes()` | The configured account's disputes: role, outcome, rounds, range, whose turn, deadline, bond. |
 | `tick()` | Run the duties now (a worker runs them every 20 s). Events: `fraud_detected`, `dispute_changed`. |
+
+## How to verify the attestation program on LEZ
+
+**What the image id is.** A LEZ thing, not a Monero one: the hash of the
+attestation program's compiled RISC Zero code, as deployed on LEZ. LEZ's
+program loader computes it from the bytecode at deploy time; a deployer
+cannot choose it. The reproducible build of this repository at a release
+tag gives it: the guest built in risc0's pinned Docker image
+(`RISC0_USE_DOCKER=1 cargo build --release -p monero-attestation-methods`
+in `program/`, then `target/release/image_id`), which CI's `guest-docker`
+job runs and prints. v0.3.1's is
+`IMAGE_ID_PLACEHOLDER`. (A build with
+the local risc0 toolchain gives an id that depends on the machine and the
+checkout's path: fine for a devnet, not for checking a deployment.)
+
+**Who checks it, and when.** Anyone pointing software at a deployed
+attestation: `monero_attestation_module` itself, a curator opening a zXMR
+market on it, a user's client. Two things:
+
+* **the right program:** the header's `image_id` equals the reviewed
+  build's;
+* **immutable:** the header's `immutable` flag is true. Immutability is
+  permanent, so the check stays valid once made.
+
+**How.** Read the program's account through the node's account read
+(`lez_core`'s `get_account_public`), take the actor state of the program
+loader (account `0xFE…FE`) and decode it as
+`LoaderEntry::Header(ProgramHeader { image_id, program_first_segment,
+immutable })`. `monero_attestation_types::loader` (feature `loader`)
+decodes and checks it without LEZ's crates; `attestation_smoke duties`
+checks that decoding against LEZ's own on a real deployment.
+
+**The module does it at startup.** `monero_attestation_module` checks the
+configured attestation once, when it is known (at startup, at `configure`,
+and again if `configure` changes it or the expectations), against the
+image id it ships with (`program_check::ATTESTATION_IMAGE_ID`, which CI
+compares with the reproducible build). Until the check passes it sends
+nothing to the attestation, and says why in `program_check()` (and in
+`attestation("")`'s `programCheck`): `{ program, ok, code, reason, imageId,
+expected, expectedFrom, immutable, allowMutable }`, `code` one of `ok`,
+`not_a_program`, `wrong_image_id`, `mutable` or `unreadable` (LEZ not
+answering yet: checked again on the next call). A devnet that deploys its
+own build says so in the config, and the check reports it:
+
+```json
+{ "network": "regtest", "account": "…", "attestation": "…",
+  "expectedImageId": "<the devnet build's image id, hex>",
+  "allowMutable": false }
+```
+
+`allowMutable: true` accepts a mutable program, for a devnet that
+redeploys in place; nothing skips the check.
+
+**What zXMR records.** A zXMR market stores the attestation's image id
+the curator checked in its `ChainSource`, so a user's client can repeat
+the check, and `zxmr_module` compares it with the attestation
+`monero_attestation_module` verified.
+
+**Optional on-chain hardening.** LEZ v0.4.1's loader has `AssertMutable`,
+a message any program can send to fail unless a header is mutable, but no
+counterpart. A message such as `AssertHeader { image_id, immutable }`
+would let a consumer program enforce the check itself, in the transaction
+that opens a market (loader messages run only in public execution, and
+opening a market is public). That is defence in depth, a one-message
+addition to LEZ's program loader, not a gap in the design: the check above
+is made by every client before it relies on the program.
 
 ## Reading the attestation from a program
 
@@ -507,22 +574,6 @@ From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob
      live state; a public message then uses the fact and reads the
      attestation as now, landing in seconds. It also covers the consumer's
      own records and deadline reads.
-* **A program cannot check the attestation's image id yet; people can.**
-  A consumer records the attestation's image id as its deployer declared
-  it (zXMR: the curator, when opening a market). The consumer's curator
-  checks it off-chain before opening: rebuild the guest at the release tag
-  and compare its image id with the deployed program's header, which must
-  also be immutable. Anyone can re-check it at any time: the header (image
-  id and immutable flag) is the program loader's actor state on the
-  program's account, readable through the node's account read. What LEZ
-  v0.4.1 lacks is the on-chain check: its program loader has
-  `AssertMutable`, a message any program can send to fail unless a header
-  is mutable, but no counterpart such as `AssertHeader { image_id,
-  immutable: true }` that fails unless the header has that image id and is
-  immutable. With it, a consumer would send it in the market-opening
-  transaction (loader messages run only in public execution, and opening a
-  market is public). The fix is that one-message addition to LEZ's program
-  loader, not a node API change.
 
 ## Relaying costs
 

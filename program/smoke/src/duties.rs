@@ -34,10 +34,10 @@ use lee::{
     signature::{public_account_id, PublicAccountSecret},
     AccountId, Actor, Authority,
 };
-use lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID;
+use lee_core::{native_token::NATIVE_TOKEN_PROGRAM_ID, program::PROGRAM_LOADER_ACCOUNT_ID};
 use monero_attestation_module::{
     duties::{Duties, DutyEvent, Outcome, Reason, Role},
-    Block, Config, Lez, MoneroAttestation, Node,
+    program_check, Block, Config, Lez, MoneroAttestation, Node,
 };
 use monero_attestation_types::{
     burn_account,
@@ -46,6 +46,7 @@ use monero_attestation_types::{
 };
 use monero_lightclient::{block::hash_block, fraud::Dispute, Hash};
 use monero_randomx::{fraud::RandomX, prover::Run};
+use program_loader_core::LoaderEntry;
 use serde_json::{json, Value};
 
 use crate::{
@@ -109,7 +110,7 @@ impl Lez for LocalLez {
         let s = self.s.borrow();
         let account = AccountId::new(monero_attestation_module::hash(id)?);
         let a = s.state.get_account_by_id(account);
-        let states: Vec<Value> = [s.att, NATIVE_TOKEN_PROGRAM_ID]
+        let states: Vec<Value> = [s.att, NATIVE_TOKEN_PROGRAM_ID, PROGRAM_LOADER_ACCOUNT_ID]
             .iter()
             .map(|p| json!({ "program": hex::encode(p.value()), "data": hex::encode(a.data.actor_state(*p)) }))
             .collect();
@@ -310,6 +311,7 @@ pub(crate) fn run(elf: &[u8]) -> Result<Vec<Row>> {
     let p = params(WINDOW, RESPONSE);
     s.borrow_mut().initialize(&cp, PowMode::FraudProof(p))?;
     let att = s.borrow().att;
+    let image_id = program_header(&s, att)?;
     let node = Rc::new(RefCell::new(Relay::at(&cp)));
     let tip = node.borrow().last;
     let seeds: Vec<(u64, Hash)> =
@@ -327,11 +329,28 @@ pub(crate) fn run(elf: &[u8]) -> Result<Vec<Row>> {
                 auto_relay: relay,
                 auto_watch: watch,
                 batch: 4,
+                // The guest built here, not the reviewed (Docker) build the
+                // module ships with: a devnet's own build.
+                expected_image_id: hex::encode(image_id),
+                ..Config::default()
             },
         }
     };
     let r = module("R", &rk, true, false);
     let w = module("W", &wk, false, true);
+    // The module's program check, on the loader's real header.
+    let c = program_check::check(&w.lez, att.value(), &w.config).map_err(|e| anyhow!(e))?;
+    ensure!(c.ok && c.immutable == Some(true) && c.expected_from == "override", "program check: {c:?}");
+    let shipped = Config { expected_image_id: String::new(), ..w.config.clone() };
+    let c = program_check::check(&w.lez, att.value(), &shipped).map_err(|e| anyhow!(e))?;
+    ensure!(c.ok == (c.expected == hex::encode(image_id)), "program check against the shipped build: {c:?}");
+    println!(
+        "program check: {} immutable, image id {}; the shipped build's {} ({})",
+        hex::encode(att.value()),
+        hex::encode(image_id),
+        c.expected,
+        if c.ok { "the same" } else { "another build: this guest is not the reviewed one" }
+    );
     let mut rd = Duties::load(Some(dir.join("r.json")));
     let w_path = dir.join("w.json");
     let mut wd = Duties::load(Some(w_path.clone()));
@@ -477,4 +496,20 @@ pub(crate) fn run(elf: &[u8]) -> Result<Vec<Row>> {
 
 fn tip_height(cp: &Checkpoint) -> u64 {
     cp.entries.last().expect("a checkpoint").height
+}
+
+/// The image id the loader holds for `program`, decoded both with LEZ's
+/// loader types and with `monero_attestation_types::loader`, which must
+/// agree; the program must be immutable.
+fn program_header(s: &Shared, program: AccountId) -> Result<Hash> {
+    let s = s.borrow();
+    let data = s.state.get_account_by_id(program).data.actor_state(PROGRAM_LOADER_ACCOUNT_ID).to_vec();
+    let LoaderEntry::Header(lez) = borsh::from_slice::<LoaderEntry>(&data)? else { bail!("not a program header") };
+    let ours = monero_attestation_types::loader::program_header(&data).ok_or(anyhow!("loader: no header"))?;
+    ensure!(
+        ours.image_id == lez.image_id && ours.immutable == lez.immutable,
+        "the loader header decodes differently: {ours:?}"
+    );
+    ensure!(ours.immutable, "the attestation is deployed mutable");
+    Ok(ours.image_id_bytes())
 }

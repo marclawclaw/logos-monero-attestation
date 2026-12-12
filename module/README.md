@@ -30,7 +30,21 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   moves, and `attestation`, the program `relay` feeds and `attestation("")`
   reads, in hex; either may be empty; `autoRelay` and `autoWatch`, off by
   default: below; `batch`, headers per `ClaimHeaders`, 0 for 8, at most
-  16), `get_config`.
+  16; `expectedImageId` and `allowMutable`, for a devnet's own build:
+  below), `get_config`. `configure` returns the program check.
+* The program check: `program_check()`, also `programCheck` in
+  `attestation("")`. Once the attestation is known (startup,
+  `configure`), the module reads its header from LEZ's program loader and
+  passes it only if its image id is the reviewed build's it ships with
+  (`ATTESTATION_IMAGE_ID`, CI's reproducible Docker build at the release)
+  and it is immutable. `{ program, ok, code (ok|not_a_program|
+  wrong_image_id|mutable|unreadable), reason, imageId, expected,
+  expectedFrom (shipped|override), immutable, allowMutable }`. Until it is
+  `ok`, every transaction to the attestation is refused with `reason`;
+  reads still work. A devnet that deploys its own build sets
+  `expectedImageId` (hex) and, if it redeploys in place, `allowMutable`;
+  the check reports both and is never skipped. See the repository README,
+  "How to verify the attestation program on LEZ".
 * From the node: `height()`; `block(height)` (`{ height, hash, header,
   txRoot, txHashes }`, the miner transaction first); `evidence(txid)`: the
   pruned transaction (`tx`), its place in its block (`inclusion`: header,
