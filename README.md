@@ -10,6 +10,15 @@ Monero bridge, which reads Monero through it. It is useful without zXMR too:
 for example, a LEZ token sale that takes XMR directly
 ([zXMR's docs/xmr-sale.md](https://github.com/marclawclaw/zxmr/blob/master/docs/xmr-sale.md)).
 
+**How it verifies Monero.** Every header's links, timestamps, difficulty and
+transaction root are checked on LEZ as it arrives. Its proof of work is
+verified **optimistically**, the way an optimistic rollup verifies its
+state: relayers post headers on a bond, a header becomes final once its
+challenge window passes undisputed, and a dispute narrows the header's
+RandomX computation down to one step that the program checks on LEZ, the
+loser forfeiting its bond. One honest watcher keeps it safe. See
+[How headers are verified](#how-headers-are-verified-optimistically-with-fraud-proofs).
+
 ## Status
 
 v0.2.0 (2026-12-12): cheaper relaying and reads that survive new headers.
@@ -28,6 +37,13 @@ tag, so a consumer can depend on both at one tag ([Releasing](#releasing)).
 v0.1.0 (2026-12-12): zXMR's attestation code, moved here. The crates, the
 guest, the smoke runner and the module build and pass CI here; the smoke
 runs need a sequencer and have not been run from this repository.
+
+**Where the design stands.** The optimistic verification's on-chain half
+(claims, bisection disputes, the one-step RandomX check, slashing) is built
+and has run on a sequencer. Its off-chain half, the watcher that spots a
+forged header so a person can challenge it, comes in v0.3.0. Until then
+the attestation runs in `Unchecked` mode, as devnets and zXMR's demo do,
+and holds nothing of value.
 
 ### Next steps
 
@@ -92,12 +108,12 @@ runs need a sequencer and have not been run from this repository.
 
 ### What it is
 
-Status: v0.1.0 was zXMR's attestation code moved here unchanged, apart from
+v0.1.0 was zXMR's attestation code moved here unchanged, apart from
 crate names and the config hash's domain tag (below); zXMR depends on this
-repository since. The attestation built and
-tested here checks no proof of work (`PowMode::Unchecked`, devnets only) or
-settles it by fraud-proof disputes (`PowMode::FraudProof`, prototype): see
-[the paths below](#checking-moneros-proof-of-work-fraud-proofs-or-a-zone).
+repository since. The attestation verifies Monero's proof of work by
+fraud-proof disputes (`PowMode::FraudProof`); a devnet can skip it
+(`PowMode::Unchecked`): see
+[How headers are verified](#how-headers-are-verified-optimistically-with-fraud-proofs).
 
 ## What's here
 
@@ -281,18 +297,7 @@ From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob
      live state; a public message then uses the fact and reads the
      attestation as now, landing in seconds. It also covers the consumer's
      own records and deadline reads.
-* **No proof of work in production.** Nothing deployable yet stops a
-  relayer from posting a made-up Monero header, and so a made-up payment.
-  On Monero a header is believable because its RandomX hash took real
-  mining to find; the attestation does not check that hash itself.
-  `Unchecked` (devnets, and zXMR's demo and end-to-end runs) accepts any
-  heaviest chain of linked headers from whoever relays it.
-  `FraudProof` fixes this: headers stay pending, anyone can challenge one,
-  and a dispute ends with one RandomX step checked on LEZ. Its on-chain
-  half is built and tested, but the watcher that spots a forged header is
-  not, so nobody would challenge one yet
-  ([module/README.md](module/README.md#not-done)). v0.3.0 adds it: the
-  module detects forged headers, and a person challenges from the app.
+
 * **Image ids are declared, not checked.** LEZ gives a program no way to
   check another's image id and immutability; a consumer records the
   attestation's image id as its deployer declared it.
@@ -415,23 +420,31 @@ API changes, these have to follow. Add yours here.
 
 The section below is copied from zXMR's README.
 
-## Checking Monero's proof of work: fraud proofs or a zone
+## How headers are verified: optimistically, with fraud proofs
 
-Everything a zXMR market knows about Monero comes from its attestation
-program, and that program checks everything about a header **except its proof of
-work**:
+Everything a consumer knows about Monero comes from the attestation. On
+every header, as it arrives, the program checks:
 
 * the links between blocks;
 * median timestamps;
 * the difficulty rule and cumulative work;
 * transaction roots.
 
-Without the proof of work a fake chain costs nothing to make, so the one
-built here is devnet-only (`PowMode::Unchecked`).
+Monero's proof of work, the header's RandomX hash, is verified
+optimistically, as an optimistic rollup verifies its state. A header is
+claimed on a bond and stays pending through a challenge window; undisputed,
+it becomes final. Anyone who recomputes the hash and finds it wrong
+challenges it; the dispute narrows the computation to one RandomX step,
+which the program checks, and the loser forfeits its bond. Safety rests on
+one honest watcher, funded for a bond, whose messages LEZ does not censor
+for a whole response window ([path 2](#path-2-optimistic-headers-with-fraud-proofs-the-design)).
+A devnet can run the program in `Unchecked` mode, which skips the proof of
+work; a consumer reads `pow` and treats an `Unchecked` attestation as a
+devnet's.
 
-The check exists: `zxmr-monero`'s `randomx` feature verifies RandomX with
-the reference library, and it is tested on mainnet blocks. It cannot run
-where it is needed:
+Why optimistically: RandomX is verified directly with the reference library
+(the light client's `randomx` feature, tested on mainnet blocks), but that
+check cannot run where it would be needed:
 
 * **Not in a LEZ program.** A light-mode RandomX check needs a 256 MiB
   cache built from a seed that changes every 2048 blocks. Then it runs
@@ -442,11 +455,12 @@ where it is needed:
   cache between messages.
 * **Not in LEZ itself.** LEZ sequencers will not verify Monero headers.
 
-That leaves two paths. Both fit the bridge as it is: each is a different
-attestation program, which a curator names when opening a market, and
-neither changes the bridge.
+So the design is path 2 below. Path 1, a Monero header zone, is the
+alternative considered: it is blocked on LEZ, and it can later combine with
+path 2. Either is a different attestation program, which a consumer names
+(a zXMR curator, when opening a market), and neither changes the consumer.
 
-### Path 1: a Monero header zone
+### Path 1: a Monero header zone (alternative)
 
 **Blocked** until cross-zone messaging is back in LEZ: it was removed in
 [logos-execution-zone#1147](https://github.com/logos-blockchain/logos-execution-zone/pull/1147)
@@ -527,9 +541,9 @@ the attestation, and the stall history already pauses deadlines for that.
 
 It is fast: a header is usable as soon as LEZ applies the zone's message.
 
-### Path 2: optimistic headers with fraud proofs
+### Path 2: optimistic headers with fraud proofs (the design)
 
-This is the path being built. The design, its attacks and its stages are in
+This is the design. The design, its attacks and its stages are in
 [docs/fraud-proofs.md](docs/fraud-proofs.md).
 
 The attestation program stays on LEZ and stays permissionless, but it
