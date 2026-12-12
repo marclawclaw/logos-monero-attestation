@@ -32,13 +32,10 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
-use lee::{AccountId, Actor, Authority, PublicAccountEvidence};
-use lee_core::{
-    native_token::{self, decode_balance, NATIVE_TOKEN_PROGRAM_ID},
-    program::PdaSeed,
-};
+use lee::{AccountId, Actor, Authority};
+use lee_core::native_token::{self, decode_balance, NATIVE_TOKEN_PROGRAM_ID};
 use monero_attestation_types::{
-    burn_account, burn_seed,
+    burn_account,
     devnet::{self, Header, Relay},
     record_account, state_account, AttestationMessage, CacheWork, Checkpoint, ClaimId, FraudProofParams, HeaderWork,
     PowMode,
@@ -476,13 +473,13 @@ impl Smoke {
         for p in payees {
             actors.push((Actor::native_balance(*p), Authority::None));
         }
-        let mut evidence = Vec::new();
+        let evidence = Vec::new();
         if burns {
+            // The root admits the sink itself (AdmitBurnSink to its actor
+            // under the program), so no admission evidence.
             let sink = AccountId::new(burn_account(att.value()));
+            actors.push((Actor::new(sink, att), Authority::None));
             actors.push((Actor::native_balance(sink), Authority::None));
-            if self.native_balance(sink).await? == 0 {
-                evidence.push(PublicAccountEvidence::Pda { program: att, seed: PdaSeed::new(burn_seed()) });
-            }
         }
         let bytes = borsh::to_vec(m)?.len();
         let (ok, gas) = self.submit_raw(what, root, m, actors, &signers, &[], evidence).await?;

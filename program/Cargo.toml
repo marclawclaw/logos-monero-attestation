@@ -12,5 +12,12 @@ exclude = [
 ]
 resolver = "2"
 
+# The module's crate names this repository's crates by release tag; here
+# they are the working tree's.
+[patch."https://github.com/marclawclaw/logos-monero-attestation"]
+monero-lightclient = { path = "../crates/monero-lightclient" }
+monero-attestation-types = { path = "../crates/monero-attestation-types" }
+monero-randomx = { path = "../crates/monero-randomx" }
+
 [profile.release]
 overflow-checks = true

@@ -53,6 +53,7 @@ use monero_lightclient::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod duties;
 pub mod view;
 
 #[cfg(feature = "logos_module")]
@@ -67,6 +68,33 @@ pub trait Node {
     fn json_rpc(&self, method: &str, params: Value) -> Result<Value>;
     /// Another endpoint (`/get_transactions`, say); returns the reply.
     fn endpoint(&self, path: &str, body: Value) -> Result<Value>;
+
+    /// The node's height: its number of blocks.
+    fn count(&self) -> Result<u64> {
+        u64_field(&self.json_rpc("get_block_count", serde_json::json!({}))?, "count")
+    }
+
+    /// The block at `height` on the node's main chain.
+    fn block(&self, height: u64) -> Result<Block> {
+        let r = self.json_rpc("get_block", serde_json::json!({ "height": height }))?;
+        let blob = hex::decode(str_field(&r, "blob")?).map_err(|e| e.to_string())?;
+        let block = monero_oxide::block::Block::read(&mut blob.as_slice()).map_err(|e| e.to_string())?;
+        let mut tx_hashes = vec![block.miner_transaction().hash()];
+        tx_hashes.extend_from_slice(&block.transactions);
+        let hash = block.hash();
+        if let Some(h) = r["block_header"]["hash"].as_str() {
+            if crate::hash(h)? != hash {
+                return Err(format!("the node's block {height} does not hash to its header's hash"));
+            }
+        }
+        Ok(Block { height, hash, header: block.header.serialize(), tx_hashes })
+    }
+
+    /// The hash of the block at `height` on the node's main chain.
+    fn hash_at(&self, height: u64) -> Result<Hash> {
+        let r = self.json_rpc("get_block_header_by_height", serde_json::json!({ "height": height }))?;
+        hash(str_field(&r["block_header"], "hash")?)
+    }
 }
 
 /// LEZ, through the `lez_core` module.
@@ -111,6 +139,18 @@ pub struct Config {
     /// The attestation program `relay` feeds and `attestation("")` reads, as
     /// hex; empty if none.
     pub attestation: String,
+    /// Relay on its own, as the configured account: on a `FraudProof`
+    /// attestation, claim the node's headers in batches, finalize them and
+    /// defend them when challenged ([`duties`]); on an `Unchecked` one,
+    /// submit them. Off by default.
+    pub auto_relay: bool,
+    /// Check the configured attestation's pending claims against the node
+    /// and RandomX on its own, announcing each forged one
+    /// (`fraud_detected`). It never challenges on its own: a person does
+    /// (`challenge`). Off by default.
+    pub auto_watch: bool,
+    /// Headers per `ClaimHeaders` (0: [`duties::DEFAULT_BATCH`]).
+    pub batch: u64,
 }
 
 impl Config {
@@ -205,23 +245,12 @@ pub struct MoneroAttestation<N, L> {
 impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// The node's height: the number of blocks.
     pub fn height(&self) -> Result<u64> {
-        u64_field(&self.node.json_rpc("get_block_count", serde_json::json!({}))?, "count")
+        self.node.count()
     }
 
     /// The block at `height` on the node's main chain.
     pub fn block(&self, height: u64) -> Result<Block> {
-        let r = self.node.json_rpc("get_block", serde_json::json!({ "height": height }))?;
-        let blob = hex::decode(str_field(&r, "blob")?).map_err(|e| e.to_string())?;
-        let block = monero_oxide::block::Block::read(&mut blob.as_slice()).map_err(|e| e.to_string())?;
-        let mut tx_hashes = vec![block.miner_transaction().hash()];
-        tx_hashes.extend_from_slice(&block.transactions);
-        let hash = block.hash();
-        if let Some(h) = r["block_header"]["hash"].as_str() {
-            if crate::hash(h)? != hash {
-                return Err(format!("the node's block {height} does not hash to its header's hash"));
-            }
-        }
-        Ok(Block { height, hash, header: block.header.serialize(), tx_hashes })
+        self.node.block(height)
     }
 
     /// A confirmed transaction with its inclusion proof.
@@ -271,8 +300,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             [top + 1, top + 1 + 2048].iter().map(|&h| seed_height(h)).filter(|&h| h < start).collect();
         let mut seeds = Vec::new();
         for h in heights {
-            let r = self.node.json_rpc("get_block_header_by_height", serde_json::json!({ "height": h }))?;
-            seeds.push((h, hash(str_field(&r["block_header"], "hash")?)?));
+            seeds.push((h, self.node.hash_at(h)?));
         }
         Ok(Checkpoint { entries, seeds, max_fork_depth, network: self.config.network()? })
     }
@@ -372,7 +400,11 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
 
     /// Send `message` to the actor `actors[0]`, declaring each actor as
     /// `(account, program, signs)`.
-    fn send(&self, actors: Vec<(AccountId, AccountId, bool)>, message: &impl BorshSerialize) -> Result<Value> {
+    pub(crate) fn send(
+        &self,
+        actors: Vec<(AccountId, AccountId, bool)>,
+        message: &impl BorshSerialize,
+    ) -> Result<Value> {
         self.lez.send(
             actors.iter().map(|a| hex::encode(a.0)).collect(),
             0,
@@ -388,7 +420,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         self.record_of(attestation, key)
     }
 
-    fn record_of(&self, program: &AccountId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn record_of(&self, program: &AccountId, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.actor_state(&record_account(program, key), program)
     }
 

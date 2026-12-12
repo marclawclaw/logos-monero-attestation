@@ -214,12 +214,11 @@ impl Smoke {
             mentions.push(public(AccountId::new(p.to)).balance());
         }
         if paid.burnt > 0 {
+            // The root admits the sink itself (AdmitBurnSink to its actor
+            // under the program).
             let sink = AccountId::new(burn_account(att.value()));
-            mentions.push(if self.native_balance(sink).await? == 0 {
-                AccountIdentity::PublicPda { program: att, seed: PdaSeed::new(burn_seed()) }.balance()
-            } else {
-                public(sink).balance()
-            });
+            mentions.push(public(sink).select_program_actor_state(att));
+            mentions.push(public(sink).balance());
         }
 
         let message = borsh::to_vec(&m)?;

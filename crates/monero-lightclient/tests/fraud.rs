@@ -10,7 +10,7 @@ use monero_lightclient::{
     fraud::{
         AccountId, CacheCommit, CacheWork, ClaimId, ClaimState, ClaimedHeader, Closed, Dispute, DisputeId, Finalized,
         FraudProofParams, HeaderWork, Party, Payout, PendingWindow, Root, Settlement, StakeStatus, StepMachine,
-        StepVerdict, MAX_SPLIT, MAX_WINDOW_DELTA,
+        StepVerdict, CACHE_CLAIMS, MAX_SPLIT, MAX_WINDOW_DELTA,
     },
     merkle,
     sim::SimChain,
@@ -915,6 +915,53 @@ fn concurrent_disputes_beat_a_colluding_challenger() {
     assert_eq!(net.att.timeout(&third, net.now + 10 * RESPONSE), Err(Error::UnknownClaim));
     assert_eq!(net.att.close_dispute(&third), Ok(Settlement::pay(WATCHER2, CHALLENGER_BOND)));
     assert_eq!(net.att.close_dispute(&third), Err(Error::UnknownDispute));
+}
+
+/// Watchers find pending claims by height (cache claims at
+/// `CACHE_CLAIMS`), and claimants the disputes they must answer by
+/// challenger; both indexes follow claims and disputes as they close.
+#[test]
+fn pending_claims_and_challengers_are_indexed() {
+    let mut net = Net::new(2);
+    let tip = net.tip();
+    let h = net.header_on(&tip.hash);
+    let cache = net.true_cache(h.height);
+    assert_eq!(net.att.fraud().claims_at(CACHE_CLAIMS), &[cache.0]);
+    let honest = net.claim_true(&RELAY, &h, cache, None);
+    let fake = net.claim(&LIAR, &h, [0; 32], cache.0, None).unwrap();
+    let child = net.header_on(&h.hash);
+    let r = Toy::true_r(&cache.1, &child.blob);
+    let on_fake = net.claim(&LIAR, &child, r, cache.0, Some(fake)).unwrap();
+    assert_eq!(net.att.fraud().claims_at(h.height), &[honest, fake]);
+    assert_eq!(net.att.fraud().claims_at(h.height + 1), &[on_fake]);
+    assert!(net.att.fraud().claims_at(h.height + 2).is_empty());
+    assert!(net.att.fraud().claims_at(tip.height).is_empty());
+
+    // Two challengers on the fake; one on the honest claim.
+    let a = net.challenge(&WATCHER, &fake);
+    let b = net.challenge(&WATCHER2, &fake);
+    let c = net.challenge(&SHILL, &honest);
+    assert_eq!(net.att.fraud().challengers(&fake), &[WATCHER, WATCHER2]);
+    assert_eq!(net.att.fraud().challengers(&honest), &[SHILL]);
+    // The shill concedes; the liar concedes to the first watcher, whose
+    // win rejects the fake: the second's dispute stays until closed.
+    net.att.concede(&SHILL, &c, net.now).unwrap();
+    assert!(net.att.fraud().challengers(&honest).is_empty());
+    net.att.concede(&LIAR, &a, net.now).unwrap();
+    assert_eq!(net.att.fraud().challengers(&fake), &[WATCHER2]);
+    assert_eq!(net.att.fraud().claims_at(h.height), &[honest]);
+    net.att.close_dispute(&b).unwrap();
+    assert!(net.att.fraud().challengers(&fake).is_empty());
+    // The liar was slashed: its child claim is dropped, and leaves the index.
+    net.att.drop_claim(&on_fake).unwrap();
+    assert!(net.att.fraud().claims_at(h.height + 1).is_empty());
+
+    // Finalizing takes claims out of the index.
+    net.wait(WINDOW);
+    assert_eq!(net.att.finalize(&cache.0, net.now), Ok(Finalized::Cache));
+    assert!(net.att.fraud().claims_at(CACHE_CLAIMS).is_empty());
+    assert!(matches!(net.att.finalize(&honest, net.now), Ok(Finalized::Header(_))));
+    assert!(net.att.fraud().claims_at(h.height).is_empty());
 }
 
 /// The liar may concede too: its claim is rejected at once.

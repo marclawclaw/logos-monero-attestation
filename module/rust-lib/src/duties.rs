@@ -1,0 +1,1190 @@
+//! A node's duties on a `FraudProof` attestation: relaying, watching and
+//! disputes.
+//!
+//! * **Relaying** ([`MoneroAttestation::relay_claims`],
+//!   [`MoneroAttestation::finalize_claims`]): the configured account, once
+//!   staked ([`MoneroAttestation::stake`]), claims the node's headers in
+//!   batches (`ClaimHeaders`), each with its RandomX hash computed here, and
+//!   the cache of each seed it needs (`ClaimCache`); it finalizes its claims
+//!   once their challenge windows have run (`FinalizeAll`).
+//! * **Defending** ([`MoneroAttestation::defend`]): when a claim of its own
+//!   is challenged, it answers every round from its own run of the step
+//!   machine (`Bisect`, then `OneStep`), and claims the bond of a challenger
+//!   who lets a deadline pass (`Timeout`). That is its own stake at risk, and
+//!   relaying is already automated, so it needs no one.
+//! * **Watching** ([`MoneroAttestation::suspicious`]): it reads the pending
+//!   claims (the attestation's index of claims by height), recomputes each
+//!   one's RandomX run, and compares each block with the node's chain. A
+//!   claim whose run does not end where it says (a forged proof of work, or
+//!   a forged cache) is challengeable; a header with a valid proof of work
+//!   that is not the node's block at its height is reported as such, without
+//!   a challenge: a fraud proof shows only that a run is wrong, and a valid
+//!   block off Monero's main chain loses to the heavier main chain the
+//!   honest relayers claim, or falls past the fork bound.
+//! * **Challenging** ([`MoneroAttestation::challenge`]): never on its own. A
+//!   person starts a challenge, posting the challenger's bond; from then on
+//!   the module plays every round to the end ([`MoneroAttestation::play`]):
+//!   `Choose` from its own run, `Timeout` when the claimant misses a
+//!   deadline, `CloseDispute` for the bond back when another dispute settled
+//!   the claim first. A round it misses (the node offline past a response
+//!   window) loses the dispute and the bond: the person agreed to that by
+//!   starting it.
+//!
+//! What it must remember across a restart (its claims, its cache claims, the
+//! disputes it is party to) is [`DutyState`], saved as JSON by the glue; the
+//! runs of the step machine are recomputed when needed.
+//!
+//! RandomX is computed by `monero-randomx`, the pure-Rust step machine the
+//! disputes run on (bit-exact with the reference library), so the module
+//! needs no C++ build: a cache takes about 2 s and a hash about 1 s on a
+//! desktop, each cache 256 MiB (514 MiB with its Merkle tree while built).
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use borsh::BorshDeserialize;
+use monero_attestation_types::{
+    burn_account, challengers_key, claim_key, claims_at_key, closed_key, dispute_key, dry_run, main_key, pending_key,
+    record_account, state_account, AttestationHead, AttestationMessage, CacheWork, Claim, ClaimId, ClaimState,
+    ClaimedHeader, Closed, Dispute, DisputeId, Finalized, FraudProofParams, HeaderWork, Party, PendingBlock, PowMode,
+    Settlement, Stake, StakeStatus, Work, WorkClaim, CACHE_CLAIMS,
+};
+use monero_lightclient::{block::hash_block, chain::seed_height, fraud::claim_id, fraud::CacheCommit};
+use monero_randomx::{
+    fraud::RandomX,
+    prover::{Run, SealedCache},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::{AccountId, Hash, Lez, MoneroAttestation, Node, Result};
+
+/// LEZ's native token program: its actor on an account holds the account's
+/// native balance.
+pub const NATIVE_TOKEN_PROGRAM: AccountId = [0; 32];
+
+/// Headers per `ClaimHeaders` by default: a batch of 8 is 3.0M cycles, well
+/// under LEZ's 10M cap, and costs 5.5M fee units a header with its
+/// finalizing, against 13.8M one by one.
+pub const DEFAULT_BATCH: u64 = 8;
+
+/// The most headers a batch may hold: a `ClaimHeaders` of 16 headers on a
+/// pending parent is about 6M cycles.
+pub const MAX_BATCH: u64 = 16;
+
+// ---------------------------------------------------------------------------
+// RandomX, recomputed.
+
+/// A seed's cache, and what a cache claim of it says.
+pub struct Seed {
+    /// The seed key (the seed block's hash).
+    pub key: Hash,
+    /// Steps the cache part takes.
+    pub steps: u64,
+    /// The cache's commitments.
+    pub commit: CacheCommit,
+    /// Its superscalar programs, as a cache claim stores them.
+    pub programs: Vec<u8>,
+    /// The cache, for hash runs.
+    pub sealed: Arc<SealedCache>,
+}
+
+/// The caches of the last few seeds, shared by every user in the process.
+fn seeds() -> &'static Mutex<Vec<Arc<Seed>>> {
+    static SEEDS: OnceLock<Mutex<Vec<Arc<Seed>>>> = OnceLock::new();
+    SEEDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// How many seeds' caches are kept (256 MiB each): the current epoch's and
+/// the next's, and one more for forks across an epoch boundary.
+const SEEDS_KEPT: usize = 3;
+
+/// The cache of seed `key`, computed once.
+pub fn seed(key: &Hash) -> Result<Arc<Seed>> {
+    if let Some(s) = seeds().lock().map_err(|e| e.to_string())?.iter().find(|s| &s.key == key) {
+        return Ok(s.clone());
+    }
+    let mut run = Run::cache(key).ok_or("RandomX: bad seed key")?;
+    let steps = run.run_to_end();
+    let (root, programs_hash) = run.cache_commit().ok_or("RandomX: the cache part did not halt")?;
+    let programs = borsh::to_vec(&run.state().superscalar).map_err(|e| e.to_string())?;
+    let sealed = Arc::new(run.into_sealed().ok_or("RandomX: no cache")?);
+    let s =
+        Arc::new(Seed { key: *key, steps, commit: CacheCommit { root, programs: programs_hash }, programs, sealed });
+    let mut kept = seeds().lock().map_err(|e| e.to_string())?;
+    kept.push(s.clone());
+    if kept.len() > SEEDS_KEPT {
+        kept.remove(0);
+    }
+    Ok(s)
+}
+
+/// The RandomX hash of `blob` under `seed` and the steps its hash part
+/// takes, computed once.
+pub fn true_hash(seed: &Seed, blob: &[u8]) -> (Hash, u64) {
+    static HASHES: OnceLock<Mutex<BTreeMap<(Hash, Vec<u8>), (Hash, u64)>>> = OnceLock::new();
+    let memo = HASHES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let k = (seed.key, blob.to_vec());
+    if let Some(v) = memo.lock().ok().and_then(|m| m.get(&k).copied()) {
+        return v;
+    }
+    let mut run = Run::hash(seed.sealed.clone(), blob);
+    run.set_interval(0);
+    let steps = run.run_to_end();
+    let r = run.state().result().expect("a halted hash part has a hash");
+    if let Ok(mut m) = memo.lock() {
+        if m.len() > 4096 {
+            m.clear();
+        }
+        m.insert(k, (r, steps));
+    }
+    (r, steps)
+}
+
+/// A claim's run of the step machine, as it truly goes, for disputes.
+struct TrueRun {
+    run: Run,
+    /// Whether it is a cache part (no automatic checkpoints: each is 256 MiB;
+    /// one is kept at the disputed range's start).
+    cache: bool,
+}
+
+impl TrueRun {
+    fn root_at(&mut self, step: u64) -> Hash {
+        self.run.root_at(step)
+    }
+
+    /// Keep a checkpoint at the disputed range's start, and none outside it.
+    fn narrowed(&mut self, lo: u64, hi: u64) {
+        if self.cache {
+            self.run.seek(lo);
+            self.run.checkpoint();
+            self.run.retain_checkpoints(lo..=hi);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the duties remember.
+
+/// A claim the configured account made and still has pending.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnClaim {
+    /// The claim.
+    pub id: ClaimId,
+    /// The program it was made on.
+    pub program: AccountId,
+    /// Its block's height and hash, for a header claim.
+    pub block: Option<(u64, Hash)>,
+}
+
+/// Which side of a dispute the configured account is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Role {
+    /// It challenged: a person started it.
+    Challenger,
+    /// Its claim was challenged.
+    Claimant,
+}
+
+/// Where a dispute stands for the configured account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    /// Being played.
+    Open,
+    /// Won: as challenger, the claim was rejected and the claimant slashed
+    /// (the bond back and the slashed stake's share paid); as claimant, the
+    /// challenger's bond paid.
+    Won,
+    /// Lost: as challenger, the bond went to the claimant; as claimant, the
+    /// stake was slashed.
+    Lost,
+    /// The claim closed by another dispute or a drop first: the challenger's
+    /// bond returned.
+    Closed,
+}
+
+/// A dispute the configured account is party to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisputeEntry {
+    /// The attestation program.
+    pub program: AccountId,
+    /// The disputed claim.
+    pub claim: ClaimId,
+    /// The challenger.
+    pub challenger: AccountId,
+    /// Which side the configured account is on.
+    pub role: Role,
+    /// Where it stands.
+    pub outcome: Outcome,
+    /// Rounds played: each claimant's bisection and challenger's choice is
+    /// one move; a round is a bisection and the choice that answers it.
+    pub rounds: u32,
+    /// The dispute as last read, if open.
+    pub last: Option<Dispute>,
+    /// The claim's block, for a header claim.
+    pub block: Option<(u64, Hash)>,
+    /// Why it was challenged, as detection said.
+    pub reason: Option<String>,
+    /// The last thing done, for the person watching.
+    pub note: String,
+}
+
+impl DisputeEntry {
+    fn id(&self) -> DisputeId {
+        (self.claim, self.challenger)
+    }
+}
+
+/// What the duties keep across restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DutyState {
+    /// The configured account's pending claims.
+    pub own: Vec<OwnClaim>,
+    /// Its cache claims, by program and seed key.
+    pub caches: Vec<(AccountId, Hash, ClaimId)>,
+    /// The disputes it is party to, settled ones included.
+    pub disputes: Vec<DisputeEntry>,
+    /// The suspicious claims already announced.
+    pub reported: Vec<ClaimId>,
+}
+
+/// Something for the module to announce.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DutyEvent {
+    /// A claim the module finds false, or a block off the node's chain: a
+    /// [`Suspicious`] as JSON.
+    FraudDetected(Value),
+    /// A dispute the configured account is party to moved: its status as
+    /// [`MoneroAttestation::dispute_status`] gives it.
+    DisputeChanged(Value),
+}
+
+/// The duties' memory: what is saved, and the runs kept for disputes.
+#[derive(Default)]
+pub struct Duties {
+    /// What is saved.
+    pub state: DutyState,
+    /// Where it is saved, if anywhere.
+    pub path: Option<PathBuf>,
+    runs: BTreeMap<ClaimId, TrueRun>,
+}
+
+impl Duties {
+    /// The duties saved at `path`, or none yet.
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let state = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Duties { state, path, runs: BTreeMap::new() }
+    }
+
+    /// Save them, if they have a path.
+    pub fn save(&self) -> Result<()> {
+        if let Some(p) = &self.path {
+            let s = serde_json::to_string_pretty(&self.state).map_err(|e| e.to_string())?;
+            std::fs::write(p, s).map_err(|e| format!("cannot save the duties: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, id: &DisputeId) -> Option<&mut DisputeEntry> {
+        self.state.disputes.iter_mut().find(|d| d.id() == *id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detection.
+
+/// Why a claim looks wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// A header claim whose RandomX hash is not the header's (or whose run
+    /// is shorter than the real one): its proof of work is forged.
+    /// Challengeable.
+    InvalidPow,
+    /// A cache claim whose commitments (or step count) are not its seed's
+    /// cache's. Challengeable.
+    InvalidCache,
+    /// A header claim relying on a cache claim that is forged: challenge the
+    /// cache claim, which takes this one down with it.
+    ForgedCache,
+    /// A header with a valid proof of work that is not the node's block at
+    /// its height: an orphan or a private fork. Not a fraud a proof can
+    /// show; the heavier main chain wins, and the fork bound limits how
+    /// deep a fork may reach.
+    NotOnMainChain,
+}
+
+impl Reason {
+    /// Whether a fraud proof can show it (on this claim, or for
+    /// [`Reason::ForgedCache`] on its cache claim).
+    pub fn challengeable(self) -> bool {
+        !matches!(self, Reason::NotOnMainChain)
+    }
+}
+
+/// A pending claim the module finds wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suspicious {
+    /// The attestation program.
+    pub program: AccountId,
+    /// The claim.
+    pub claim: ClaimId,
+    /// What it claims: a header's block (height, hash), or none for a cache
+    /// claim.
+    pub block: Option<(u64, Hash)>,
+    /// The relayer who claimed it.
+    pub relayer: AccountId,
+    /// Why.
+    pub reason: Reason,
+    /// The claim to challenge: this one, or its cache claim for
+    /// [`Reason::ForgedCache`]; none if not challengeable.
+    pub target: Option<ClaimId>,
+    /// When its challenge window ends (LEZ milliseconds), if it is running;
+    /// `None` while a dispute pauses it.
+    pub window_ends_at: Option<u64>,
+    /// The challenger's bond.
+    pub challenge_bond: u128,
+    /// Challengers with open disputes on it.
+    pub challengers: Vec<AccountId>,
+}
+
+impl Suspicious {
+    /// As the module's calls give it.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "program": hex::encode(self.program),
+            "claimHash": hex::encode(self.claim),
+            "kind": if self.block.is_some() { "header" } else { "cache" },
+            "height": self.block.map(|b| b.0),
+            "blockHash": self.block.map(|b| hex::encode(b.1)),
+            "relayer": hex::encode(self.relayer),
+            "reason": self.reason,
+            "challengeable": self.target.is_some(),
+            "challengeClaim": self.target.map(hex::encode),
+            "windowEndsAt": self.window_ends_at,
+            "challengeBond": self.challenge_bond.to_string(),
+            "challengers": self.challengers.iter().map(hex::encode).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// What detection makes of a claim, kept per claim (claims never change).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Fine,
+    Wrong(Reason),
+}
+
+fn verdicts() -> &'static Mutex<BTreeMap<ClaimId, Verdict>> {
+    static V: OnceLock<Mutex<BTreeMap<ClaimId, Verdict>>> = OnceLock::new();
+    V.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// A record's value, decoded.
+fn decode<T: BorshDeserialize>(bytes: Option<Vec<u8>>, what: &str) -> Result<Option<T>> {
+    bytes.map(|b| borsh::from_slice(&b).map_err(|e| format!("{what} record: {e}"))).transpose()
+}
+
+// ---------------------------------------------------------------------------
+// The duties.
+
+impl<N: Node, L: Lez> MoneroAttestation<N, L> {
+    /// The configured attestation's root and fraud-proof parameters; `Err`
+    /// unless it is in `FraudProof` mode.
+    pub fn fraud_head(&self, program: &AccountId) -> Result<(AttestationHead, FraudProofParams)> {
+        let head = self.head(program)?;
+        match head.config.pow {
+            PowMode::FraudProof(p) => Ok((head, p)),
+            PowMode::Unchecked => Err("the attestation does not take fraud proofs (Unchecked mode)".into()),
+        }
+    }
+
+    fn rec<T: BorshDeserialize>(&self, program: &AccountId, key: &[u8], what: &str) -> Result<Option<T>> {
+        decode(self.record_of(program, key)?, what)
+    }
+
+    fn dry<T>(
+        &self,
+        program: &AccountId,
+        head: &AttestationHead,
+        f: impl FnMut(&mut monero_attestation_types::Attestation) -> T,
+    ) -> Result<(T, Vec<Claim>)> {
+        let (out, _, claims) =
+            dry_run(head, |key| self.record_of(program, key), f).map_err(|e| format!("dry run: {e:?}"))?;
+        Ok((out, claims))
+    }
+
+    /// Send `m` to `program`'s root: its records, the configured account
+    /// signing as its actor if `sign`, paying `deposit` from its native
+    /// balance into the vault if set, and the payees and burn sink of
+    /// `paid`.
+    fn send_fraud(
+        &self,
+        program: &AccountId,
+        m: &AttestationMessage,
+        sign: bool,
+        deposit: bool,
+        paid: Option<&Settlement>,
+    ) -> Result<()> {
+        let me = self.config.account_id()?;
+        let mut actors = vec![(state_account(program), *program, false)];
+        actors.extend(m.declared_records().iter().map(|k| (record_account(program, k), *program, false)));
+        if sign {
+            actors.push((me, *program, true));
+        }
+        let vault = state_account(program);
+        let pays = paid.is_some_and(|p| p.total() > 0);
+        if deposit || pays {
+            actors.push((vault, NATIVE_TOKEN_PROGRAM, false));
+        }
+        if deposit {
+            actors.push((me, NATIVE_TOKEN_PROGRAM, true));
+        }
+        if let Some(p) = paid {
+            for to in p.payouts.iter().filter(|p| p.amount > 0).map(|p| p.to) {
+                if !actors.contains(&(to, NATIVE_TOKEN_PROGRAM, false)) && !(deposit && to == me) {
+                    actors.push((to, NATIVE_TOKEN_PROGRAM, false));
+                }
+            }
+            if p.burnt > 0 {
+                let sink = burn_account(program);
+                actors.push((sink, *program, false));
+                actors.push((sink, NATIVE_TOKEN_PROGRAM, false));
+            }
+        }
+        self.send(actors, m)?;
+        Ok(())
+    }
+
+    /// The configured account's stake on `program`, if any.
+    pub fn own_stake(&self, program: &AccountId) -> Result<Option<Stake>> {
+        self.relayer(program, &self.config.account_id()?)
+    }
+
+    /// Stake the configured account on the configured attestation: the
+    /// config's stake moves from its native balance into the vault. Returns
+    /// the amount.
+    pub fn stake(&self) -> Result<u128> {
+        let program = self.config.attestation()?;
+        let me = self.config.account_id()?;
+        let (head, _) = self.fraud_head(&program)?;
+        let now = self.lez.now_ms()?;
+        let (out, claims) = self.dry(&program, &head, |a| a.stake(&me, now))?;
+        let amount = out.map_err(|e| format!("refused: {e:?}"))?;
+        self.send_fraud(&program, &AttestationMessage::Stake { relayer: me, now, claims }, true, true, None)?;
+        Ok(amount)
+    }
+
+    /// Start leaving: no new claims; the stake can be withdrawn once the
+    /// delay has run and no claim of the account is pending.
+    pub fn unstake(&self) -> Result<()> {
+        let program = self.config.attestation()?;
+        let me = self.config.account_id()?;
+        let (head, _) = self.fraud_head(&program)?;
+        let now = self.lez.now_ms()?;
+        let (out, claims) = self.dry(&program, &head, |a| a.unstake(&me, now))?;
+        out.map_err(|e| format!("refused: {e:?}"))?;
+        self.send_fraud(&program, &AttestationMessage::Unstake { relayer: me, now, claims }, true, false, None)
+    }
+
+    /// Withdraw the stake back to the configured account. Returns the
+    /// amount.
+    pub fn withdraw(&self) -> Result<u128> {
+        let program = self.config.attestation()?;
+        let me = self.config.account_id()?;
+        let (head, _) = self.fraud_head(&program)?;
+        let now = self.lez.now_ms()?;
+        let (out, claims) = self.dry(&program, &head, |a| a.withdraw(&me, now))?;
+        let paid = out.map_err(|e| format!("refused: {e:?}"))?;
+        let m = AttestationMessage::Withdraw { relayer: me, now, claims };
+        self.send_fraud(&program, &m, false, false, Some(&paid))?;
+        Ok(paid.total())
+    }
+
+    /// The configured account's cache claim of seed `key` on `program`,
+    /// claiming it first if it has none standing.
+    fn cache_claim(&self, duties: &mut Duties, program: &AccountId, key: &Hash) -> Result<ClaimId> {
+        let known = duties.state.caches.iter().find(|(p, k, _)| p == program && k == key).map(|c| c.2);
+        if let Some(id) = known {
+            match self.rec::<WorkClaim>(program, &claim_key(&id), "claim")? {
+                Some(_) => return Ok(id),
+                None => duties.state.caches.retain(|(p, k, _)| !(p == program && k == key)),
+            }
+        }
+        let me = self.config.account_id()?;
+        let s = seed(key)?;
+        let work = CacheWork { key: *key, commit: s.commit, steps: s.steps };
+        let (head, _) = self.fraud_head(program)?;
+        let now = self.lez.now_ms()?;
+        let (out, claims) = self.dry(program, &head, |a| a.claim_cache(&me, &work, &s.programs, &RandomX, now))?;
+        let id = out.map_err(|e| format!("cache claim refused: {e:?}"))?;
+        let m = AttestationMessage::ClaimCache { claimant: me, now, work, programs: s.programs.clone(), claims };
+        self.send_fraud(program, &m, true, false, None)?;
+        duties.state.caches.push((*program, *key, id));
+        duties.state.own.push(OwnClaim { id, program: *program, block: None });
+        duties.save()?;
+        Ok(id)
+    }
+
+    /// Where the configured account's next claims go on: its newest pending
+    /// header claim that is still the node's block at its height, else the
+    /// attestation's tip if the node has it, else the highest main-chain
+    /// block the node agrees with (within the fork bound). `(height, hash,
+    /// the claim to name as parent if pending)`.
+    fn claim_parent(
+        &self,
+        duties: &Duties,
+        program: &AccountId,
+        head: &AttestationHead,
+    ) -> Result<(u64, Hash, Option<ClaimId>)> {
+        let mut own: Vec<&OwnClaim> =
+            duties.state.own.iter().filter(|c| &c.program == program && c.block.is_some()).collect();
+        own.sort_by_key(|c| std::cmp::Reverse(c.block.map(|b| b.0)));
+        let tip = head.chain.tip;
+        for c in own {
+            let (h, block) = c.block.expect("a header claim");
+            if h <= tip.height {
+                break;
+            }
+            let pending = self.rec::<WorkClaim>(program, &claim_key(&c.id), "claim")?;
+            if pending.is_some_and(|w| w.state == ClaimState::Pending) && self.node.hash_at(h)? == block {
+                return Ok((h, block, Some(c.id)));
+            }
+        }
+        let mut h = tip.height;
+        let floor = tip.height.saturating_sub(head.chain.max_fork_depth).max(head.chain.base);
+        loop {
+            let ours = if h == tip.height { Some(tip.hash) } else { self.rec::<Hash>(program, &main_key(h), "main")? };
+            if let Some(hash) = ours {
+                if self.node.hash_at(h)? == hash {
+                    return Ok((h, hash, None));
+                }
+            }
+            if h <= floor {
+                return Err("the node's chain and the attestation's share no block within the fork bound".into());
+            }
+            h -= 1;
+        }
+    }
+
+    /// Claim the node's next headers on the configured attestation, as the
+    /// configured account (staked), up to the config's batch in one
+    /// `ClaimHeaders`, claiming the cache of their seed first if needed.
+    /// Returns the heights claimed, `[from, to)`.
+    pub fn relay_claims(&self, duties: &mut Duties) -> Result<(u64, u64)> {
+        let program = self.config.attestation()?;
+        let me = self.config.account_id()?;
+        let (head, _) = self.fraud_head(&program)?;
+        match self.own_stake(&program)? {
+            Some(Stake { status: StakeStatus::Active, .. }) => {}
+            _ => return Err("the configured account is not staked on the attestation (call stake)".into()),
+        }
+        let (parent_height, parent_hash, mut parent_claim) = self.claim_parent(duties, &program, &head)?;
+        let count = self.node.count()?;
+        let batch = match self.config.batch {
+            0 => DEFAULT_BATCH,
+            b => b.min(MAX_BATCH),
+        };
+        let from = parent_height + 1;
+        let to = count.min(from.saturating_add(batch)).max(from);
+        if from == to {
+            return Ok((from, to));
+        }
+        let mut headers = Vec::new();
+        let mut blocks = Vec::new();
+        let mut prev = parent_hash;
+        for height in from..to {
+            let block = self.node.block(height)?;
+            let tx_root = block.tx_root()?;
+            let tx_count = block.tx_hashes.len() as u64;
+            let hashed = hash_block(&block.header, &tx_root, tx_count).map_err(|e| format!("block {height}: {e:?}"))?;
+            if hashed.header.previous != prev {
+                // The node reorganized under us: stop at what links.
+                break;
+            }
+            let key = self.node.hash_at(seed_height(height))?;
+            let cache = self.cache_claim(duties, &program, &key)?;
+            let s = seed(&key)?;
+            let (r, steps) = true_hash(&s, &hashed.pow_blob);
+            let work = HeaderWork { r, steps, cache, parent: parent_claim };
+            let id = claim_id(&me, &Work::Header { block: hashed.hash, parent: parent_claim, cache, r }, steps);
+            headers.push(ClaimedHeader { header: block.header, tx_root, tx_count, work });
+            blocks.push((id, height, hashed.hash));
+            parent_claim = Some(id);
+            prev = hashed.hash;
+        }
+        if headers.is_empty() {
+            return Ok((from, from));
+        }
+        let (head, _) = self.fraud_head(&program)?;
+        let now = self.lez.now_ms()?;
+        let (out, claims) = self.dry(&program, &head, |a| a.claim_headers(&me, &headers, now))?;
+        let ids = out.map_err(|e| format!("claims refused: {e:?}"))?;
+        if ids != blocks.iter().map(|b| b.0).collect::<Vec<_>>() {
+            return Err("the claims' ids are not the ones computed".into());
+        }
+        let n = headers.len() as u64;
+        let m = AttestationMessage::ClaimHeaders { claimant: me, now, headers, claims };
+        self.send_fraud(&program, &m, true, false, None)?;
+        for (id, height, hash) in blocks {
+            duties.state.own.push(OwnClaim { id, program, block: Some((height, hash)) });
+        }
+        duties.save()?;
+        Ok((from, from + n))
+    }
+
+    /// Finalize the configured account's claims on the configured
+    /// attestation whose windows have run, in one `FinalizeAll`, and forget
+    /// those no longer pending. Returns how many it finalized.
+    pub fn finalize_claims(&self, duties: &mut Duties) -> Result<usize> {
+        let program = self.config.attestation()?;
+        let (head, _) = self.fraud_head(&program)?;
+        let now = self.lez.now_ms()?;
+        // Forget claims that closed or were finalized by someone else.
+        let mut keep = Vec::new();
+        for c in std::mem::take(&mut duties.state.own) {
+            let alive = c.program != program
+                || self
+                    .rec::<WorkClaim>(&program, &claim_key(&c.id), "claim")?
+                    .is_some_and(|w| w.state == ClaimState::Pending);
+            if alive {
+                keep.push(c);
+            }
+        }
+        duties.state.own = keep;
+        let mut mine: Vec<OwnClaim> = duties.state.own.iter().filter(|c| c.program == program).cloned().collect();
+        mine.sort_by_key(|c| c.block.map_or(0, |b| b.0 + 1));
+        let candidates: Vec<ClaimId> = mine.iter().map(|c| c.id).collect();
+        let (ready, _) = self.dry(&program, &head, |a| {
+            candidates.iter().filter(|id| a.finalize(id, now).is_ok()).copied().collect::<Vec<_>>()
+        })?;
+        if ready.is_empty() {
+            duties.save()?;
+            return Ok(0);
+        }
+        let (out, claims) = self.dry(&program, &head, |a| a.finalize_all(&ready, now))?;
+        let done = out.map_err(|e| format!("finalizing refused: {e:?}"))?;
+        let m = AttestationMessage::FinalizeAll { now, ids: ready.clone(), claims };
+        self.send_fraud(&program, &m, false, false, None)?;
+        duties.state.own.retain(|c| !ready.contains(&c.id));
+        duties.save()?;
+        Ok(done.iter().filter(|f| !matches!(f, Finalized::Stale)).count())
+    }
+
+    /// The true run of `claim`'s work, kept for its disputes.
+    fn true_run<'d>(
+        &self,
+        duties: &'d mut Duties,
+        program: &AccountId,
+        claim: &WorkClaim,
+        id: &ClaimId,
+    ) -> Result<&'d mut TrueRun> {
+        if !duties.runs.contains_key(id) {
+            let run = match claim.work {
+                Work::Cache { key, .. } => {
+                    TrueRun { run: Run::cache(&key).ok_or("RandomX: bad seed key")?, cache: true }
+                }
+                Work::Header { block, .. } => {
+                    let b: PendingBlock =
+                        self.rec(program, &pending_key(&block), "pending block")?.ok_or("the claimed block is gone")?;
+                    let blob = hash_block(&b.header, &b.tx_root, b.tx_count).map_err(|e| format!("{e:?}"))?.pow_blob;
+                    TrueRun { run: Run::hash(seed(&b.seed)?.sealed.clone(), &blob), cache: false }
+                }
+            };
+            duties.runs.insert(*id, run);
+        }
+        Ok(duties.runs.get_mut(id).expect("inserted"))
+    }
+
+    /// Answer every dispute on the configured account's claims on the
+    /// configured attestation: bisect from its own run, give the last step's
+    /// witness, and claim the bond of a challenger past its deadline.
+    pub fn defend(&self, duties: &mut Duties) -> Result<Vec<DutyEvent>> {
+        let program = self.config.attestation()?;
+        let me = self.config.account_id()?;
+        let mut events = Vec::new();
+        let own: Vec<OwnClaim> = duties.state.own.iter().filter(|c| c.program == program).cloned().collect();
+        for c in own {
+            let Some(claim) = self.rec::<WorkClaim>(&program, &claim_key(&c.id), "claim")? else { continue };
+            if claim.open == 0 || claim.claimant != me {
+                continue;
+            }
+            let challengers: Vec<AccountId> =
+                self.rec(&program, &challengers_key(&c.id), "challengers")?.unwrap_or_default();
+            for ch in challengers {
+                let id = (c.id, ch);
+                if duties.entry(&id).is_none() {
+                    duties.state.disputes.push(DisputeEntry {
+                        program,
+                        claim: c.id,
+                        challenger: ch,
+                        role: Role::Claimant,
+                        outcome: Outcome::Open,
+                        rounds: 0,
+                        last: None,
+                        block: c.block,
+                        reason: None,
+                        note: "challenged".into(),
+                    });
+                    events.push(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?));
+                }
+            }
+        }
+        // Each open dispute as claimant.
+        let open: Vec<DisputeId> = duties
+            .state
+            .disputes
+            .iter()
+            .filter(|d| d.program == program && d.role == Role::Claimant && d.outcome == Outcome::Open)
+            .map(DisputeEntry::id)
+            .collect();
+        for id in open {
+            if self.defend_one(duties, &program, &id)? {
+                duties.save()?;
+                events.push(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?));
+            }
+        }
+        Ok(events)
+    }
+
+    /// One move in dispute `id` on a claim of the configured account's, if
+    /// one is due. Whether anything changed.
+    fn defend_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId) -> Result<bool> {
+        let me = self.config.account_id()?;
+        let d: Option<Dispute> = self.rec(program, &dispute_key(id), "dispute")?;
+        let Some(d) = d else {
+            // Settled: the claim stands, or it was rejected.
+            let rejected = self.rec::<Closed>(program, &closed_key(&id.0), "closed")? == Some(Closed::Rejected);
+            let e = duties.entry(id).expect("known");
+            e.outcome = if rejected { Outcome::Lost } else { Outcome::Won };
+            e.last = None;
+            e.note = if rejected { "the claim was rejected".into() } else { "the challenge failed".into() };
+            duties.runs.remove(&id.0);
+            return Ok(true);
+        };
+        let changed = duties.entry(id).expect("known").last.as_ref() != Some(&d);
+        duties.entry(id).expect("known").last = Some(d.clone());
+        let (head, p) = self.fraud_head(program)?;
+        let now = self.lez.now_ms()?;
+        match d.turn {
+            Party::Claimant if now <= d.deadline => {
+                let claim: WorkClaim = self.rec(program, &claim_key(&id.0), "claim")?.ok_or("the claim is gone")?;
+                let run = self.true_run(duties, program, &claim, &id.0)?;
+                if d.hi - d.lo >= 2 {
+                    let parts = d.parts(p.split);
+                    let points = d.points(parts);
+                    let roots: Vec<Hash> = points[1..parts as usize].iter().map(|&s| run.root_at(s)).collect();
+                    let (out, claims) = self.dry(program, &head, |a| a.bisect(&me, id, roots.clone(), now))?;
+                    out.map_err(|e| format!("bisect refused: {e:?}"))?;
+                    let m = AttestationMessage::Bisect { caller: me, now, dispute: *id, roots, claims };
+                    self.send_fraud(program, &m, true, false, None)?;
+                    let e = duties.entry(id).expect("known");
+                    e.rounds += 1;
+                    e.note = format!("bisected [{}, {}] into {parts}", d.lo, d.hi);
+                } else {
+                    let witness = run.run.witness_at(d.lo);
+                    let (out, claims) = self.dry(program, &head, |a| a.one_step(&me, id, &witness, &RandomX, now))?;
+                    let paid = out.map_err(|e| format!("one-step refused: {e:?}"))?;
+                    let m = AttestationMessage::OneStep { caller: me, now, dispute: *id, witness, claims };
+                    self.send_fraud(program, &m, true, false, Some(&paid))?;
+                    let e = duties.entry(id).expect("known");
+                    e.note = format!("proved step {}", d.lo);
+                }
+                Ok(true)
+            }
+            Party::Challenger if now > d.deadline => {
+                let (out, claims) = self.dry(program, &head, |a| a.timeout(id, now))?;
+                let paid = out.map_err(|e| format!("timeout refused: {e:?}"))?;
+                let m = AttestationMessage::Timeout { now, dispute: *id, claims };
+                self.send_fraud(program, &m, false, false, Some(&paid))?;
+                duties.entry(id).expect("known").note = "the challenger missed its deadline".into();
+                Ok(true)
+            }
+            _ => Ok(changed),
+        }
+    }
+
+    /// Challenge `claim` on attestation `program` (the configured one), as
+    /// the configured account, posting the challenger's bond: refused unless
+    /// the module finds the claim false ([`MoneroAttestation::suspicious`]).
+    /// From then on [`MoneroAttestation::play`] plays it to the end; a
+    /// missed round loses the bond.
+    pub fn challenge(&self, duties: &mut Duties, program: &AccountId, claim: &ClaimId) -> Result<DutyEvent> {
+        if *program != self.config.attestation()? {
+            return Err("only the configured attestation can be challenged".into());
+        }
+        let me = self.config.account_id()?;
+        let (head, _) = self.fraud_head(program)?;
+        let w: WorkClaim = self.rec(program, &claim_key(claim), "claim")?.ok_or("no such pending claim")?;
+        if w.state != ClaimState::Pending {
+            return Err("the claim is final".into());
+        }
+        let reason = match self.verdict(program, claim, &w)? {
+            Verdict::Wrong(r @ (Reason::InvalidPow | Reason::InvalidCache)) => r,
+            Verdict::Wrong(Reason::ForgedCache) => {
+                return Err("the claim relies on a forged cache claim: challenge that one".into())
+            }
+            Verdict::Wrong(Reason::NotOnMainChain) => {
+                return Err(
+                    "the header's proof of work is valid: a fraud proof cannot show it is off the main chain".into()
+                )
+            }
+            Verdict::Fine => return Err("the module finds this claim true: a challenge would lose the bond".into()),
+        };
+        let now = self.lez.now_ms()?;
+        let (out, claims) = self.dry(program, &head, |a| a.challenge(&me, claim, &RandomX, now))?;
+        let id = out.map_err(|e| format!("challenge refused: {e:?}"))?;
+        let m = AttestationMessage::Challenge { challenger: me, now, claim: *claim, claims };
+        self.send_fraud(program, &m, true, true, None)?;
+        let block = match w.work {
+            Work::Header { block, .. } => self
+                .rec::<PendingBlock>(program, &pending_key(&block), "pending block")?
+                .map(|b| (b.entry.height, block)),
+            Work::Cache { .. } => None,
+        };
+        duties.state.disputes.retain(|d| d.id() != id);
+        duties.state.disputes.push(DisputeEntry {
+            program: *program,
+            claim: *claim,
+            challenger: me,
+            role: Role::Challenger,
+            outcome: Outcome::Open,
+            rounds: 0,
+            last: None,
+            block,
+            reason: Some(serde_json::to_value(reason).map_err(|e| e.to_string())?.as_str().unwrap_or("").into()),
+            note: "challenged: the bond is posted".into(),
+        });
+        duties.save()?;
+        Ok(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?))
+    }
+
+    /// Play every open dispute the configured account started on the
+    /// configured attestation: choose the part where the claimant's roots
+    /// first leave its own run, claim the win when the claimant misses a
+    /// deadline, and take the bond back when the claim closed first.
+    pub fn play(&self, duties: &mut Duties) -> Result<Vec<DutyEvent>> {
+        let program = self.config.attestation()?;
+        let open: Vec<DisputeId> = duties
+            .state
+            .disputes
+            .iter()
+            .filter(|d| d.program == program && d.role == Role::Challenger && d.outcome == Outcome::Open)
+            .map(DisputeEntry::id)
+            .collect();
+        let mut events = Vec::new();
+        for id in open {
+            if self.play_one(duties, &program, &id)? {
+                duties.save()?;
+                events.push(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?));
+            }
+        }
+        Ok(events)
+    }
+
+    fn play_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId) -> Result<bool> {
+        let me = self.config.account_id()?;
+        let d: Option<Dispute> = self.rec(program, &dispute_key(id), "dispute")?;
+        let Some(d) = d else {
+            let rejected = self.rec::<Closed>(program, &closed_key(&id.0), "closed")? == Some(Closed::Rejected);
+            let e = duties.entry(id).expect("known");
+            e.outcome = if rejected { Outcome::Won } else { Outcome::Lost };
+            e.last = None;
+            e.note = if rejected {
+                "won: the claim was rejected and its relayer slashed".into()
+            } else {
+                "lost: the claimant proved its step".into()
+            };
+            duties.runs.remove(&id.0);
+            return Ok(true);
+        };
+        let changed = duties.entry(id).expect("known").last.as_ref() != Some(&d);
+        duties.entry(id).expect("known").last = Some(d.clone());
+        let (head, p) = self.fraud_head(program)?;
+        let now = self.lez.now_ms()?;
+        let claim: Option<WorkClaim> = self.rec(program, &claim_key(&id.0), "claim")?;
+        let Some(claim) = claim.filter(|c| c.state == ClaimState::Pending) else {
+            // Closed by another dispute or a drop: the bond comes back.
+            let (out, claims) = self.dry(program, &head, |a| a.close_dispute(id))?;
+            let paid = out.map_err(|e| format!("closing refused: {e:?}"))?;
+            let m = AttestationMessage::CloseDispute { dispute: *id, claims };
+            self.send_fraud(program, &m, false, false, Some(&paid))?;
+            let e = duties.entry(id).expect("known");
+            e.outcome = Outcome::Closed;
+            e.last = None;
+            e.note = "the claim closed first: the bond came back".into();
+            duties.runs.remove(&id.0);
+            return Ok(true);
+        };
+        match d.turn {
+            Party::Challenger if now <= d.deadline => {
+                let parts = d.parts(p.split);
+                let points = d.points(parts);
+                let run = self.true_run(duties, program, &claim, &id.0)?;
+                let theirs = |j: usize| if j + 1 == parts as usize { d.hi_root } else { d.roots[j] };
+                let mut index = parts - 1;
+                for j in 0..parts as usize {
+                    if run.root_at(points[j + 1]) != theirs(j) {
+                        index = j as u64;
+                        break;
+                    }
+                }
+                let (out, claims) = self.dry(program, &head, |a| a.choose(&me, id, index, now))?;
+                out.map_err(|e| format!("choice refused: {e:?}"))?;
+                let m = AttestationMessage::Choose { caller: me, now, dispute: *id, index, claims };
+                self.send_fraud(program, &m, true, false, None)?;
+                let (lo, hi) = (points[index as usize], points[index as usize + 1]);
+                run.narrowed(lo, hi);
+                let e = duties.entry(id).expect("known");
+                e.rounds += 1;
+                e.note = format!("chose [{lo}, {hi}]");
+                Ok(true)
+            }
+            Party::Claimant if now > d.deadline => {
+                let (out, claims) = self.dry(program, &head, |a| a.timeout(id, now))?;
+                let paid = out.map_err(|e| format!("timeout refused: {e:?}"))?;
+                let m = AttestationMessage::Timeout { now, dispute: *id, claims };
+                self.send_fraud(program, &m, false, false, Some(&paid))?;
+                duties.entry(id).expect("known").note = "the claimant missed its deadline".into();
+                Ok(true)
+            }
+            Party::Challenger => {
+                let e = duties.entry(id).expect("known");
+                let note = "missed the deadline: the claimant can claim the bond";
+                let missed = e.note != note;
+                e.note = note.into();
+                Ok(changed || missed)
+            }
+            Party::Claimant => Ok(changed),
+        }
+    }
+
+    /// What detection makes of `claim` (pending on `program`), computed
+    /// once.
+    fn verdict(&self, program: &AccountId, id: &ClaimId, claim: &WorkClaim) -> Result<Verdict> {
+        if let Some(v) = verdicts().lock().map_err(|e| e.to_string())?.get(id) {
+            if *v != Verdict::Wrong(Reason::NotOnMainChain) {
+                return Ok(*v);
+            }
+        }
+        let v = match claim.work {
+            Work::Cache { key, commit } => {
+                let s = seed(&key)?;
+                if commit != s.commit || claim.steps < s.steps {
+                    Verdict::Wrong(Reason::InvalidCache)
+                } else {
+                    Verdict::Fine
+                }
+            }
+            Work::Header { block, cache, r, .. } => {
+                let b: PendingBlock =
+                    self.rec(program, &pending_key(&block), "pending block")?.ok_or("the claimed block is gone")?;
+                let s = seed(&b.seed)?;
+                let cache_commit = match self.rec::<WorkClaim>(program, &claim_key(&cache), "claim")? {
+                    Some(WorkClaim { work: Work::Cache { commit, .. }, .. }) => Some(commit),
+                    _ => None,
+                };
+                if cache_commit.is_some_and(|c| c != s.commit) {
+                    Verdict::Wrong(Reason::ForgedCache)
+                } else {
+                    let blob = hash_block(&b.header, &b.tx_root, b.tx_count).map_err(|e| format!("{e:?}"))?.pow_blob;
+                    let (true_r, steps) = true_hash(&s, &blob);
+                    if r != true_r || claim.steps < steps {
+                        Verdict::Wrong(Reason::InvalidPow)
+                    } else if self.node.count()? > b.entry.height && self.node.hash_at(b.entry.height)? != block {
+                        Verdict::Wrong(Reason::NotOnMainChain)
+                    } else {
+                        Verdict::Fine
+                    }
+                }
+            }
+        };
+        verdicts().lock().map_err(|e| e.to_string())?.insert(*id, v);
+        Ok(v)
+    }
+
+    /// The pending claims of attestation `program` the module finds wrong:
+    /// each header claim within the fork bound below the tip and every one
+    /// above, and every cache claim, checked against RandomX and the node.
+    pub fn suspicious(&self, program: &AccountId) -> Result<Vec<Suspicious>> {
+        let (head, p) = self.fraud_head(program)?;
+        let now = self.lez.now_ms()?;
+        let tip = head.chain.tip.height;
+        let mut ids: Vec<ClaimId> = self.rec(program, &claims_at_key(CACHE_CLAIMS), "index")?.unwrap_or_default();
+        let mut h = tip.saturating_sub(head.chain.max_fork_depth).max(head.chain.base);
+        loop {
+            let at: Vec<ClaimId> = self.rec(program, &claims_at_key(h), "index")?.unwrap_or_default();
+            if h > tip && at.is_empty() {
+                break;
+            }
+            ids.extend(at);
+            h += 1;
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(w) = self.rec::<WorkClaim>(program, &claim_key(&id), "claim")? else { continue };
+            if w.state != ClaimState::Pending {
+                continue;
+            }
+            let Verdict::Wrong(reason) = self.verdict(program, &id, &w)? else { continue };
+            let (block, target) = match w.work {
+                Work::Header { block, cache, .. } => {
+                    let height = self.rec::<PendingBlock>(program, &pending_key(&block), "pending block")?;
+                    let target = match reason {
+                        Reason::ForgedCache => Some(cache),
+                        Reason::NotOnMainChain => None,
+                        _ => Some(id),
+                    };
+                    (height.map(|b| (b.entry.height, block)), target)
+                }
+                Work::Cache { .. } => (None, Some(id)),
+            };
+            let window_ends_at = w
+                .clock
+                .running_since
+                .map(|_| now.saturating_add(p.challenge_window.saturating_sub(w.clock.elapsed_at(now))));
+            let challengers = if w.open > 0 {
+                self.rec(program, &challengers_key(&id), "challengers")?.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            out.push(Suspicious {
+                program: *program,
+                claim: id,
+                block,
+                relayer: w.claimant,
+                reason,
+                target,
+                window_ends_at,
+                challenge_bond: p.challenger_bond,
+                challengers,
+            });
+        }
+        Ok(out)
+    }
+
+    /// [`MoneroAttestation::suspicious`] on the configured attestation,
+    /// with a `FraudDetected` event for each claim not announced before.
+    pub fn watch(&self, duties: &mut Duties) -> Result<(Vec<Suspicious>, Vec<DutyEvent>)> {
+        let program = self.config.attestation()?;
+        let found = self.suspicious(&program)?;
+        let mut events = Vec::new();
+        for s in &found {
+            if !duties.state.reported.contains(&s.claim) {
+                duties.state.reported.push(s.claim);
+                events.push(DutyEvent::FraudDetected(s.to_json()));
+            }
+        }
+        if !events.is_empty() {
+            if duties.state.reported.len() > 1024 {
+                duties.state.reported.drain(..512);
+            }
+            duties.save()?;
+        }
+        Ok((found, events))
+    }
+
+    /// A dispute's status, as the module's calls give it.
+    pub fn dispute_json(&self, duties: &Duties, id: &DisputeId) -> Result<Value> {
+        let e = duties.state.disputes.iter().find(|d| d.id() == *id).ok_or("not a dispute of this module's")?;
+        let p = self.fraud_head(&e.program).map(|(_, p)| p).ok();
+        let last = e.last.as_ref();
+        let turn = last.map(|d| match (d.turn, e.role) {
+            (Party::Claimant, Role::Claimant) | (Party::Challenger, Role::Challenger) => "ours",
+            _ => "theirs",
+        });
+        let rounds_left = last.zip(p).map(|(d, p)| {
+            let mut n = d.hi - d.lo;
+            let mut r = 0u32;
+            while n > 1 {
+                n = n.div_ceil(u64::from(p.split.max(2)));
+                r += 1;
+            }
+            r
+        });
+        Ok(json!({
+            "program": hex::encode(e.program),
+            "claim": hex::encode(e.claim),
+            "challenger": hex::encode(e.challenger),
+            "role": e.role,
+            "outcome": e.outcome,
+            "rounds": e.rounds,
+            "roundsLeft": rounds_left,
+            "height": e.block.map(|b| b.0),
+            "blockHash": e.block.map(|b| hex::encode(b.1)),
+            "reason": e.reason,
+            "lo": last.map(|d| d.lo),
+            "hi": last.map(|d| d.hi),
+            "turn": turn,
+            "deadline": last.map(|d| d.deadline),
+            "bond": last.map(|d| d.bond.to_string()).or_else(|| p.map(|p| p.challenger_bond.to_string())),
+            "note": e.note,
+        }))
+    }
+
+    /// [`MoneroAttestation::dispute_json`] of the dispute on `claim` the
+    /// configured account is party to (as challenger, or the one challenge
+    /// of its claim if it has a single one).
+    pub fn dispute_status(&self, duties: &Duties, program: &AccountId, claim: &ClaimId) -> Result<Value> {
+        let mine: Vec<&DisputeEntry> =
+            duties.state.disputes.iter().filter(|d| &d.program == program && &d.claim == claim).collect();
+        let e = mine
+            .iter()
+            .find(|d| d.role == Role::Challenger)
+            .or(mine.first())
+            .ok_or("no dispute of this module's on that claim")?;
+        self.dispute_json(duties, &e.id())
+    }
+
+    /// One pass of the duties on the configured attestation: relay and
+    /// finalize (if `auto_relay`), defend the account's claims and play the
+    /// disputes it started (always), and watch (if `auto_watch`). Errors of
+    /// one duty do not stop the others; they come back as text.
+    pub fn tick(&self, duties: &mut Duties) -> (Vec<DutyEvent>, Vec<String>) {
+        let mut events = Vec::new();
+        let mut errors = Vec::new();
+        let program = match self.config.attestation() {
+            Ok(p) => p,
+            Err(e) => return (events, vec![e]),
+        };
+        let fraud = match self.head(&program) {
+            Ok(h) => matches!(h.config.pow, PowMode::FraudProof(_)),
+            Err(e) => return (events, vec![e]),
+        };
+        if !fraud {
+            if self.config.auto_relay {
+                if let Err(e) = self.relay(crate::duties::DEFAULT_BATCH) {
+                    errors.push(format!("relay: {e}"));
+                }
+            }
+            return (events, errors);
+        }
+        let mut push = |r: Result<Vec<DutyEvent>>, what: &str| match r {
+            Ok(e) => events.extend(e),
+            Err(e) => errors.push(format!("{what}: {e}")),
+        };
+        if !self.config.account.is_empty() {
+            push(self.defend(duties), "defend");
+            push(self.play(duties), "play");
+        }
+        if self.config.auto_relay {
+            push(self.finalize_claims(duties).map(|_| Vec::new()), "finalize");
+            push(self.relay_claims(duties).map(|_| Vec::new()), "claim");
+        }
+        if self.config.auto_watch {
+            push(self.watch(duties).map(|(_, e)| e), "watch");
+        }
+        (events, errors)
+    }
+}

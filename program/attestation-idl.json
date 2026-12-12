@@ -1076,6 +1076,12 @@
           "docs": "Records, in strictly increasing key order."
         }
       ]
+    },
+    {
+      "name": "AdmitBurnSink",
+      "tag": 26,
+      "docs": "From the root alone, to the burn sink's actor under this program, under the\nsink's seed, before a burn: admits the sink's account (so a burn needs no\n`PublicAccountEvidence`) and keeps its empty state.",
+      "fields": []
     }
   ],
   "types": [

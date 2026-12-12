@@ -21,6 +21,8 @@ crate-type = ["staticlib", "rlib"]
 # Release order: README, "Releasing".
 monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
 monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
+# RandomX as the disputes' step machine: the watcher's and relayer's runs.
+monero-randomx = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0", features = ["fraud-proof"] }
 monero-oxide = { version = "0.1", features = ["std"] }
 monero-base58 = "0.1"
 borsh = "1.5"
@@ -36,3 +38,10 @@ logos_module = ["dep:logos-rust-sdk"]
 
 [dev-dependencies]
 monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0", features = ["sim"] }
+
+# RandomX runs are seconds in release and minutes unoptimized: the tests
+# build the step machine and its hashing optimized.
+[profile.dev.package.monero-randomx]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
