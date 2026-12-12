@@ -117,6 +117,14 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// `windowEndsAt` the attestation's clock. Who relayed a final block is
     /// not kept: its claim record goes when it is finalized.
     fn headers(&mut self, program: String, from: u64, to: u64) -> String;
+    /// Push the node's headers the configured attestation lacks, up to
+    /// `to_height` (capped at the node's tip), as the configured account,
+    /// then stop: claimed in the config's batches on a `FraudProof`
+    /// attestation (staked first: `stake`; the duties finalize them once
+    /// their windows run), submitted on an `Unchecked` one. Refused while
+    /// `autoRelay` is on: the module pushes them on its own then. `{ from,
+    /// to }`, the heights pushed, `[from, to)`.
+    fn push_headers(&mut self, to_height: u64) -> String;
     /// Stake the configured account on the configured `FraudProof`
     /// attestation: its stake moves from the account's native balance into
     /// the program's vault. `{ amount }`.
@@ -623,6 +631,18 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             };
             self.chain().set_acts_for(acts_for)?;
             Ok(json!({ "actsFor": acts_for.map(hex::encode) }))
+        };
+        reply(run())
+    }
+
+    fn push_headers(&mut self, to_height: u64) -> String {
+        let run = || {
+            if self.config.auto_relay {
+                return Err("autoRelay is on: the module pushes headers on its own".to_string());
+            }
+            let chain = self.chain();
+            let (from, to) = self.with_duties(|d| chain.push_headers(d, to_height))?;
+            Ok(json!({ "from": from, "to": to }))
         };
         reply(run())
     }

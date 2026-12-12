@@ -60,6 +60,13 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   its `stalls` history), with `program` and `configHash`, the hash a program
   reading it commits to; `place(program, txid)`: where it places a
   transaction, as a program reading it would see it.
+* Pushing by hand: `push_headers(to_height)` pushes the headers the
+  configured attestation lacks up to `to_height` (capped at the node's
+  tip), as the configured account, then stops: `ClaimHeaders` in the
+  config's batches on a `FraudProof` attestation (the account staked
+  first, `stake`; the duties finalize them once their windows run),
+  `Submit` on an `Unchecked` one. Refused while `autoRelay` is on.
+  `{ from, to }`: the heights pushed, `[from, to)`.
 * Relaying: `relay(max_blocks)` submits the headers the configured
   attestation has not seen, up to `max_blocks` (`{ from, to }`, the heights
   sent; anyone may); `submit_header(height)` sends one (`{ hash }`). Each

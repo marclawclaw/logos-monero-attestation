@@ -597,3 +597,59 @@ fn duties_survive_a_restart() {
     assert_eq!(Duties::load(Some(path)).state, d.state);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn push_headers_claims_up_to_a_height_then_stops() {
+    let r = [0x61; 32];
+    let mut cp: Checkpoint = devnet::checkpoint();
+    for (i, e) in cp.entries.iter_mut().enumerate() {
+        e.cumulative_difficulty = i as u128 + 1;
+    }
+    let tip = *cp.entries.last().unwrap();
+    let clock = Rc::new(Cell::new(tip.timestamp * 1000 + 1000));
+    let att = cp.start(PowMode::FraudProof(params()), clock.get()).unwrap();
+    let store = Store {
+        root: borsh::to_vec(&att.head()).unwrap(),
+        records: att.records().into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+        balances: [(r, 10 * STAKE)].into_iter().collect(),
+        log: Vec::new(),
+    };
+    let lez = FraudLez { s: Rc::new(RefCell::new(store)), clock: clock.clone() };
+    let relay = Rc::new(RefCell::new(Relay::at(&cp)));
+    let node = DevNode {
+        relay: relay.clone(),
+        seeds: cp.seeds.iter().copied().chain(cp.entries.iter().map(|e| (e.height, e.hash))).collect(),
+    };
+    let rm = MoneroAttestation {
+        node: node.clone(),
+        lez: lez.clone(),
+        config: Config {
+            network: "mainnet".into(),
+            account: hex::encode(r),
+            attestation: hex::encode(ATT),
+            batch: 2,
+            ..Config::default()
+        },
+    };
+    let mut d = Duties::load(None);
+    for _ in 0..6 {
+        relay.borrow_mut().next(&[]);
+    }
+    clock.set(clock.get() + 6 * devnet::BLOCK_TIME * 1000);
+    let err = rm.push_headers(&mut d, tip.height + 3).unwrap_err();
+    assert!(err.contains("not staked"), "{err}");
+
+    rm.stake().unwrap();
+    // Three heights in batches of two: two ClaimHeaders, then it stops.
+    assert_eq!(rm.push_headers(&mut d, tip.height + 3).unwrap(), (tip.height + 1, tip.height + 4));
+    let mut claimed: Vec<u64> = d.state.own.iter().filter_map(|c| c.block.map(|b| b.0)).collect();
+    claimed.sort();
+    assert_eq!(claimed, vec![tip.height + 1, tip.height + 2, tip.height + 3]);
+    let log = lez.s.borrow().log.clone();
+    assert_eq!(log.iter().filter(|l| *l == "ClaimHeaders").count(), 2, "{log:?}");
+    // Nothing missing up to there now; beyond the node's tip it stops at it.
+    assert_eq!(rm.push_headers(&mut d, tip.height + 3).unwrap(), (tip.height + 4, tip.height + 4));
+    assert_eq!(rm.push_headers(&mut d, tip.height + 100).unwrap(), (tip.height + 4, tip.height + 7));
+    let hs = rm.headers(&ATT, tip.height + 1, tip.height + 6).unwrap();
+    assert!(hs.iter().all(|h| h.claims.len() == 1 && h.claims[0].relayer == r), "{hs:?}");
+}

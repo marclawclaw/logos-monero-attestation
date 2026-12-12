@@ -584,6 +584,11 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// `ClaimHeaders`, claiming the cache of their seed first if needed.
     /// Returns the heights claimed, `[from, to)`.
     pub fn relay_claims(&self, duties: &mut Duties) -> Result<(u64, u64)> {
+        self.relay_claims_until(duties, u64::MAX)
+    }
+
+    /// [`Self::relay_claims`], claiming no height at or above `end`.
+    fn relay_claims_until(&self, duties: &mut Duties, end: u64) -> Result<(u64, u64)> {
         let program = self.config.attestation()?;
         let me = self.config.account_id()?;
         let (head, _) = self.fraud_head(&program)?;
@@ -598,7 +603,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             b => b.min(MAX_BATCH),
         };
         let from = parent_height + 1;
-        let to = count.min(from.saturating_add(batch)).max(from);
+        let to = count.min(end).min(from.saturating_add(batch)).max(from);
         if from == to {
             return Ok((from, to));
         }
@@ -643,6 +648,36 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         }
         duties.save()?;
         Ok((from, from + n))
+    }
+
+    /// Push the node's headers the configured attestation lacks, from its
+    /// tip (or, on a `FraudProof` attestation, the account's newest pending
+    /// claim on the node's chain) up to `to_height` (capped at the node's
+    /// tip), then stop: as `ClaimHeaders` in the config's batches on a
+    /// `FraudProof` attestation (the account must be staked; finalizing
+    /// is left to the duties' `FinalizeAll` once the windows run), as
+    /// `Submit` on an `Unchecked` one. Returns the heights pushed, `[from,
+    /// to)`; empty if none was missing.
+    pub fn push_headers(&self, duties: &mut Duties, to_height: u64) -> Result<(u64, u64)> {
+        let program = self.config.attestation()?;
+        let end = to_height.saturating_add(1).min(self.node.count()?);
+        if let PowMode::Unchecked = self.head(&program)?.config.pow {
+            let from = self.tip_height()? + 1;
+            let to = end.max(from);
+            for height in from..to {
+                self.submit_header(height).map_err(|e| format!("header {height}: {e}"))?;
+            }
+            return Ok((from, to));
+        }
+        let (from, mut to) = self.relay_claims_until(duties, end)?;
+        while to < end {
+            let (f, t) = self.relay_claims_until(duties, end)?;
+            if f == t {
+                break;
+            }
+            to = t;
+        }
+        Ok((from, to))
     }
 
     /// Finalize the configured account's claims on the configured
