@@ -145,6 +145,10 @@ pub enum Error {
     /// A step checked elsewhere does not step from the dispute's agreed
     /// root: the dispute moved since, or it is another's.
     StaleStep,
+    /// A batch holds nothing.
+    EmptyBatch,
+    /// The attestation's tip is lower than the read needs.
+    TipTooLow,
 }
 
 impl fmt::Display for Error {

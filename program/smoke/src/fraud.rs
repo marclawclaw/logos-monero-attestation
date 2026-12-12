@@ -61,7 +61,7 @@ use crate::{deploy, now_ms, Smoke, Wallet, LAG};
 
 pub mod private;
 
-const STAKE: u128 = 1_000_000;
+pub(crate) const STAKE: u128 = 1_000_000;
 const BOND: u128 = 50_000;
 const BURN_BPS: u16 = 5_000;
 const SPLIT: u32 = 16;
@@ -79,7 +79,7 @@ fn forged(step: u64) -> [u8; 32] {
 
 /// [`devnet::checkpoint_from`] at difficulty 1 a block, so that any `R`
 /// meets the next block's difficulty.
-fn checkpoint(start: u64) -> Checkpoint {
+pub(crate) fn checkpoint(start: u64) -> Checkpoint {
     let mut cp = devnet::checkpoint_from(start);
     for (i, e) in cp.entries.iter_mut().enumerate() {
         *e = CheckpointEntry { cumulative_difficulty: i as u128 + 1, ..*e };
@@ -127,7 +127,7 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
 }
 
 /// The run's attestation config, with these windows.
-fn params(challenge_window: u64, response_window: u64) -> FraudProofParams {
+pub(crate) fn params(challenge_window: u64, response_window: u64) -> FraudProofParams {
     FraudProofParams {
         machine: RandomX.id(),
         challenge_window,
@@ -333,7 +333,7 @@ async fn run_on(mut s: Smoke, cp: Checkpoint, mut rows: Rows) -> Result<()> {
             let now = now_ms()? - LAG;
             let (out, claims) = s.att_dry(|a| a.finalize(&claim, now)).await?;
             match out {
-                Ok(()) => {
+                Ok(_) => {
                     let m = AttestationMessage::Finalize { now, claim, claims };
                     s.fraud_send(what, &m, None, None, &[], false, false, &mut rows).await?;
                     break;
@@ -373,7 +373,7 @@ async fn run_on(mut s: Smoke, cp: Checkpoint, mut rows: Rows) -> Result<()> {
 }
 
 /// The seed key of the block after the checkpoint's tip.
-fn next_seed(cp: &Checkpoint) -> Result<Hash> {
+pub(crate) fn next_seed(cp: &Checkpoint) -> Result<Hash> {
     let height = cp.entries.last().ok_or(anyhow!("empty checkpoint"))?.height + 1;
     let sh = seed_height(height);
     let seeds = cp.seeds.iter().copied();
