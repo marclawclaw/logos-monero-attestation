@@ -34,6 +34,7 @@
 //! message and submits the headers. With a program address the program is
 //! not deployed again (an attestation initializes once).
 
+mod duties;
 mod fraud;
 mod local;
 mod proven;
@@ -81,6 +82,9 @@ async fn main() -> Result<()> {
     }
     if args.first().is_some_and(|a| a == "local") {
         return local::run(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "duties") {
+        return local::run_duties(&args[1..]);
     }
     if args.first().is_some_and(|a| a == "private-step") {
         return fraud::private::run(WalletCore::from_env()?, &args[1..]).await;

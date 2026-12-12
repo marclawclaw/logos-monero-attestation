@@ -125,7 +125,8 @@ pub fn seed(key: &Hash) -> Result<Arc<Seed>> {
 /// The RandomX hash of `blob` under `seed` and the steps its hash part
 /// takes, computed once.
 pub fn true_hash(seed: &Seed, blob: &[u8]) -> (Hash, u64) {
-    static HASHES: OnceLock<Mutex<BTreeMap<(Hash, Vec<u8>), (Hash, u64)>>> = OnceLock::new();
+    type Memo = Mutex<BTreeMap<(Hash, Vec<u8>), (Hash, u64)>>;
+    static HASHES: OnceLock<Memo> = OnceLock::new();
     let memo = HASHES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let k = (seed.key, blob.to_vec());
     if let Some(v) = memo.lock().ok().and_then(|m| m.get(&k).copied()) {
@@ -763,16 +764,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     fn defend_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId) -> Result<bool> {
         let me = self.config.account_id()?;
         let d: Option<Dispute> = self.rec(program, &dispute_key(id), "dispute")?;
-        let Some(d) = d else {
-            // Settled: the claim stands, or it was rejected.
-            let rejected = self.rec::<Closed>(program, &closed_key(&id.0), "closed")? == Some(Closed::Rejected);
-            let e = duties.entry(id).expect("known");
-            e.outcome = if rejected { Outcome::Lost } else { Outcome::Won };
-            e.last = None;
-            e.note = if rejected { "the claim was rejected".into() } else { "the challenge failed".into() };
-            duties.runs.remove(&id.0);
-            return Ok(true);
-        };
+        let Some(d) = d else { return self.settled(duties, program, id) };
         let changed = duties.entry(id).expect("known").last.as_ref() != Some(&d);
         duties.entry(id).expect("known").last = Some(d.clone());
         let (head, p) = self.fraud_head(program)?;
@@ -798,8 +790,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                     let paid = out.map_err(|e| format!("one-step refused: {e:?}"))?;
                     let m = AttestationMessage::OneStep { caller: me, now, dispute: *id, witness, claims };
                     self.send_fraud(program, &m, true, false, Some(&paid))?;
-                    let e = duties.entry(id).expect("known");
-                    e.note = format!("proved step {}", d.lo);
+                    self.settled(duties, program, id)?;
                 }
                 Ok(true)
             }
@@ -808,11 +799,35 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                 let paid = out.map_err(|e| format!("timeout refused: {e:?}"))?;
                 let m = AttestationMessage::Timeout { now, dispute: *id, claims };
                 self.send_fraud(program, &m, false, false, Some(&paid))?;
-                duties.entry(id).expect("known").note = "the challenger missed its deadline".into();
+                self.settled(duties, program, id)?;
+                duties.entry(id).expect("known").note = "won: the challenger missed its deadline".into();
                 Ok(true)
             }
             _ => Ok(changed),
         }
+    }
+
+    /// Record how dispute `id`, no longer open, ended: by the claim's
+    /// fate (rejected, or standing or closed by another dispute or a drop).
+    fn settled(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId) -> Result<bool> {
+        if self.rec::<Dispute>(program, &dispute_key(id), "dispute")?.is_some() {
+            return Ok(false);
+        }
+        let rejected = self.rec::<Closed>(program, &closed_key(&id.0), "closed")? == Some(Closed::Rejected);
+        let e = duties.entry(id).expect("known");
+        let (outcome, note) = match (e.role, rejected) {
+            (Role::Claimant, true) => (Outcome::Lost, "lost: the claim was rejected and the stake slashed"),
+            (Role::Claimant, false) => (Outcome::Won, "won: the challenger's bond is ours"),
+            (Role::Challenger, true) => (Outcome::Won, "won: the claim was rejected and its relayer slashed"),
+            (Role::Challenger, false) => (Outcome::Lost, "lost: the claimant proved its step"),
+        };
+        if e.outcome == Outcome::Open {
+            e.outcome = outcome;
+            e.note = note.into();
+        }
+        e.last = None;
+        duties.runs.remove(&id.0);
+        Ok(true)
     }
 
     /// Challenge `claim` on attestation `program` (the configured one), as
@@ -896,19 +911,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     fn play_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId) -> Result<bool> {
         let me = self.config.account_id()?;
         let d: Option<Dispute> = self.rec(program, &dispute_key(id), "dispute")?;
-        let Some(d) = d else {
-            let rejected = self.rec::<Closed>(program, &closed_key(&id.0), "closed")? == Some(Closed::Rejected);
-            let e = duties.entry(id).expect("known");
-            e.outcome = if rejected { Outcome::Won } else { Outcome::Lost };
-            e.last = None;
-            e.note = if rejected {
-                "won: the claim was rejected and its relayer slashed".into()
-            } else {
-                "lost: the claimant proved its step".into()
-            };
-            duties.runs.remove(&id.0);
-            return Ok(true);
-        };
+        let Some(d) = d else { return self.settled(duties, program, id) };
         let changed = duties.entry(id).expect("known").last.as_ref() != Some(&d);
         duties.entry(id).expect("known").last = Some(d.clone());
         let (head, p) = self.fraud_head(program)?;
@@ -956,7 +959,8 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                 let paid = out.map_err(|e| format!("timeout refused: {e:?}"))?;
                 let m = AttestationMessage::Timeout { now, dispute: *id, claims };
                 self.send_fraud(program, &m, false, false, Some(&paid))?;
-                duties.entry(id).expect("known").note = "the claimant missed its deadline".into();
+                self.settled(duties, program, id)?;
+                duties.entry(id).expect("known").note = "won: the claimant missed its deadline".into();
                 Ok(true)
             }
             Party::Challenger => {

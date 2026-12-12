@@ -38,6 +38,7 @@ logos_module = ["dep:logos-rust-sdk"]
 
 [dev-dependencies]
 monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0", features = ["sim"] }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0", features = ["devnet"] }
 
 # RandomX runs are seconds in release and minutes unoptimized: the tests
 # build the step machine and its hashing optimized.

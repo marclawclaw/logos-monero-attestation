@@ -498,7 +498,12 @@ mod tests {
 
     #[test]
     fn configs_are_checked() {
-        let ok = Config { network: "regtest".into(), account: hex::encode([1u8; 32]), attestation: String::new() };
+        let ok = Config {
+            network: "regtest".into(),
+            account: hex::encode([1u8; 32]),
+            attestation: String::new(),
+            ..Config::default()
+        };
         assert_eq!(ok.check(), Ok(()));
         assert_eq!(ok.network(), Ok(Network::Mainnet));
         assert!(ok.attestation().is_err());

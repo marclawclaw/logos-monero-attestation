@@ -54,22 +54,22 @@ const FLOOR: u64 = 8;
 const WINDOW: u64 = 60_000;
 
 /// One transaction's measurements.
-struct Row {
-    what: String,
-    cycles: u64,
-    bytes: u64,
-    records: usize,
+pub(crate) struct Row {
+    pub(crate) what: String,
+    pub(crate) cycles: u64,
+    pub(crate) bytes: u64,
+    pub(crate) records: usize,
 }
 
 /// A LEZ state in process, the attestation deployed on it.
-struct Local {
-    state: V03State,
-    att: AccountId,
+pub(crate) struct Local {
+    pub(crate) state: V03State,
+    pub(crate) att: AccountId,
     payer: PublicAccountSecret,
     block: u64,
     /// The block timestamp (LEZ milliseconds) of the next transaction.
-    time: u64,
-    rows: Vec<Row>,
+    pub(crate) time: u64,
+    pub(crate) rows: Vec<Row>,
     /// `HeaderFinalized` events seen, each checked against the relayer's
     /// stake.
     finalized_events: usize,
@@ -80,8 +80,23 @@ pub fn run(args: &[String]) -> Result<()> {
     let elf = std::fs::read(att_bin).context("attestation binary")?;
     let mut rows = fraud_day(&elf)?;
     rows.extend(unchecked(&elf)?);
+    table(&rows);
+    Ok(())
+}
+
+/// The duties scenario (`crate::duties`).
+pub fn run_duties(args: &[String]) -> Result<()> {
+    let [att_bin] = args else { bail!("usage: attestation_smoke duties <attestation.bin>") };
+    let elf = std::fs::read(att_bin).context("attestation binary")?;
+    let rows = crate::duties::run(&elf)?;
+    table(&rows);
+    Ok(())
+}
+
+/// Print measurements as a Markdown table.
+pub(crate) fn table(rows: &[Row]) {
     println!("\n| Message | Records | Cycles | Bytes | Fee at the floor |\n| --- | ---: | ---: | ---: | ---: |");
-    for r in &rows {
+    for r in rows {
         let fee = FLOOR * (r.cycles + r.bytes);
         println!(
             "| {} | {} | {:.3}M | {:.1} KB | {:.2}M |",
@@ -92,7 +107,6 @@ pub fn run(args: &[String]) -> Result<()> {
             fee as f64 / 1e6
         );
     }
-    Ok(())
 }
 
 /// A `FraudProof` attestation: a relayer stakes, names whom it relays
@@ -231,7 +245,7 @@ fn unchecked(elf: &[u8]) -> Result<Vec<Row>> {
 impl Local {
     /// A state with the attestation deployed and these accounts funded,
     /// the payer among them; the clock at `time`.
-    fn new(elf: &[u8], funded: &[(AccountId, u128)], time: u64) -> Result<Self> {
+    pub(crate) fn new(elf: &[u8], funded: &[(AccountId, u128)], time: u64) -> Result<Self> {
         let payer = PublicAccountSecret::new([0x50; 32]);
         let program = Program::new(Cow::Owned(elf.to_vec())).map_err(|e| anyhow!("program: {e}"))?;
         let att = AccountId::new([0xa7; 32]);
@@ -242,37 +256,37 @@ impl Local {
         Ok(Local { state, att, payer, block: 1, time, rows: Vec::new(), finalized_events: 0 })
     }
 
-    fn root_actor(&self) -> Actor {
+    pub(crate) fn root_actor(&self) -> Actor {
         Actor::new(AccountId::for_public_pda(&self.att, &PdaSeed::new(state_seed())), self.att)
     }
 
-    fn record_actor(&self, key: &[u8]) -> Actor {
+    pub(crate) fn record_actor(&self, key: &[u8]) -> Actor {
         Actor::new(AccountId::new(record_account(self.att.value(), key)), self.att)
     }
 
-    fn root_bytes(&self) -> Vec<u8> {
+    pub(crate) fn root_bytes(&self) -> Vec<u8> {
         let root = self.root_actor();
         self.state.get_account_by_id(root.account_id).data.actor_state(self.att).to_vec()
     }
 
-    fn head(&self) -> Result<AttestationHead> {
+    pub(crate) fn head(&self) -> Result<AttestationHead> {
         Ok(borsh::from_slice(&self.root_bytes())?)
     }
 
-    fn record(&self, key: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn record(&self, key: &[u8]) -> Option<Vec<u8>> {
         let account = self.record_actor(key).account_id;
         let bytes = self.state.get_account_by_id(account).data.actor_state(self.att).to_vec();
         (!bytes.is_empty()).then_some(bytes)
     }
 
-    fn balance(&self, account: AccountId) -> Result<u128> {
+    pub(crate) fn balance(&self, account: AccountId) -> Result<u128> {
         let a = self.state.get_account_by_id(account);
         decode_balance(a.data.actor_state(NATIVE_TOKEN_PROGRAM_ID)).map_err(|e| anyhow!("{e}"))
     }
 
     /// Dry-run `f` on the live records: what it returned, and the claims a
     /// message running it carries.
-    fn dry<T>(&self, mut f: impl FnMut(&mut Attestation) -> T) -> Result<(T, Vec<attestation::Claim>)> {
+    pub(crate) fn dry<T>(&self, mut f: impl FnMut(&mut Attestation) -> T) -> Result<(T, Vec<attestation::Claim>)> {
         let head = self.head()?;
         let fetch = |k: &[u8]| Ok::<_, ()>(self.record(k));
         match attestation::dry_run(&head, fetch, &mut f) {
@@ -282,7 +296,7 @@ impl Local {
         }
     }
 
-    fn initialize(&mut self, cp: &Checkpoint, pow: PowMode) -> Result<()> {
+    pub(crate) fn initialize(&mut self, cp: &Checkpoint, pow: PowMode) -> Result<()> {
         let now = self.time;
         let records: Vec<Vec<u8>> = cp.start(pow, now)?.records().into_iter().map(|(k, _)| k).collect();
         let m = AttestationMessage::Initialize { checkpoint: borsh::to_vec(cp)?, now, pow };
@@ -299,7 +313,7 @@ impl Local {
 
     /// Send `m` to the root, signed by the payer and `signers`; fails if it
     /// fails.
-    fn send(
+    pub(crate) fn send(
         &mut self,
         what: &str,
         m: &AttestationMessage,
@@ -315,7 +329,7 @@ impl Local {
     }
 
     /// [`Local::send`], giving the failure of a transaction that fails.
-    fn try_send(
+    pub(crate) fn try_send(
         &mut self,
         what: &str,
         m: &AttestationMessage,
@@ -369,7 +383,7 @@ impl Local {
     /// The actors of a message to the root: its records, `signer` signing as
     /// its actor under the program, `deposit` paying from its native balance,
     /// `payees` credited.
-    fn fraud_actors(
+    pub(crate) fn fraud_actors(
         &self,
         m: &AttestationMessage,
         signer: Option<AccountId>,
@@ -396,7 +410,7 @@ impl Local {
         actors
     }
 
-    fn fraud(
+    pub(crate) fn fraud(
         &mut self,
         what: &str,
         m: &AttestationMessage,
@@ -410,7 +424,7 @@ impl Local {
         self.send(what, m, actors, &signers, Vec::new(), records)
     }
 
-    fn claim_header(
+    pub(crate) fn claim_header(
         &mut self,
         what: &str,
         claimant: &PublicAccountSecret,
@@ -434,7 +448,7 @@ impl Local {
         Ok(id)
     }
 
-    fn claim_headers(
+    pub(crate) fn claim_headers(
         &mut self,
         what: &str,
         claimant: &PublicAccountSecret,
@@ -450,7 +464,7 @@ impl Local {
     }
 
     /// Finalize `ids` as one: how many headers joined the chain.
-    fn finalize_all(&mut self, what: &str, ids: &[ClaimId]) -> Result<usize> {
+    pub(crate) fn finalize_all(&mut self, what: &str, ids: &[ClaimId]) -> Result<usize> {
         let now = self.time;
         let (out, claims) = self.dry(|a| a.finalize_all(ids, now))?;
         let done = out.map_err(|e| anyhow!("{what}: {e:?}"))?;
@@ -459,7 +473,7 @@ impl Local {
         Ok(done.iter().filter(|f| matches!(f, Finalized::Header(_))).count())
     }
 
-    fn finalize(&mut self, what: &str, claim: ClaimId) -> Result<()> {
+    pub(crate) fn finalize(&mut self, what: &str, claim: ClaimId) -> Result<()> {
         let now = self.time;
         let (out, claims) = self.dry(|a| a.finalize(&claim, now))?;
         out.map_err(|e| anyhow!("{what}: {e:?}"))?;
@@ -468,7 +482,7 @@ impl Local {
         Ok(())
     }
 
-    fn submit(&mut self, what: &str, h: &Header) -> Result<()> {
+    pub(crate) fn submit(&mut self, what: &str, h: &Header) -> Result<()> {
         let now = self.time;
         let (out, claims) = self.dry(|a| a.submit_header(&h.header, &h.tx_root, h.tx_count, now))?;
         out.map_err(|e| anyhow!("{what}: {e:?}"))?;
@@ -477,12 +491,12 @@ impl Local {
         Ok(())
     }
 
-    fn read_last_but_one(&mut self, relay: &Relay, tx: &[u8; 32], what: &str) -> Result<()> {
+    pub(crate) fn read_last_but_one(&mut self, relay: &Relay, tx: &[u8; 32], what: &str) -> Result<()> {
         let last = *relay.chain.get(&relay.last).ok_or(anyhow!("tip"))?;
         self.read_in(relay, &last.prev, tx, what)
     }
 
-    fn read_in(&mut self, relay: &Relay, block: &[u8; 32], tx: &[u8; 32], what: &str) -> Result<()> {
+    pub(crate) fn read_in(&mut self, relay: &Relay, block: &[u8; 32], tx: &[u8; 32], what: &str) -> Result<()> {
         let (m, _) = self.reads(relay, block, tx)?;
         self.fraud(what, &m, None, None, &[])?;
         Ok(())
@@ -491,7 +505,7 @@ impl Local {
     /// The reads of where the attestation places `tx` in `block`, as
     /// another program makes them: an `Expect` of the root and the records
     /// the placement used, and the `ExpectAtLeast` of the same.
-    fn reads(
+    pub(crate) fn reads(
         &mut self,
         relay: &Relay,
         block: &[u8; 32],

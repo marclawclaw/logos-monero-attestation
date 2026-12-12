@@ -178,6 +178,7 @@ fn the_module_relays_and_places_a_payment() {
         network: "regtest".into(),
         account: hex::encode(RELAYER),
         attestation: attestation.into(),
+        ..Config::default()
     };
 
     // A checkpoint from the node starts the attestation.
@@ -250,8 +251,12 @@ fn a_relayer_reads_and_sets_whom_it_relays_for() {
     let mut att = Attestation::from_chain(sim.chain, PowMode::FraudProof(params), 1000, now());
     att.stake(&RELAYER, now()).unwrap();
     let lez = MemoryLez::of(&att);
-    let config =
-        Config { network: "regtest".into(), account: hex::encode(RELAYER), attestation: hex::encode(ATTESTATION) };
+    let config = Config {
+        network: "regtest".into(),
+        account: hex::encode(RELAYER),
+        attestation: hex::encode(ATTESTATION),
+        ..Config::default()
+    };
     let m = MoneroAttestation { node: NoNode, lez: lez.clone(), config };
 
     let s = m.relayer(&ATTESTATION, &RELAYER).unwrap().unwrap();

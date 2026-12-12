@@ -113,7 +113,7 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             }
             response
         }
-        M::Apply { .. } | M::Check { .. } | M::ProveStep { .. } => unreachable!("handled above"),
+        M::Apply { .. } | M::Check { .. } | M::ProveStep { .. } | M::AdmitBurnSink => unreachable!("handled above"),
 
         M::Stake { relayer, now, claims } => {
             root.signer(relayer);

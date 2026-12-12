@@ -135,6 +135,12 @@ impl Relay {
         Header { header, tx_root, tx_count: leaves.len() as u64 }
     }
 
+    /// The header and transaction leaves (coinbase first) of `block`, a
+    /// block this relay built.
+    pub fn block(&self, block: &Hash) -> Option<(&[u8], &[Hash])> {
+        self.blocks.get(block).map(|(h, l)| (h.as_slice(), l.as_slice()))
+    }
+
     /// The inclusion proof of `tx_hash` in `block`, a block this relay built.
     pub fn prove_in(&self, block: &Hash, tx_hash: &Hash) -> Option<monero_lightclient::block::InclusionProof> {
         let (header, leaves) = self.blocks.get(block)?;

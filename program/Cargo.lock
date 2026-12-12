@@ -5075,6 +5075,7 @@ dependencies = [
  "program_loader_core",
  "risc0-binfmt",
  "sequencer_service_rpc",
+ "serde_json",
  "tokio",
  "wallet",
 ]
