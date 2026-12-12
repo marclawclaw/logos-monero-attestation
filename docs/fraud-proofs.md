@@ -321,11 +321,13 @@ each (the whole table is in `program/README.md`).
 | One-step: hash chunk convicting (slash, payout, burn) | 2.49M | 34.1 KB | 20.2M |
 | One-step: fill chunk / loop end / Argon2d block | 1.81M / 2.12M / 0.53M | 10.8 / 41.7 / 6.5 KB | 14.6M / 17.3M / 4.3M |
 | One-step refused (bad witness; exit code, charged what ran) | 0.13M | 6.4 KB | 1.1M |
+| One-step sent privately ([docs/gas.md](gas.md)): hash chunk convicting / loop end | 1.05M / 0.56M (0.41M of it the proof's) | 251 / 239 KB (223 KB of it the proof) | 10.4M / 6.4M |
 
 **What a dispute costs each side** (over a whole hash, 4.24M steps, at a
 split of 16: 6 rounds, measured): the challenger pays the challenge and 6
 choices, about **8M**; the claimant 6 bisections and the one-step, about
-5.5M plus up to 20M, so about **26M**. A smaller split only adds rounds
+5.5M plus up to 20M, so about **26M**, or about **16M** with the one-step
+sent privately (10.4M at most, measured; [docs/gas.md](gas.md)). A smaller split only adds rounds
 (23 at a split of 2), each a bisection and a choice of about 1M, so 16
 stays the default: the shortest dispute (6 rounds × 2 response windows),
 and 15 roots per move add only 480 bytes.
@@ -339,6 +341,20 @@ multiple of the floor, and `b` the share of a slashed stake that is burnt:
   about **3.2G fee units**.
 * **Challenger bond:** a griefed claimant must recover its defence, so
   `bond ≥ (1 + margin) × 26M × f`: about **5.2G** on the same terms.
+  A claimant that can prove (about 10 GB of RAM and minutes per proof
+  here) defends for about 16M at the floor by sending the one-step
+  privately, so `bond ≥ (1 + margin) × 16M × f`: about **3.2G**. The
+  cheaper of the two is what counts, and both costs only grow with either
+  base fee, so the worst case is both fees at the ceiling `f`, where the
+  private one-step is cheaper (it stays cheaper while the storage fee is
+  under about 6.6 times the exec fee). Sizing the bond on the private cost
+  assumes claimants can prove, that the one-step's proof cannot be made
+  stale by a griefer (the two-phase form in [docs/gas.md](gas.md); the
+  prototype's single-phase form can be forced to prove again when someone
+  opens another dispute on the same claim) and that the response window
+  leaves room to prove (15 minutes here; an hour is ample). Until then,
+  size on 26M. The relayer stake does not change: the challenger never
+  sends a one-step.
 * **Base fees climb fast under full blocks:** an eighth per block,
   so 100 times the floor after about 40 full blocks (under 7 minutes).
   Keeping that up through a dispute of hours means paying for full blocks
