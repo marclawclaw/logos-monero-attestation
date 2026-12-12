@@ -13,11 +13,15 @@ for example, a LEZ token sale that takes XMR directly
 **How it verifies Monero.** Every header's links, timestamps, difficulty and
 transaction root are checked on LEZ as it arrives. Its proof of work is
 verified **optimistically**, the way an optimistic rollup verifies its
-state: relayers post headers on a bond, a header becomes final once its
+state: relayers claim headers on a stake, a header becomes final once its
 challenge window passes undisputed, and a dispute narrows the header's
 RandomX computation down to one step that the program checks on LEZ, the
-loser forfeiting its bond. One honest watcher keeps it safe. See
+loser forfeiting its stake or bond. It holds as long as one honest watcher,
+funded for a bond, gets its moves into LEZ within each response window.
+This is how it works today (v0.3.0): see
 [How headers are verified](#how-headers-are-verified-optimistically-with-fraud-proofs).
+A Monero header zone is a potential alternative, described
+[at the end](#a-potential-alternative-a-monero-header-zone).
 
 ## Status
 
@@ -68,65 +72,18 @@ nothing of value.
 
 ### Next steps
 
-1. ~~zXMR's migration to this repository (the checklist below)~~: done,
+1. ~~zXMR's migration to this repository ([the checklist](#zxmr-migration-checklist-done))~~: done,
    zXMR depends on v0.1.0 (zxmr 7a62341..7e20fe7).
 2. ~~The relaying improvements and `ExpectAtLeast`~~: v0.2.0. zXMR's half
    of the relayer links and its move to `ExpectAtLeast` or two phases are
    zXMR's ([Moving from v0.1 to v0.2](#moving-from-v01-to-v02)).
-3. ~~A watcher, and `FraudProof` relaying from the module~~: v0.3.0. Next:
-   a run against a local sequencer through `lez_core`, and the consumers'
-   UI (zXMR's Relay page, Disputes).
+3. ~~A watcher, and `FraudProof` relaying from the module~~: v0.3.0, with
+   zXMR's Relay page showing suspicious headers and disputes (zxmr
+   7bbef4f). Next: a run against a local sequencer through `lez_core`.
 4. Cheaper finalizing: the main chain's difficulty window (about 12 KB) is
    one record read and rewritten by every finalized header; chunking it
    would save about 0.2M cycles a header.
 5. A module catalogue entry, once marclawclaw's catalogue exists.
-
-### zXMR migration checklist
-
-* **Dependencies** (pin this repository by `rev` or the `v0.1.0` tag):
-  * root `Cargo.toml`: drop `crates/zxmr-monero` and `crates/zxmr-randomx`
-    from `members`; `zxmr-monero = { path = ... }` becomes
-    `monero-lightclient = { git = ".../logos-monero-attestation", tag = "v0.1.0", default-features = false }`.
-  * `crates/zxmr-core`: `zxmr-monero` → `monero-lightclient` (features `std`,
-    `sim` keep their names; `zxmr-monero/std` → `monero-lightclient/std`).
-  * `program/`: delete `attestation_types`; `zxmr_program_types` depends on
-    `monero-attestation-types` (and `monero-lightclient`);
-    `zxmr_program_core`, `examples`, `smoke`, `cycles/*` switch likewise;
-    `zxmr-randomx` → `monero-randomx` (feature `fraud-proof`).
-  * `program/methods/guest`: drop the `attestation` bin (deploy this
-    repository's guest instead) or keep building it from
-    `monero-attestation-types`; the `[patch.crates-io]` block stays for
-    the zxmr guest; `program/vendor/monero-ed25519` stays while zXMR's
-    guest needs it.
-  * `module/rust-lib`: `zxmr-monero` → `monero-lightclient` by git.
-* **Imports:** `zxmr_monero::` → `monero_lightclient::` everywhere (same
-  module paths, `sim` included); `zxmr_randomx::` → `monero_randomx::`;
-  `zxmr_attestation_types` → `monero_attestation_types`;
-  `zxmr_program_core::devnet` can become a re-export of
-  `monero_attestation_types::devnet` (feature `devnet`).
-* **Deletions in zXMR:** `crates/zxmr-monero`, `crates/zxmr-randomx`,
-  `program/attestation_types`, `program/attestation-idl.json`,
-  `docs/fraud-proofs.md` (link here), `smoke/src/fraud.rs` and
-  `fraud/private.rs` (now `attestation_smoke fraud`/`private-step`),
-  the `[programs.attestation]` of `spel.toml` and the `ATTESTATION`
-  parts of `program/Makefile`; zxmr-core's `tests/node` stays (zxmr-core's
-  regtest uses it).
-* **Behaviour:** config hashes change (`"Monero attestation config v1"`), so
-  markets' `ChainSource.config_hash` and any fixtures that store one must be
-  recomputed; the attestation's image id is this repository's
-  (`489d20cd…` locally).
-* **Module calls:** `zxmr_module` drops its own `evidence`, `checkpoint`,
-  `relay` and `attestation` and calls `monero_attestation_module`'s
-  (`evidence(txid)` gives the borsh hex it decodes); add it to
-  `module/metadata.json` dependencies and `module/flake.nix` inputs (it
-  bundles `tor_module` itself); `module/e2e/logosctl.sh` installs it and
-  takes the checkpoint and relaying from it.
-* **UI:** the Relay tab and the Markets screen's header status read
-  `monero_attestation_module.attestation("")` instead of `zxmr_module`'s.
-* **CI:** zXMR's `test`/`clippy`/`msrv` feature flags
-  (`zxmr-monero/randomx`, `zxmr-monero/sim`) go; the RandomX and light-client
-  tests run here; the `logosctl` job builds or downloads this module's
-  `.lgx`; the `no-std` job builds `-p zxmr-core` only.
 
 ### What it is
 
@@ -136,6 +93,229 @@ repository since. The attestation verifies Monero's proof of work by
 fraud-proof disputes (`PowMode::FraudProof`); a devnet can skip it
 (`PowMode::Unchecked`): see
 [How headers are verified](#how-headers-are-verified-optimistically-with-fraud-proofs).
+
+## How headers are verified: optimistically, with fraud proofs
+
+This is how the attestation works: the program on LEZ checks everything
+about a header except its proof of work, and the proof of work is verified
+optimistically, the way an optimistic rollup verifies its state. The full
+design, its attacks and its economics are in
+[docs/fraud-proofs.md](docs/fraud-proofs.md).
+
+On every header, as it arrives, the program checks:
+
+* the links between blocks;
+* median timestamps;
+* the difficulty rule and cumulative work;
+* transaction roots.
+
+The header's RandomX hash is claimed by a relayer on a stake. The claim
+stays pending through a challenge window and becomes final if nobody
+disputes it. Anyone who recomputes the hash and finds it wrong challenges
+it on a bond; the dispute narrows the computation down to one RandomX step,
+which the program checks itself, and the loser forfeits its stake or bond.
+Neither side runs RandomX on LEZ: they run it off-chain, as any Monero node
+does.
+
+A devnet can run the program `Unchecked` (a devnet mode that skips the
+proof of work); a consumer reads `pow` from the config and treats an
+`Unchecked` attestation as a devnet's.
+
+### Why optimistically
+
+RandomX is verified directly with the reference library (the light
+client's `randomx` feature, tested on mainnet blocks), but that check
+cannot run where it would be needed:
+
+* **Not in a LEZ program.** A light-mode RandomX check needs a 256 MiB
+  cache built from a seed that changes every 2048 blocks. Then it runs
+  about 16,000 cache-derived reads and about 4 million instructions of a
+  random program, with floating point that the zkVM can only emulate.
+  That comes to roughly a billion cycles or more per header (an
+  estimate), 100 to 1,000 times the 10M cap. No program can hold the
+  cache between messages.
+* **Not in LEZ itself.** LEZ sequencers will not verify Monero headers.
+
+Checking only the one step two parties disagree on fits easily: every
+dispute message measured is under 2.2M cycles and 23 KB
+([docs/fraud-proofs.md](docs/fraud-proofs.md#disputes-measured-in-process)).
+
+### Claims, the challenge window and disputes
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: ClaimHeaders (on a stake, all checks but PoW)
+    Pending --> Final: challenge window passes undisputed
+    Pending --> Disputed: Challenge (bond)
+    Disputed --> Pending: claimant wins, takes the challenger's bond; window resumes
+    Disputed --> Rejected: challenger wins, takes part of the claimant's stake
+    Rejected --> [*]: header and its descendants dropped
+    Final --> [*]: usable as evidence by consumers
+```
+
+**The step machine.** RandomX in light mode is written as a
+deterministic step machine with software floats, in two parts. The cache
+part builds the 256 MiB cache from the seed. It runs once per seed epoch
+and is claimed and disputed on its own. The hash part hashes the header
+from that cache. One step is one bounded piece of work: an Argon2d block,
+a program generation, or one VM instruction. A state is a root over the
+small state (registers, counters, the current program) and Merkle trees of
+the cache and the scratchpad. The attestation can compute the starting
+state itself from the cache claim and the header. A submitter claims the
+RandomX hash and the number of steps, and the attestation checks at
+submission that the hash meets the header's difficulty. A dispute is over
+whether running the machine from the start really ends there.
+
+**The dispute.** A hash takes about 4.2 million steps and a cache about
+790,000. Each move of the claimant posts the state roots that split the
+disputed range into `k` parts (the split, a config value), and the
+challenger names the first part it disagrees with: 6 rounds over a hash
+at a split of 16, 22 at a split of 2. Each move has a response deadline,
+and whoever misses one loses.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Relayer (claimant)
+    participant A as Attestation program (LEZ)
+    participant C as Watcher (challenger)
+    participant B as Consumer (e.g. zXMR)
+    S->>A: ClaimHeaders(header, final state root), on its stake
+    Note over A: Checks links, difficulty, tx root and that<br/>the claimed hash meets the difficulty.<br/>Header pending.
+    C->>C: Recompute RandomX off-chain: hash differs
+    C->>A: Challenge(header, bond)
+    Note over A: Header disputed. Agreed: start state (step 0).<br/>Disputed: claimed final state (step N).
+    loop 6 rounds at a split of 16, each with a deadline
+        S->>A: State roots splitting the disputed range
+        C->>A: The first part it disagrees with
+        Note over A: Keeps that part
+    end
+    Note over A: Narrowed to step i: both agree on state i,<br/>disagree on state i+1
+    S->>A: State i's touched registers and memory, with Merkle proofs
+    Note over A: Runs one step from state i and<br/>compares with the claimant's state i+1
+    alt claimant's state i+1 is wrong
+        A->>C: Its bond back and part of the stake
+        Note over A: Header and its descendants rejected
+    else claimant's state i+1 is right
+        A->>S: Challenger's bond
+        Note over A: Header back to pending, its window resumed
+    end
+    B->>A: Expect: reads only final headers
+```
+
+### What a consumer sees
+
+A consumer does not change for it. It names the attestation like any other
+(a zXMR curator, when opening a market), and the attestation shows it only
+final headers: its tip is the heaviest chain of final headers. A dispute
+holds the tip back, and a tip that lags shows in the stall history the
+attestation keeps, which a consumer's deadlines read (zXMR pauses them).
+A fake branch falls with its first header: one successful challenge
+rejects every header built on it.
+
+### What it relies on
+
+The trust model is the design. A forged header is rejected, and its
+relayer's stake slashed, as long as:
+
+* **one honest watcher is online** while the header is pending, able to
+  recompute RandomX (any Monero node can);
+* **that watcher is funded** for a challenger's bond;
+* **LEZ does not censor the watcher's messages for a whole response
+  window**, so each of its moves lands before its deadline.
+
+Nobody else is trusted, and anyone can relay or challenge. Every party
+whose funds rest on the attestation can be that watcher by running
+`monero_attestation_module` with `autoWatch`: it checks every pending claim
+against RandomX and its node and flags a forged one (`suspicious_headers`,
+`fraud_detected`). It never challenges on its own: a **person** starts a
+challenge (`challenge`, from an app such as zXMR's Relay page), and the
+module then plays every round of the dispute to the end, across restarts.
+A round's deadline that passes while the module is stopped forfeits the
+challenger's bond: starting a challenge is agreeing to keep the module
+running until it ends ([The module's calls](#the-modules-calls),
+[docs/fraud-proofs.md](docs/fraud-proofs.md#watching-and-disputes-in-the-module)).
+
+### Costs
+
+* **Relaying.** About 13.8M per header at the floor fee (claim 6.5M,
+  finalize 7.3M), 5.5M in batches of 8 ([Relaying costs](#relaying-costs)).
+  Most of it moves the difficulty window, about 12 KB a header, so that
+  difficulty and every claim's target are checked without trusting anyone;
+  so every header is relayed, whether a consumer needs it or not.
+* **Latency.** A read waits for the challenge window of the last header it
+  needs: with a window of a few hours, a deposit waits that much past its
+  confirmations.
+* **Griefing.** A challenger that disputes an honest header loses its bond,
+  and while the dispute runs the header is held back: at a split of 16,
+  up to 6 rounds of two response windows, about 12 hours with hour-long
+  windows.
+  Shorter windows cut that, if a censored watcher can still land a move in
+  one.
+* **Spam.** Every forged header costs its relayer a stake; a watcher holds
+  enough to challenge each forgery pending at once when bonds are sized
+  against both ([the sizing](docs/fraud-proofs.md#economics)).
+* **Cache sharing.** The cache depends only on the seed, which changes
+  every 2048 blocks. Its root is claimed once per seed and disputed
+  separately, and each header's computation starts from it; a header
+  becomes final once its seed's cache claim is final.
+
+### What it is built from
+
+* RandomX written as a step machine (`monero-randomx`, feature
+  `fraud-proof`), with floating-point results identical to Monero's;
+* Merkle commitments over its state, and the one-step check in the
+  attestation guest;
+* the dispute state machine and the relayers' stakes in the program;
+* the relayer and the watcher in `monero_attestation_module`.
+
+It is the same kind of machine as Optimism's and Arbitrum's fault proofs,
+applied to one function.
+
+### Possible optimisations
+
+A dispute is already paid by its loser: the relayer's stake repays a
+winning challenger's fees, and the challenger's bond repays a wrongly
+challenged relayer (see [the sizing](docs/fraud-proofs.md)). So a rational
+relayer never forges, and in equilibrium disputes do not happen. What
+costs in practice is the capital locked in stakes and bonds, the delay a
+dispute adds, and keeping someone watching. These would cut those costs.
+None is built or measured yet.
+
+* **A larger split.** At a split of 16 a dispute over one hash (4.24M
+  steps) takes 6 rounds. At 256 it takes 3, with 255 roots (about 8 KB)
+  per move, well under a transaction's storage limit (1M bytes on the
+  public LEZ testnet). Half the rounds halves a dispute's delay, and so a
+  griefer's hold on an honest header. It also shortens the stretch over
+  which fees can spike, which may allow smaller stakes and bonds. Measure
+  64 and 256 before changing the default.
+* **The one-step proved privately on both sides.** A claimant that proves
+  the one-step locally defends for about 16M instead of 26M. Bonds can be
+  sized on that once the two-phase form stops a griefer from making the
+  proof stale ([docs/gas.md](docs/gas.md)).
+* **Watchers with a reason to watch.** If nobody ever cheats, watching
+  earns nothing, so watchers may drop out, and then cheating pays (the
+  verifier's dilemma). Here the parties whose funds rest on the
+  attestation already run its module: a consumer's users, operators and
+  curators. The module detects a forged header for each of them, and any
+  of them can challenge from the app, so no paid watcher is needed. The
+  challenger's share of the slashed stake is the reward on top. Challenges
+  are started by a person, never automatically.
+* **A one-round dispute.** If a claimant committed to its whole trace and
+  published the intermediate roots on request (about 136 MB a header, for
+  example on Logos Storage), a challenger could find the first wrong step
+  locally and name it in one move, with bisection as the fallback when
+  the roots are withheld. It saves rounds at the cost of storage and
+  complexity.
+* **A validity proof of the whole hash** would remove disputes, but
+  RandomX in a zkVM costs billions of cycles. Prior work:
+  [chainjump/randomx-sp1](https://github.com/chainjump/randomx-sp1) proves
+  one light-mode RandomX hash in SP1, verified on Ethereum, at about 6.5G
+  cycles for one block including building the 256 MiB cache (its own
+  figures, not checked here). It proves the hash only, not that the block
+  is on Monero's chain. At a block every two minutes that is far too
+  costly for every header, but it may suit a proof on demand, in place of
+  a dispute's rounds. Not measured here.
 
 ## What's here
 
@@ -333,9 +513,22 @@ From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob
      live state; a public message then uses the fact and reads the
      attestation as now, landing in seconds. It also covers the consumer's
      own records and deadline reads.
-* **Image ids are declared, not checked.** LEZ gives a program no way to
-  check another's image id and immutability; a consumer records the
-  attestation's image id as its deployer declared it.
+* **A program cannot check the attestation's image id yet; people can.**
+  A consumer records the attestation's image id as its deployer declared
+  it (zXMR: the curator, when opening a market). The consumer's curator
+  checks it off-chain before opening: rebuild the guest at the release tag
+  and compare its image id with the deployed program's header, which must
+  also be immutable. Anyone can re-check it at any time: the header (image
+  id and immutable flag) is the program loader's actor state on the
+  program's account, readable through the node's account read. What LEZ
+  v0.4.1 lacks is the on-chain check: its program loader has
+  `AssertMutable`, a message any program can send to fail unless a header
+  is mutable, but no counterpart such as `AssertHeader { image_id,
+  immutable: true }` that fails unless the header has that image id and is
+  immutable. With it, a consumer would send it in the market-opening
+  transaction (loader messages run only in public execution, and opening a
+  market is public). The fix is that one-message addition to LEZ's program
+  loader, not a node API change.
 
 ## Relaying costs
 
@@ -473,6 +666,53 @@ does not decode under the v0.2 guest, and the image id changed.
 * `Error` stays one enum, in `monero-evidence`, so the guest's exit codes
   (`1 +` the error's index) are unchanged.
 
+### zXMR migration checklist (done)
+
+* **Dependencies** (pin this repository by `rev` or the `v0.1.0` tag):
+  * root `Cargo.toml`: drop `crates/zxmr-monero` and `crates/zxmr-randomx`
+    from `members`; `zxmr-monero = { path = ... }` becomes
+    `monero-lightclient = { git = ".../logos-monero-attestation", tag = "v0.1.0", default-features = false }`.
+  * `crates/zxmr-core`: `zxmr-monero` → `monero-lightclient` (features `std`,
+    `sim` keep their names; `zxmr-monero/std` → `monero-lightclient/std`).
+  * `program/`: delete `attestation_types`; `zxmr_program_types` depends on
+    `monero-attestation-types` (and `monero-lightclient`);
+    `zxmr_program_core`, `examples`, `smoke`, `cycles/*` switch likewise;
+    `zxmr-randomx` → `monero-randomx` (feature `fraud-proof`).
+  * `program/methods/guest`: drop the `attestation` bin (deploy this
+    repository's guest instead) or keep building it from
+    `monero-attestation-types`; the `[patch.crates-io]` block stays for
+    the zxmr guest; `program/vendor/monero-ed25519` stays while zXMR's
+    guest needs it.
+  * `module/rust-lib`: `zxmr-monero` → `monero-lightclient` by git.
+* **Imports:** `zxmr_monero::` → `monero_lightclient::` everywhere (same
+  module paths, `sim` included); `zxmr_randomx::` → `monero_randomx::`;
+  `zxmr_attestation_types` → `monero_attestation_types`;
+  `zxmr_program_core::devnet` can become a re-export of
+  `monero_attestation_types::devnet` (feature `devnet`).
+* **Deletions in zXMR:** `crates/zxmr-monero`, `crates/zxmr-randomx`,
+  `program/attestation_types`, `program/attestation-idl.json`,
+  `docs/fraud-proofs.md` (link here), `smoke/src/fraud.rs` and
+  `fraud/private.rs` (now `attestation_smoke fraud`/`private-step`),
+  the `[programs.attestation]` of `spel.toml` and the `ATTESTATION`
+  parts of `program/Makefile`; zxmr-core's `tests/node` stays (zxmr-core's
+  regtest uses it).
+* **Behaviour:** config hashes change (`"Monero attestation config v1"`), so
+  markets' `ChainSource.config_hash` and any fixtures that store one must be
+  recomputed; the attestation's image id is this repository's
+  (`489d20cd…` locally).
+* **Module calls:** `zxmr_module` drops its own `evidence`, `checkpoint`,
+  `relay` and `attestation` and calls `monero_attestation_module`'s
+  (`evidence(txid)` gives the borsh hex it decodes); add it to
+  `module/metadata.json` dependencies and `module/flake.nix` inputs (it
+  bundles `tor_module` itself); `module/e2e/logosctl.sh` installs it and
+  takes the checkpoint and relaying from it.
+* **UI:** the Relay tab and the Markets screen's header status read
+  `monero_attestation_module.attestation("")` instead of `zxmr_module`'s.
+* **CI:** zXMR's `test`/`clippy`/`msrv` feature flags
+  (`zxmr-monero/randomx`, `zxmr-monero/sim`) go; the RandomX and light-client
+  tests run here; the `logosctl` job builds or downloads this module's
+  `.lgx`; the `no-std` job builds `-p zxmr-core` only.
+
 ## Consumers
 
 Programs and apps that read Monero through this attestation. When the read
@@ -480,346 +720,69 @@ API changes, these have to follow. Add yours here.
 
 | Consumer | What it checks | Status |
 |---|---|---|
-| [zXMR](https://github.com/marclawclaw/zxmr): bonded-vault Monero bridge | deposits paid to a vault's reserve (payment proofs), redemptions and handovers paid (justifications), reserve spends (key images), the stall history for its deadlines | prototype, on LEZ v0.4.1; depends on v0.1.0 (crates by tag, `monero_attestation_module` by flake input, this guest deployed) since zxmr 7e20fe7; v0.2.0 pending ([Moving from v0.1 to v0.2](#moving-from-v01-to-v02)) |
+| [zXMR](https://github.com/marclawclaw/zxmr): bonded-vault Monero bridge | deposits paid to a vault's reserve (payment proofs), redemptions and handovers paid (justifications), reserve spends (key images), the stall history for its deadlines | prototype, on LEZ v0.4.1; depends on v0.3.0 (crates by tag, `monero_attestation_module` by flake input, this guest deployed by its e2e run) since zxmr e4ccec0, on `Expect`; its Relay page shows disputes. Pending: `ExpectAtLeast` or two phases for its private `ProveDeposit`, and its half of the relayer links ([Moving from v0.1 to v0.2](#moving-from-v01-to-v02)) |
 | [logos-xmr-fundraise](https://github.com/marclawclaw/logos-xmr-fundraise): a LEZ token sale for XMR | contributions paid to the sale address within a window of Monero heights (payment proofs), the seller's early spends (key images), the stall history for its registration deadline | prototype on LEZ v0.4.1, on v0.1.0's crates; guest built, not deployed |
 
-The section below is copied from zXMR's README.
+## A potential alternative: a Monero header zone
 
-## How headers are verified: optimistically, with fraud proofs
+Not the current implementation, and not being built: a design kept on
+record because its trade-off could change.
 
-Everything a consumer knows about Monero comes from the attestation. On
-every header, as it arrives, the program checks:
-
-* the links between blocks;
-* median timestamps;
-* the difficulty rule and cumulative work;
-* transaction roots.
-
-Monero's proof of work, the header's RandomX hash, is verified
-optimistically, as an optimistic rollup verifies its state. A header is
-claimed on a bond and stays pending through a challenge window; undisputed,
-it becomes final. Anyone who recomputes the hash and finds it wrong
-challenges it; the dispute narrows the computation to one RandomX step,
-which the program checks, and the loser forfeits its bond. Safety rests on
-one honest watcher, funded for a bond, whose messages LEZ does not censor
-for a whole response window ([path 2](#path-2-optimistic-headers-with-fraud-proofs-the-design)).
-A devnet can run the program in `Unchecked` mode, which skips the proof of
-work; a consumer reads `pow` and treats an `Unchecked` attestation as a
-devnet's.
-
-Why optimistically: RandomX is verified directly with the reference library
-(the light client's `randomx` feature, tested on mainnet blocks), but that
-check cannot run where it would be needed:
-
-* **Not in a LEZ program.** A light-mode RandomX check needs a 256 MiB
-  cache built from a seed that changes every 2048 blocks. Then it runs
-  about 16,000 cache-derived reads and about 4 million instructions of a
-  random program, with floating point that the zkVM can only emulate.
-  That comes to roughly a billion cycles or more per header (my
-  estimate), 100 to 1,000 times the 10M cap. No program can hold the
-  cache between messages.
-* **Not in LEZ itself.** LEZ sequencers will not verify Monero headers.
-
-So the design is path 2 below. Path 1, a Monero header zone, is the
-alternative considered: it is blocked on LEZ, and it can later combine with
-path 2. Either is a different attestation program, which a consumer names
-(a zXMR curator, when opening a market), and neither changes the consumer.
-
-### Path 1: a Monero header zone (alternative)
-
-**Blocked** until cross-zone messaging is back in LEZ: it was removed in
-[logos-execution-zone#1147](https://github.com/logos-blockchain/logos-execution-zone/pull/1147)
-("needs further research while introduces security holes"), and is being
-redesigned.
-
-A custom zone on the Logos blockchain runs sequencers that verify Monero
-headers natively, RandomX included, and sends the headers it accepts to
-LEZ by cross-zone messaging.
-
-**What a zone gives.** On the Logos blockchain a zone is a channel: anyone
-can create one, and its sequencers' keys decide what is written to it.
-The base layer orders and stores the zone's blocks. It does not interpret
-them, and it requires no validity proof. So RandomX does not come back as
-a proof problem: the zone's nodes check it on an ordinary CPU.
-
-Sources: `logos-blockchain` (`core/src/mantle/ops/channel/`,
+**What it would be.** A zone on the Logos blockchain whose sequencers
+follow Monero and check headers natively, RandomX included, on an ordinary
+CPU (a zone is a channel: its sequencers' keys decide what is written, and
+the base layer orders and stores its blocks without interpreting them).
+The zone would send each header it accepts to LEZ by cross-zone messaging,
+to an attestation program that takes headers only from that zone (named at
+`Initialize`, covered by the config hash) and keeps checking links,
+difficulty, transaction roots and the stall history. Sources:
+`logos-blockchain` (`core/src/mantle/ops/channel/`,
 `core/src/mantle/channel.rs`) and `logos-docs`
 (`docs/blockchain/concepts/about-zones.md`).
 
-**Cross-zone messaging.** Zone A sends a message to zone B, and B's
-sequencer applies it in B's VM, where a program receives it as coming
-from A. Nothing is verified on the way: the receiving program trusts the
-sequencers of both zones, as anything in a zone already trusts that
-zone's sequencers.
+**Why it is not the current implementation.**
 
-Here, the Monero zone sends each accepted header to LEZ. An attestation
-program on LEZ accepts headers only from messages that come from that
-zone. It is named at its `Initialize` and covered by its config hash.
-The program keeps checking links, difficulty and transaction roots, and
-keeps the stall history.
+* **It needs cross-zone messaging into LEZ**, which LEZ shipped in v0.3.2
+  and removed before v0.4.0
+  ([logos-execution-zone#1147](https://github.com/logos-blockchain/logos-execution-zone/pull/1147),
+  `logos-execution-zone` 3266687be, 2026-11-24); it is being redesigned.
+  Fraud proofs need nothing from Logos.
+* **It trusts the zone's sequencers** in place of one honest watcher. If
+  they sent a forged header, anyone with a Monero node would see it, but
+  nothing on LEZ could prove it without RandomX or a fraud-proof dispute,
+  so a market's `exposure_cap` would have to stay below the cost of
+  corrupting the zone. Sequencing shared by independent operators, or a
+  threshold of their signatures per header, would raise that cost.
 
-LEZ shipped this messaging between LEZ zones in v0.3.2, then removed it
-before v0.4.0 (`logos-execution-zone` 3266687be, 2026-11-24). It is being
-redesigned, so the Monero zone has to wait for it.
+**What would make it worth revisiting.**
 
-```mermaid
-flowchart LR
-    M[Monero network] -->|blocks| Z
-    subgraph Z [Monero header zone]
-        V[Sequencers check RandomX,<br/>links and difficulty natively]
-    end
-    Z -->|zone blocks| LB[(Logos blockchain:<br/>orders, stores,<br/>does not interpret)]
-    Z -->|cross-zone message:<br/>accepted header| S
-    subgraph LEZ
-        S[LEZ sequencer<br/>applies the message<br/>in LEZ's VM]
-        A[Zone attestation program<br/>takes headers only from<br/>the Monero zone; checks links,<br/>difficulty, tx roots]
-        B[zXMR bridge]
-        S --> A
-        A -->|Expect: chain state| B
-    end
-    W[Anyone with a Monero node] -.->|can recheck,<br/>cannot prove a lie on LEZ| A
-```
+* **Cost.** Markets that trust the zone for RandomX can trust it for
+  difficulty too, so the program on LEZ would keep about 100 bytes a header
+  (hash, height, transaction root, cumulative work) plus links and the
+  stall history: roughly 10 to 50 times cheaper per header than the
+  fraud-proof attestation's 13.8M (an estimate). The zone could also send
+  only the headers a program needs, or a batch under one root.
+* **Latency.** No challenge window: a header is usable once LEZ applies
+  the zone's message.
+* **Cross-zone messaging returning to LEZ.** The same trust is possible
+  today without it: a committee (the people who would run the zone) signs
+  headers or batch roots with a threshold of keys, anyone submits the
+  signed batch, and a LEZ program checks the signatures, a few million
+  cycles per batch.
 
-**Trust.** Markets on this attestation trust the Monero zone's sequencers,
-on top of LEZ's, which LEZ users trust already. If the zone's sequencers
-send a fake header, every market on that attestation mints against it.
-Anyone running a Monero node can see the lie, but nothing on LEZ can
-prove it: that needs RandomX again, or a dispute as in path 2.
+The two also combine: the zone can be a relayer of the fraud-proof
+attestation, so its headers land fast in the usual case and stay
+disputable.
 
-How much that trust is worth depends on how the zone is run. Several
-operators, ideally independent of the curators, could share sequencing
-through the blockchain's planned decentralized sequencing, or by having
-each header signed by a threshold of them before the zone accepts it.
-Until then a market's `exposure_cap` is its main defence, kept below what
-it would take to corrupt the zone. A zone that stops sending only stalls
-the attestation, and the stall history already pauses deadlines for that.
-
-**What it needs.**
-* Cross-zone messaging from any zone to LEZ, from Logos' redesign.
-* The zone itself: a node that follows Monero, checks headers with the
-  `randomx` feature, and sends them on.
-* An attestation program on LEZ that takes headers from the zone's
-  messages in place of checking proof of work. It reuses the light
-  client.
-* Saying plainly, in this README and zXMR's `docs/curated-markets.md`, that a
-  market on it trusts the zone's sequencers.
-
-It is fast: a header is usable as soon as LEZ applies the zone's message.
-
-### Path 2: optimistic headers with fraud proofs (the design)
-
-This is the design. The design, its attacks and its stages are in
-[docs/fraud-proofs.md](docs/fraud-proofs.md).
-
-The attestation program stays on LEZ and stays permissionless, but it
-stops checking proof of work itself. It accepts a header on a bond and
-treats it as **pending**. If nobody disputes the header within a challenge
-window, it becomes **final**. A dispute narrows the header's RandomX
-computation down to one step, and the program checks only that step.
-Neither side has to run RandomX on LEZ: they run it off-chain, the way
-any Monero node already does.
-
-```mermaid
-stateDiagram-v2
-    [*] --> Pending: Submit (bond, all checks but PoW)
-    Pending --> Final: challenge window passes undisputed
-    Pending --> Disputed: Challenge (bond)
-    Disputed --> Pending: submitter wins, takes the challenger's bond; window resumes
-    Disputed --> Rejected: challenger wins, takes the submitter's bond
-    Rejected --> [*]: header and its descendants dropped
-    Final --> [*]: usable as evidence by markets
-```
-
-**What the step machine is.** RandomX in light mode is written as a
-deterministic step machine with software floats, in two parts. The cache
-part builds the 256 MiB cache from the seed. It runs once per seed epoch
-and is claimed and disputed on its own. The hash part hashes the header
-from that cache. One step is one bounded piece of work: an Argon2d block,
-a program generation, or one VM instruction. A state is a root over the
-small state (registers, counters, the current program) and Merkle trees of
-the cache and the scratchpad. The attestation can compute the starting
-state itself from the cache claim and the header. A submitter claims the
-RandomX hash and the number of steps, and the attestation checks at
-submission that the hash meets the header's difficulty. A dispute is over
-whether running the machine from the start really ends there.
-
-**The dispute.** A hash takes about 4.2 million steps and a cache about
-790,000 (estimates), so bisection takes about 20 to 23 rounds. Each move
-has a response deadline, and whoever misses one loses.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant S as Relay (submitter)
-    participant A as Attestation program (LEZ)
-    participant C as Watcher (challenger)
-    participant B as zXMR bridge
-    S->>A: Submit(header, final state root, bond)
-    Note over A: Checks links, difficulty, tx root and that<br/>the claimed hash meets the difficulty.<br/>Header pending.
-    C->>C: Recompute RandomX off-chain: hash differs
-    C->>A: Challenge(header, bond)
-    Note over A: Header disputed. Agreed: start state (step 0).<br/>Disputed: claimed final state (step N).
-    loop about 23 rounds, each with a deadline
-        S->>A: State root at the midpoint step m
-        C->>A: Agree or disagree with it
-        Note over A: Keeps the half where they disagree
-    end
-    Note over A: Narrowed to step i: both agree on state i,<br/>disagree on state i+1
-    S->>A: State i's touched registers and memory, with Merkle proofs
-    Note over A: Runs one step from state i and<br/>compares with the submitter's state i+1
-    alt submitter's state i+1 is wrong
-        A->>C: Submitter's bond
-        Note over A: Header and its descendants rejected
-    else submitter's state i+1 is right
-        A->>S: Challenger's bond
-        Note over A: Header back to pending, its window resumed
-    end
-    B->>A: Expect: reads only final headers
-```
-
-**How the bridge sees it.** The bridge does not change. A market names
-this attestation like any other, and the attestation shows markets only
-final headers: its tip is the heaviest chain of final headers. A dispute
-holds the tip back, and a tip that lags pauses the market's deadlines
-like any other stall, through the stall history the attestation already
-keeps. A fake branch falls with its first header: one successful
-challenge rejects every header built on it.
-
-**Trust.** At least one honest watcher must be online, able to recompute
-RandomX (any Monero node can), funded for a challenger's bond, and able
-to get its moves into LEZ before each deadline. So it also relies on LEZ
-not censoring the watcher for a whole response window. Nobody else is
-trusted, and anyone can submit or challenge.
-
-**Costs and limits.**
-
-* **Latency.** A deposit waits for its Monero confirmations and then for
-  the challenge window of the last header it needs. A window of a few
-  hours adds that much to each deposit.
-* **Griefing.** Disputing an honest header costs the challenger its bond,
-  but it holds that header back for the whole dispute: about 23 rounds
-  times two response windows, or about two days with hour-long windows.
-  Splitting each range into more than two parts per move cuts the rounds,
-  at the cost of bigger messages. Shorter windows cut it further but give a
-  censored watcher less time.
-* **Spam.** Every fake header costs its submitter a bond, but a watcher
-  must hold enough to challenge each fake at once. Bonds have to be sized
-  against both.
-* **Cache sharing.** The cache depends only on the seed, which changes
-  every 2048 blocks. Its root is claimed once per seed and disputed
-  separately, and each header's computation starts from it. A header
-  becomes final only once its seed's cache claim is final.
-* **Work to build it.** This path needs:
-  * RandomX written as a step machine, with floating-point results
-    identical to Monero's;
-  * Merkle commitments over its state, and the one-step check in the
-    attestation guest;
-  * the dispute state machine;
-  * a watcher that runs next to a Monero node.
-
-  It is the same kind of machine as Optimism's and Arbitrum's fault
-  proofs, applied to one function.
-
-#### Possible optimisations
-
-A dispute is already paid by its loser: the relayer's stake repays a
-winning challenger's fees, and the challenger's bond repays a wrongly
-challenged relayer (see [the sizing](docs/fraud-proofs.md)). So a rational
-relayer never forges, and in equilibrium disputes do not happen. What
-costs in practice is the capital locked in stakes and bonds, the delay a
-dispute adds, and keeping someone watching. These would cut those costs.
-None is built or measured yet.
-
-* **A larger split.** At a split of 16 a dispute over one hash (4.24M
-  steps) takes 6 rounds. At 256 it takes 3, with 255 roots (about 8 KB)
-  per move, well under a transaction's storage limit (1M bytes on the
-  public LEZ testnet). Half the rounds halves a dispute's delay, and so a
-  griefer's hold on an honest header. It also shortens the stretch over
-  which fees can spike, which may allow smaller stakes and bonds. Measure
-  64 and 256 before changing the default.
-* **The one-step proved privately on both sides.** A claimant that proves
-  the one-step locally defends for about 16M instead of 26M. Bonds can be
-  sized on that once the two-phase form stops a griefer from making the
-  proof stale ([docs/gas.md](docs/gas.md)).
-* **Watchers with a reason to watch.** If nobody ever cheats, watching
-  earns nothing, so watchers may drop out, and then cheating pays (the
-  verifier's dilemma). Here the parties whose funds rest on the
-  attestation already run its module: a consumer's users, operators and
-  curators. The module detects a forged header for each of them, and any
-  of them can challenge from the app, so no paid watcher is needed. The
-  challenger's share of the slashed stake is the reward on top. Challenges
-  are started by a person, never automatically.
-* **A one-round dispute.** If a claimant committed to its whole trace and
-  published the intermediate roots on request (about 136 MB a header, for
-  example on Logos Storage), a challenger could find the first wrong step
-  locally and name it in one move, with bisection as the fallback when
-  the roots are withheld. It saves rounds at the cost of storage and
-  complexity.
-* **A validity proof of the whole hash** would remove disputes, but
-  RandomX in a zkVM costs billions of cycles. Prior work:
-  [chainjump/randomx-sp1](https://github.com/chainjump/randomx-sp1) proves
-  one light-mode RandomX hash in SP1, verified on Ethereum, at about 6.5G
-  cycles for one block including building the 256 MiB cache (its own
-  figures, not checked here). It proves the hash only, not that the block
-  is on Monero's chain. At a block every two minutes that is far too
-  costly for every header, but it may suit a proof on demand, in place of
-  a dispute's rounds. Not measured here.
-
-### Comparing the paths
-
-| | Path 1: header zone | Path 2: fraud proofs |
+| | Fraud proofs (the attestation) | A Monero header zone (alternative) |
 |---|---|---|
-| Who must be honest | The Monero zone's sequencers (and LEZ's, as always) | One online watcher with a bond (and LEZ's sequencers not censoring it) |
-| A lie | Visible to anyone, punishable by nobody | Disproved on LEZ, liar loses its bond |
-| Delay a header adds | Delivery from the zone | Its challenge window, longer if disputed |
-| Who can relay | The zone's sequencers | Anyone, on a bond |
-| Needs from Logos | Cross-zone messaging into LEZ (removed, being redesigned): **blocked** | Nothing |
-| Size of the work | Zone node, zone attestation program | RandomX step machine, one-step check, disputes, watcher |
-| Main defence of a market | `exposure_cap` below the cost of corrupting the zone | Watchers and LEZ's censorship resistance |
-
-The two paths combine: the zone can be the submitter in path 2, so its
-headers are fast in the usual case and still disputable.
-
-
-## Cost on LEZ: path 1 is likely much cheaper
-
-Estimates, not measurements. Path 2's numbers are measured at the floor fee
-([docs/fraud-proofs.md](docs/fraud-proofs.md)).
-
-* **Path 2 costs about 13.8M per header** (claim 6.5M, finalize 7.3M), or
-  about 9.9G a day; 5.5M (3.9G a day) in batches of 8
-  ([Relaying costs](#relaying-costs)); it was 18.3M at v0.1. Most of it
-  is moving the difficulty window, about 12 KB per header, so the program
-  can check difficulty and each header's proof of work without trusting
-  anyone. Every header has to be relayed, whether
-  anything needs it or not.
-* **Path 1 can skip most of that.** Markets on a zone attestation already
-  trust the zone's sequencers to check RandomX, so they can trust them for
-  difficulty too. Then the program on LEZ needs only each header's hash,
-  height, transaction root and cumulative work: about 100 bytes per header,
-  plus links and stall history. That's roughly 10 to 50 times cheaper per
-  header. The zone could also send headers only when a program needs one,
-  or a batch committed under one root, so LEZ pays only for headers that are
-  used. Path 2 can't do that, because its difficulty check needs every
-  header.
-* **Path 1 is also faster:** there's no challenge window. A header is usable
-  once LEZ applies the zone's message, rather than about 6 hours later.
-* **What path 1 costs instead:**
-  * running the zone's sequencers, which is off-chain CPU;
-  * the zone's own blocks on the Logos blockchain;
-  * trust: a lie by the zone is visible to anyone but punishable by nobody,
-    so a market's `exposure_cap` has to stay below the cost of corrupting
-    the zone.
-
-**Path 1's trust model doesn't need cross-zone messaging.** A committee of
-operators, the same people who would run the zone, can sign headers or batch
-roots with a threshold of keys. Anyone submits the signed batch, and a LEZ
-program checks the signatures. The trust is the same as a zone's.
-Cross-zone messaging only replaces the signature check with the zone's
-sequencer applying the message. Checking a threshold of signatures in the
-zkVM costs a few million cycles. Signing one root per batch spreads that
-cost over the whole batch. This could be built today, while Logos
-redesigns cross-zone messaging.
+| Who must be honest | One online watcher with a bond, and LEZ not censoring it for a response window | The zone's sequencers (and LEZ's, as always) |
+| A forged header | Disproved on LEZ, the relayer's stake slashed | Visible to anyone, punishable by nobody on LEZ |
+| Delay a header adds | Its challenge window, longer if disputed | Delivery from the zone |
+| Who can relay | Anyone, on a stake | The zone's sequencers |
+| Needs from Logos | Nothing | Cross-zone messaging into LEZ (removed, being redesigned), or a signing committee |
+| Cost per header on LEZ | 13.8M, 5.5M in batches of 8 (measured) | about 10 to 50 times less (estimate) |
+| A market's main defence | Watchers and LEZ's censorship resistance | `exposure_cap` below the cost of corrupting the zone |
 
 ## License
 

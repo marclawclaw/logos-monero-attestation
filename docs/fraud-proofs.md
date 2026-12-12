@@ -2,12 +2,15 @@
 
 The design for checking RandomX proofs of work on LEZ without running RandomX
 in a program: an attestation program that accepts headers optimistically and
-settles disputes by narrowing a RandomX run down to one step. This is path 2
-of [how headers are verified](../README.md#how-headers-are-verified-optimistically-with-fraud-proofs). Path 1, a
-Monero header zone, waits for cross-zone messaging, which was removed from LEZ
-([logos-execution-zone#1147](https://github.com/logos-blockchain/logos-execution-zone/pull/1147)).
+settles disputes by narrowing a RandomX run down to one step. This is how
+the attestation verifies Monero's proof of work
+([how headers are verified](../README.md#how-headers-are-verified-optimistically-with-fraud-proofs)).
+A Monero header zone is a potential alternative, not being built
+([README](../README.md#a-potential-alternative-a-monero-header-zone)).
 
-Status: design. The stages at the end say what is built.
+Status: built (v0.3.0): the program's claims, disputes and stakes, and
+the module's relaying and watching. The stages at the end say what each
+release added.
 
 ## What is trusted
 
