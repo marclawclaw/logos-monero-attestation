@@ -25,6 +25,14 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.5 (2026-12-12): the guest accepts `Initialize` sent to the signer's own
+actor, which hands it to the root naming the root's seed, and the module has
+`initialize(checkpoint, pow)`. The root is a PDA with no account yet, and
+`lez_core`'s generic send cannot attach the evidence that admits it, so
+`Initialize` could only be sent by a program's own tooling (the LEZ wallet
+CLI's `program` crate, the smoke tests); now an app can, through the module.
+The old form (to the root, with that evidence) still works. The guest
+changes: **a new image id, a redeploy.**
 v0.3.4 (2026-12-12): the module reads what an attestation holds at each
 height, `headers(program, from, to)`: the main chain's block there if
 final, and the pending header claims there with their relayer and
@@ -663,6 +671,20 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.4 to v0.3.5
+
+* **Redeploy:** the guest has one arm more (an `Initialize` that is not
+  at the root is handed on to it), so its image id changes: see the
+  reproducible id below. A deployed v0.3.1 to v0.3.4 attestation keeps
+  working with the crates and the module, but its `Initialize` is
+  still the root's form: it cannot be sent through `lez_core`.
+* **Dependencies:** `tag = "v0.3.5"` for all three, or keep the crates at
+  v0.3.1 to v0.3.4; a Basecamp app pins the module at v0.3.5.
+* **New call,** `initialize(checkpoint, pow)`: starts the configured
+  attestation from `checkpoint` (borsh, hex, as `checkpoint(top, depth)`
+  gives it; empty: the node's last block with a fork bound of 100) and
+  `pow` (`unchecked`, or a `PowMode` as JSON), as the configured account.
 
 ## Moving from v0.3.3 to v0.3.4
 

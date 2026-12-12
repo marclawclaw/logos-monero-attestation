@@ -1,6 +1,6 @@
 [package]
 name = "monero_attestation_module"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 description = "Logos core module for Monero on LEZ: relays headers to a state attestation program, reads it, and builds the inclusion evidence of Monero transactions."
 license = "MIT OR Apache-2.0"
