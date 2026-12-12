@@ -634,6 +634,44 @@ trusted, and anyone can submit or challenge.
   It is the same kind of machine as Optimism's and Arbitrum's fault
   proofs, applied to one function.
 
+#### Possible optimisations
+
+A dispute is already paid by its loser: the relayer's stake repays a
+winning challenger's fees, and the challenger's bond repays a wrongly
+challenged relayer (see [the sizing](docs/fraud-proofs.md)). So a rational
+relayer never forges, and in equilibrium disputes do not happen. What
+costs in practice is the capital locked in stakes and bonds, the delay a
+dispute adds, and keeping someone watching. These would cut those costs.
+None is built or measured yet.
+
+* **A larger split.** At a split of 16 a dispute over one hash (4.24M
+  steps) takes 6 rounds. At 256 it takes 3, with 255 roots (about 8 KB)
+  per move, well under a transaction's storage limit (1M bytes on the
+  public LEZ testnet). Half the rounds halves a dispute's delay, and so a
+  griefer's hold on an honest header. It also shortens the stretch over
+  which fees can spike, which may allow smaller stakes and bonds. Measure
+  64 and 256 before changing the default.
+* **The one-step proved privately on both sides.** A claimant that proves
+  the one-step locally defends for about 16M instead of 26M. Bonds can be
+  sized on that once the two-phase form stops a griefer from making the
+  proof stale ([docs/gas.md](docs/gas.md)).
+* **Watchers with a reason to watch.** If nobody ever cheats, watching
+  earns nothing, so watchers may drop out, and then cheating pays (the
+  verifier's dilemma). Here the parties whose funds rest on the
+  attestation already run its module: a consumer's users, operators and
+  curators. The module detects a forged header for each of them, and any
+  of them can challenge from the app, so no paid watcher is needed. The
+  challenger's share of the slashed stake is the reward on top. Challenges
+  are started by a person, never automatically.
+* **A one-round dispute.** If a claimant committed to its whole trace and
+  published the intermediate roots on request (about 136 MB a header, for
+  example on Logos Storage), a challenger could find the first wrong step
+  locally and name it in one move, with bisection as the fallback when
+  the roots are withheld. It saves rounds at the cost of storage and
+  complexity.
+* **A validity proof of the whole hash** would remove disputes, but
+  RandomX in a zkVM costs billions of cycles. It is impractical today.
+
 ### Comparing the paths
 
 | | Path 1: header zone | Path 2: fraud proofs |
