@@ -14,7 +14,7 @@
 use monero_attestation_types::loader::{check_header, HeaderMismatch, PROGRAM_LOADER};
 use serde::Serialize;
 
-use crate::{actor_state, AccountId, Config, Hash, Lez, Result};
+use crate::{state_on, AccountId, Config, Hash, Lez, Result};
 
 /// The image id of the attestation guest this module ships with: the
 /// reproducible (risc0 Docker) build of `program/methods/guest` at this
@@ -30,8 +30,9 @@ pub struct ProgramCheck {
     pub program: String,
     /// Passed: the module sends to it.
     pub ok: bool,
-    /// `ok`, `not_a_program`, `wrong_image_id`, `mutable`, or `unreadable`
-    /// (LEZ could not be read: checked again on the next call).
+    /// `ok`, `not_a_program` (the account holds no program header),
+    /// `wrong_image_id`, `mutable`, or `unreadable` (LEZ could not be read,
+    /// or gave no account at all: checked again on the next call).
     pub code: String,
     /// Why it failed, in words; empty if it passed.
     pub reason: String,
@@ -71,6 +72,37 @@ pub fn expected(config: &Config) -> Result<(Hash, &'static str)> {
     }
 }
 
+/// The loader's state on `program`'s account (empty if the account has
+/// none). An error if LEZ gave no account: lez_core answers nothing both for
+/// an account it does not hold and for any failed read (no wallet open yet,
+/// a wallet error), so nothing is never taken as "no program there".
+fn loader_state(lez: &impl Lez, program: &AccountId) -> Result<Vec<u8>> {
+    let a = lez.account(&hex::encode(program))?;
+    if a.is_null() {
+        return Err(format!(
+            "LEZ gave no account at {}: is the LEZ wallet open and synced? (checked again on the next call)",
+            hex::encode(program)
+        ));
+    }
+    Ok(state_on(&a, &PROGRAM_LOADER)?.unwrap_or_default())
+}
+
+/// The check to use for `config`: `kept` if it is of `config`'s attestation,
+/// under its settings, and settled; else a new one. An unreadable check is
+/// never kept, so one made before LEZ could answer (the wallet not open yet)
+/// is made again on the next call.
+pub fn kept_or_new(
+    kept: Option<&ProgramCheck>,
+    lez: &impl Lez,
+    program: &AccountId,
+    config: &Config,
+) -> Result<ProgramCheck> {
+    match kept.filter(|c| c.is_for(config) && c.settled()) {
+        Some(c) => Ok(c.clone()),
+        None => check(lez, program, config),
+    }
+}
+
 /// Check `program` through `lez` against `config`'s expectations.
 pub fn check(lez: &impl Lez, program: &AccountId, config: &Config) -> Result<ProgramCheck> {
     let (want, from) = expected(config)?;
@@ -85,8 +117,8 @@ pub fn check(lez: &impl Lez, program: &AccountId, config: &Config) -> Result<Pro
         immutable: None,
         allow_mutable: config.allow_mutable,
     };
-    let data = match actor_state(lez, program, &PROGRAM_LOADER) {
-        Ok(d) => d.unwrap_or_default(),
+    let data = match loader_state(lez, program) {
+        Ok(d) => d,
         Err(e) => {
             c.code = "unreadable".into();
             c.reason = format!("cannot read the program's header from LEZ yet: {e}");
@@ -176,7 +208,59 @@ mod tests {
         let c = run(OneProgram(Some(header(&other, true))), &own);
         assert!(c.ok && c.expected_from == "override", "{c:?}");
 
-        let c = run(OneProgram(None), &config);
+        // An account without the loader's header is not a program.
+        let c = run(OneProgram(Some(Vec::new())), &config);
         assert_eq!((c.ok, c.code.as_str(), c.settled()), (false, "not_a_program", true));
+        // No account at all is what lez_core answers on any failed read too
+        // (no wallet open yet): unread, not settled.
+        let c = run(OneProgram(None), &config);
+        assert_eq!((c.ok, c.code.as_str(), c.settled()), (false, "unreadable", false), "{c:?}");
+        assert!(c.reason.contains("LEZ wallet"), "{}", c.reason);
+    }
+
+    /// LEZ as lez_core answers through Basecamp: nothing until the wallet is
+    /// open, then the program's account; each read counted.
+    struct Unlocking {
+        open: std::cell::Cell<bool>,
+        reads: std::cell::Cell<u32>,
+        program: OneProgram,
+    }
+
+    impl Lez for Unlocking {
+        fn send(&self, _: Vec<String>, _: u64, _: Vec<bool>, _: Vec<u8>, _: Vec<String>) -> Result<Value> {
+            Err("no sends".into())
+        }
+        fn account(&self, id: &str) -> Result<Value> {
+            self.reads.set(self.reads.get() + 1);
+            if self.open.get() {
+                self.program.account(id)
+            } else {
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_made_before_the_wallet_is_open_is_made_again() {
+        let program = [0xa7; 32];
+        let id = [0x71; 32];
+        let config =
+            Config { attestation: hex::encode(program), expected_image_id: hex::encode(id), ..Config::default() };
+        let lez = Unlocking { open: false.into(), reads: 0.into(), program: OneProgram(Some(header(&id, true))) };
+        let first = kept_or_new(None, &lez, &program, &config).unwrap();
+        assert_eq!((first.code.as_str(), first.settled()), ("unreadable", false));
+        // Still locked: read again, still unread, never kept as an answer.
+        let again = kept_or_new(Some(&first), &lez, &program, &config).unwrap();
+        assert_eq!((again.code.as_str(), lez.reads.get()), ("unreadable", 2));
+        // The wallet opens: the next call reads the program and passes it.
+        lez.open.set(true);
+        let ok = kept_or_new(Some(&again), &lez, &program, &config).unwrap();
+        assert!(ok.ok && ok.settled(), "{ok:?}");
+        let reads = lez.reads.get();
+        // Settled: kept without reading LEZ again, until the config changes.
+        assert_eq!(kept_or_new(Some(&ok), &lez, &program, &config).unwrap(), ok);
+        assert_eq!(lez.reads.get(), reads);
+        let other = Config { expected_image_id: hex::encode([0x11; 32]), ..config.clone() };
+        assert_eq!(kept_or_new(Some(&ok), &lez, &program, &other).unwrap().code, "wrong_image_id");
     }
 }

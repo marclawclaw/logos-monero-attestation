@@ -491,7 +491,9 @@ nothing to the attestation, and says why in `program_check()` (and in
 `attestation("")`'s `programCheck`): `{ program, ok, code, reason, imageId,
 expected, expectedFrom, immutable, allowMutable }`, `code` one of `ok`,
 `not_a_program`, `wrong_image_id`, `mutable` or `unreadable` (LEZ not
-answering yet: checked again on the next call). A devnet that deploys its
+answering yet, or giving no account at the attestation, which is what
+lez_core answers while no LEZ wallet is open: checked again on the next
+call, so a check made before the wallet is unlocked passes once it is). A devnet that deploys its
 own build says so in the config, and the check reports it:
 
 ```json
