@@ -281,9 +281,18 @@ From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob
      live state; a public message then uses the fact and reads the
      attestation as now, landing in seconds. It also covers the consumer's
      own records and deadline reads.
-* **No proof of work in production.** `Unchecked` accepts any heaviest
-  chain; `FraudProof` is a prototype whose watcher is not built
-  ([module/README.md](module/README.md#not-done)).
+* **No proof of work in production.** Nothing deployable yet stops a
+  relayer from posting a made-up Monero header, and so a made-up payment.
+  On Monero a header is believable because its RandomX hash took real
+  mining to find; the attestation does not check that hash itself.
+  `Unchecked` (devnets, and zXMR's demo and end-to-end runs) accepts any
+  heaviest chain of linked headers from whoever relays it.
+  `FraudProof` fixes this: headers stay pending, anyone can challenge one,
+  and a dispute ends with one RandomX step checked on LEZ. Its on-chain
+  half is built and tested, but the watcher that spots a forged header is
+  not, so nobody would challenge one yet
+  ([module/README.md](module/README.md#not-done)). v0.3.0 adds it: the
+  module detects forged headers, and a person challenges from the app.
 * **Image ids are declared, not checked.** LEZ gives a program no way to
   check another's image id and immutability; a consumer records the
   attestation's image id as its deployer declared it.
