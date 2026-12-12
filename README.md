@@ -233,6 +233,10 @@ depend on them by path, because logos-module-builder copies only
 To write the lock in step 2, pin `rev = "C"` first, run `cargo update -p
 monero-lightclient -p monero-attestation-types`, then replace `?rev=C#C`
 with `?tag=vX.Y.Z#C` in the lock and `rev` with `tag` in the manifest.
+`program/`'s smoke runner depends on the module by path (its crates
+patched to `crates/`): while the manifest still says `rev`, run `cargo
+metadata --manifest-path program/Cargo.toml` too, so that its lock is
+current and `--locked` needs no tag.
 
 ## The module's calls
 
