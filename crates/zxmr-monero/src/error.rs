@@ -142,6 +142,9 @@ pub enum Error {
     /// a rejected claim): it can be neither challenged, won by a timeout,
     /// nor finalized.
     ClaimDroppable,
+    /// A step checked elsewhere does not step from the dispute's agreed
+    /// root: the dispute moved since, or it is another's.
+    StaleStep,
 }
 
 impl fmt::Display for Error {

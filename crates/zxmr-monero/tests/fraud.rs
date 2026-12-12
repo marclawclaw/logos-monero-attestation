@@ -10,7 +10,7 @@ use zxmr_monero::{
     chain::{seed_height, BlockStatus, ChainView, HeaderEntry, SEEDHASH_EPOCH_BLOCKS},
     fraud::{
         AccountId, CacheCommit, CacheWork, ClaimId, ClaimState, Closed, Dispute, DisputeId, FraudProofParams,
-        HeaderWork, Party, Payout, Root, Settlement, Stake, StakeStatus, StepMachine, MAX_SPLIT,
+        HeaderWork, Party, Payout, Root, Settlement, Stake, StakeStatus, StepMachine, StepVerdict, MAX_SPLIT,
     },
     merkle,
     sim::SimChain,
@@ -1077,6 +1077,85 @@ fn a_step_reads_the_programs_its_cache_claim_stores() {
     let d = net.dispute(&id);
     let out = net.att.one_step(&RELAY, &id, &run[d.lo as usize].encode(), &Toy, net.now).unwrap();
     assert_eq!(out, Settlement::pay(RELAY, CHALLENGER_BOND));
+}
+
+/// A step checked away from the attestation (on a private actor, in a
+/// privacy-preserving transaction) settles the dispute as its witness would,
+/// but only from the dispute's agreed root, on the config's machine, with
+/// the programs of the claim's own cache claim, and on the claimant's move.
+#[test]
+fn a_step_verdict_settles_as_its_witness_would() {
+    let mut net = Net::new(2);
+    let tip = net.tip().hash;
+    let h = net.header_on(&tip);
+    let key = Net::key(h.height);
+    let cache = net.true_cache(h.height);
+    let run = hash_run(&cache.1, &h);
+    let truth = roots(&run);
+    let claim = net.claim_true(&RELAY, &h, cache, None);
+    let id = net.challenge(&WATCHER, &claim);
+    loop {
+        let d = net.dispute(&id);
+        if d.hi - d.lo == 1 {
+            break;
+        }
+        let parts = d.parts(2);
+        let points = d.points(parts);
+        let roots: Vec<Root> = points[1..parts as usize].iter().map(|&p| truth[p as usize]).collect();
+        net.att.bisect(&RELAY, &id, roots, net.now).unwrap();
+        let d = net.dispute(&id);
+        let points = d.points(parts);
+        let index = (0..parts).find(|&j| points[j as usize + 1] > PROGRAMS_STEP).unwrap();
+        net.att.choose(&WATCHER, &id, index, net.now).unwrap();
+    }
+    let d = net.dispute(&id);
+    assert_eq!(d.lo, PROGRAMS_STEP);
+    let w = run[d.lo as usize].encode();
+    // The step reads the programs: refused without them, or with others.
+    assert_eq!(StepVerdict::check(&Toy, &d.lo_root, &w, None), Err(Error::BadWitness));
+    assert_eq!(StepVerdict::check(&Toy, &d.lo_root, &w, Some((&cache.1, &[7; 32]))), Err(Error::BadPrograms));
+    let v = StepVerdict::check(&Toy, &d.lo_root, &w, Some((&cache.1, &key))).unwrap();
+    assert_eq!((v.from, v.to, v.machine, v.cache), (d.lo_root, truth[d.lo as usize + 1], Toy.id(), Some(cache.1)));
+    // Programs of another cache, another root, another machine, another
+    // mover: refused, changing nothing.
+    let other = CacheCommit { programs: keccak256([7; 32]), ..cache.1 };
+    let refused = [
+        (RELAY, StepVerdict { cache: Some(other), ..v }, Error::BadPrograms),
+        (RELAY, StepVerdict { from: truth[d.lo as usize + 1], ..v }, Error::StaleStep),
+        (RELAY, StepVerdict { machine: Forgeable.id(), ..v }, Error::WrongMachine),
+        (WATCHER, v, Error::NotYourMove),
+    ];
+    for (who, verdict, e) in refused {
+        assert_eq!(net.att.one_step_verdict(&who, &id, &verdict, net.now), Err(e));
+    }
+    assert_eq!(net.dispute(&id), d);
+    // The claimant's true step wins, as its witness would.
+    assert_eq!(net.att.one_step_verdict(&RELAY, &id, &v, net.now), Ok(Settlement::pay(RELAY, CHALLENGER_BOND)));
+
+    // A liar whose run is true up to a forged result: an honest challenger
+    // narrows to the last step, and the liar's own verdict convicts it.
+    let fake = net.claim(&LIAR, &h, [0; 32], cache.0, None).unwrap();
+    let id = net.challenge(&WATCHER, &fake);
+    let pick = honest(truth.clone());
+    loop {
+        let d = net.dispute(&id);
+        if d.hi - d.lo == 1 {
+            break;
+        }
+        let parts = d.parts(2);
+        let roots: Vec<Root> = d.points(parts)[1..parts as usize].iter().map(|&p| truth[p as usize]).collect();
+        net.att.bisect(&LIAR, &id, roots, net.now).unwrap();
+        let index = pick(&net.dispute(&id), parts);
+        net.att.choose(&WATCHER, &id, index, net.now).unwrap();
+    }
+    let d = net.dispute(&id);
+    let v = StepVerdict::check(&Toy, &d.lo_root, &run[d.lo as usize].encode(), None).unwrap();
+    assert_ne!(v.to, d.hi_root);
+    // Late, it is refused like any move.
+    net.wait(RESPONSE + 1);
+    assert_eq!(net.att.one_step_verdict(&LIAR, &id, &v, net.now), Err(Error::DeadlinePassed));
+    net.now -= RESPONSE + 1;
+    assert_eq!(net.att.one_step_verdict(&LIAR, &id, &v, net.now), Ok(won(WATCHER)));
 }
 
 // ---------------------------------------------------------------------------

@@ -23,7 +23,8 @@ use lee_core::{
 use risc0_zkvm::guest::env;
 use zxmr_attestation_types::{
     applies, burn_account, record_account, record_seed, state_seed, Attestation, AttestationHead, AttestationMessage,
-    Checkpoint, Claim, PowMode, Settlement, Write, MAX_CLOCK_SKEW,
+    CacheCommit, Checkpoint, Claim, DisputeId, PowMode, Settlement, StepRoot, StepVerdict, Write, MAX_CLOCK_SKEW,
+    MAX_PROVING_SKEW,
 };
 use zxmr_monero::{fraud::StepMachine, store::Partial, Error};
 use zxmr_randomx::fraud::RandomX;
@@ -38,6 +39,9 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             return record(input, root_actor, &key, expect, Some(write))
         }
         AttestationMessage::Check { key, value } => return record(input, root_actor, &key, value, None),
+        AttestationMessage::ProveStep { caller, now, dispute, from, witness, programs, claims } => {
+            return prove_step(input, root_actor, caller, now, dispute, from, &witness, programs, claims)
+        }
         _ => {}
     }
     assert_eq!(input.receiver, root_actor, "attestation: messages go to the program's root actor");
@@ -83,7 +87,7 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             }
             response
         }
-        M::Apply { .. } | M::Check { .. } => unreachable!("handled above"),
+        M::Apply { .. } | M::Check { .. } | M::ProveStep { .. } => unreachable!("handled above"),
 
         M::Stake { relayer, now, claims } => {
             root.signer(relayer);
@@ -141,6 +145,23 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             let paid = ok(att.one_step(&caller, &dispute, &witness, &RandomX, now));
             within(root.settle(root.finish(&att, claims), &paid), now)
         }
+        M::StepVerdict { caller, now, dispute, verdict, claims } => {
+            // Only this program's code sends a verdict, and only after
+            // checking the step (`prove_step`): on any of its actors, a
+            // private one included, whose run the transaction's proof
+            // attests, the program's image being claimed against the
+            // program account's.
+            let sender = input.from.expect("attestation: a verdict comes from an actor, not the author");
+            assert!(
+                sender.program_account_id == program && sender != root_actor,
+                "attestation: a verdict comes from another actor of this program"
+            );
+            root.signer(caller);
+            let mut att = root.load(&claims);
+            let paid = ok(att.one_step_verdict(&caller, &dispute, &verdict, now));
+            let response = root.settle(root.finish(&att, claims), &paid);
+            response.try_timestamp_window(now..now.saturating_add(MAX_PROVING_SKEW)).expect("attestation: time window")
+        }
         M::Concede { caller, now, dispute, claims } => {
             root.signer(caller);
             let mut att = root.load(&claims);
@@ -168,6 +189,30 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             root.finish(&att, claims)
         }
     }
+}
+
+/// Check a dispute's last step on an actor other than the root (the
+/// caller's private actor, in a privacy-preserving transaction: its cycles
+/// are proven, not metered) and send the root the verdict, lending the
+/// caller's grant. A refused step halts here: no verdict, so no proof.
+#[allow(clippy::too_many_arguments)]
+fn prove_step(
+    input: &ReceiveInput,
+    root: Actor,
+    caller: [u8; 32],
+    now: u64,
+    dispute: DisputeId,
+    from: StepRoot,
+    witness: &[u8],
+    programs: Option<(CacheCommit, Vec<u8>)>,
+    claims: Vec<Claim>,
+) -> Response {
+    assert_ne!(input.receiver, root, "attestation: a step is proven off the root");
+    let given = programs.as_ref().map(|(c, p)| (c, &p[..]));
+    let verdict = ok(StepVerdict::check(&RandomX, &from, witness, given));
+    let party = Actor::new(AccountId::new(caller), root.program_account_id);
+    let message = AttestationMessage::StepVerdict { caller, now, dispute, verdict, claims };
+    Response::keep_state().send(SyncMessage::new(root, &message).with_grants([party]))
 }
 
 /// Halt with the refusal `e`: exit code `1 +` its index, so the transaction

@@ -51,6 +51,22 @@ fn message_tags_are_stable() {
         CloseDispute { dispute: d, claims: c() },
         Finalize { now: 0, claim: [1; 32], claims: c() },
         DropClaim { claim: [1; 32], claims: c() },
+        ProveStep {
+            caller: [1; 32],
+            now: 0,
+            dispute: d,
+            from: [3; 32],
+            witness: vec![],
+            programs: Some((CacheCommit { root: [0; 32], programs: [0; 32] }, vec![])),
+            claims: c(),
+        },
+        StepVerdict {
+            caller: [1; 32],
+            now: 0,
+            dispute: d,
+            verdict: zxmr_attestation_types::StepVerdict { machine: [0; 32], from: [3; 32], to: [4; 32], cache: None },
+            claims: c(),
+        },
     ];
     for (i, m) in messages.iter().enumerate() {
         assert_eq!(usize::from(tag(m)), i, "{m:?}");
