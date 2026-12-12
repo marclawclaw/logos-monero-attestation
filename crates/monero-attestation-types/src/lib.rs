@@ -120,6 +120,8 @@ use alloc::{collections::BTreeMap, vec::Vec};
 
 #[cfg(feature = "devnet")]
 pub mod devnet;
+#[cfg(feature = "loader")]
+pub mod loader;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use monero_lightclient::attestation::{Attestation, AttestationConfig, AttestationHead, PowMode, StallHistory};

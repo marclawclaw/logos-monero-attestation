@@ -13,6 +13,9 @@ default = ["std"]
 std = ["monero-lightclient/std", "borsh/std", "sha2/std"]
 # A synthetic Monero chain for devnets and tests (`devnet`).
 devnet = ["std", "dep:monero-oxide"]
+# Decoding a program's header from LEZ's program loader (`loader`), to check
+# a deployed program's image id and immutability. Not in the guest.
+loader = []
 
 [dependencies]
 monero-lightclient.workspace = true

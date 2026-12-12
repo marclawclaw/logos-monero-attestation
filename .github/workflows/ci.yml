@@ -35,7 +35,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked --features monero-lightclient/sim,monero-lightclient/randomx,monero-attestation-types/devnet -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --features monero-lightclient/sim,monero-lightclient/randomx,monero-attestation-types/devnet,monero-attestation-types/loader -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -45,7 +45,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The randomx feature builds the RandomX C++ library (needs cmake, present
       # on the runner): proof of work checked on mainnet blocks.
-      - run: cargo test --workspace --locked --features monero-lightclient/randomx,monero-attestation-types/devnet
+      - run: cargo test --workspace --locked --features monero-lightclient/randomx,monero-attestation-types/devnet,monero-attestation-types/loader
+
+  guest-docker:
+    # The reproducible build of the guest: risc0's pinned Docker image, from
+    # the repository root, so its image id does not depend on the machine or
+    # the checkout's path. monero_attestation_module ships this image id
+    # (ATTESTATION_IMAGE_ID) and checks the deployed attestation against it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Guest, in risc0's Docker image
+        working-directory: program
+        env:
+          RUSTFLAGS: ""
+          RISC0_USE_DOCKER: "1"
+        run: |
+          cargo build --release --locked -p monero-attestation-methods
+          id=$(target/release/image_id)
+          shipped=$(sed -n 's/^pub const ATTESTATION_IMAGE_ID: &str = "\([0-9a-f]*\)";/\1/p' ../module/rust-lib/src/program_check.rs)
+          echo "reproducible image id: $id" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "monero_attestation_module ships: $shipped" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$id" = "$shipped" ] || { echo "::error::module/rust-lib/src/program_check.rs ATTESTATION_IMAGE_ID is not this build's"; exit 1; }
 
   no-std:
     # The libraries must build without std to run in a RISC Zero guest.
