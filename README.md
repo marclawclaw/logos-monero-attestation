@@ -171,18 +171,23 @@ make smoke PAYER=<funded account>     # LEE_WALLET_HOME_DIR=<wallet>, against it
 make fraud PAYER=<funded account>
 cargo run --release -p monero-attestation-smoke -- local \
     target/riscv-guest/monero-attestation-methods/monero-attestation-guest/riscv32im-risc0-zkvm-elf/release/attestation.bin
+cargo run --release -p monero-attestation-smoke -- duties \
+    target/riscv-guest/monero-attestation-methods/monero-attestation-guest/riscv32im-risc0-zkvm-elf/release/attestation.bin
 ```
 
 `attestation_smoke local` needs no sequencer: it runs each message on LEZ
 v0.4.1's state machine in process (`r0vm` on PATH), as the sequencer would,
-and prints its cycles, transaction bytes and fee at the floor. On v0.1.1's
+and prints its cycles, transaction bytes and fee at the floor.
+`attestation_smoke duties` runs `monero_attestation_module`'s fraud-proof
+duties the same way: two module instances relay, watch and play disputes
+against a forger, with real RandomX. On v0.1.1's
 guest it reproduces the sequencer's measurements exactly. CI runs it and
 puts the table in the job summary.
 
 A local build's image id depends on the machine (CI prints its own). At
-v0.2.0 this machine's build is
-`12809503253dcba6d38406542db840196b2f9d93126bd68bd9fdb79b51544aae` (v0.1.0's
-was `489d20cd…`).
+v0.3.0 this machine's build is
+`c70315d89a90f5f1d5d5c6d8db06a08c6c5d32be04fda580ba0d9d4377802a21` (v0.2.0's
+was `12809503…`, v0.1.0's `489d20cd…`).
 
 The module (see [module/README.md](module/README.md)):
 
@@ -202,9 +207,9 @@ Consumers depend on the crates and on the module's crate
 (`monero_attestation_module`) at **one tag**, for example:
 
 ```toml
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
-monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0", default-features = false }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.0" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.0" }
+monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.0", default-features = false }
 ```
 
 Cargo treats each git reference as its own source, so the module's crate

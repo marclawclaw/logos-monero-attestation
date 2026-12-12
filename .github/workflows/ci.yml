@@ -94,7 +94,15 @@ jobs:
           "$HOME/.risc0/bin/rzup" install cpp 2024.1.5
           "$HOME/.risc0/bin/rzup" install cargo-risczero 3.1.0
           "$HOME/.risc0/bin/rzup" install r0vm 3.1.0
-      - run: cargo fmt --manifest-path program/Cargo.toml --all --check
+      # The smoke runner drives monero_attestation_module, whose manifest
+      # names the Logos SDK by path (optional, but cargo reads it).
+      - name: The Logos SDK source the module's manifest names
+        run: |
+          rev=$(python3 -c 'import json; print(json.load(open("module/flake.lock"))["nodes"]["logos-rust-sdk"]["locked"]["rev"])')
+          git clone -q https://github.com/logos-co/logos-rust-sdk module/logos-rust-sdk-src
+          git -C module/logos-rust-sdk-src checkout -q "$rev"
+      # The workspace's own packages: `--all` would take in path dependencies.
+      - run: cargo fmt --manifest-path program/Cargo.toml --check -p monero-attestation-smoke -p monero-attestation-methods
       - name: Guest
         working-directory: program
         env:
@@ -112,6 +120,17 @@ jobs:
             local program/target/riscv-guest/monero-attestation-methods/monero-attestation-guest/riscv32im-risc0-zkvm-elf/release/attestation.bin \
             | tee local.log
           sed -n '/^| Message/,$p' local.log >> "$GITHUB_STEP_SUMMARY"
+
+      # The module's fraud-proof duties against the same guest, in process:
+      # a relayer, a forger, a watcher that a person makes challenge, and
+      # a wrongful challenger; every message under LEZ's caps.
+      - name: The module's duties in process (relaying, watching, disputes)
+        run: |
+          cargo run --manifest-path program/Cargo.toml --release --locked -p monero-attestation-smoke -- \
+            duties program/target/riscv-guest/monero-attestation-methods/monero-attestation-guest/riscv32im-risc0-zkvm-elf/release/attestation.bin \
+            | tee duties.log
+          echo "### Disputes" >> "$GITHUB_STEP_SUMMARY"
+          sed -n '/^| Message/,$p' duties.log >> "$GITHUB_STEP_SUMMARY"
 
   module:
     # monero_attestation_module's Rust core (module/rust-lib, its own crate),
