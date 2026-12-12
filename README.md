@@ -12,23 +12,19 @@ for example, a LEZ token sale that takes XMR directly
 
 ## Status
 
-**Paused mid-move (2026-12-12).** On `main`: the crates (`b020afd`), the
-module (`ba78e77`), the guest and smoke runner (`964d693`, `11cb50c`). On
-`wip/move` only: this README and `.github/workflows/ci.yml`, which has not
-run yet.
+v0.1.0 (2026-12-12): zXMR's attestation code, moved here. The crates, the
+guest, the smoke runner and the module build and pass CI here; the smoke
+runs need a sequencer and have not been run from this repository.
 
 ### Next steps
 
-1. Merge `wip/move` into `main`; watch CI. Jobs: fmt, clippy (1.100.0),
-   test (`randomx` feature), no-std, msrv (1.88), program (risc0 via
-   `rzup`, guest build, image id, smoke clippy), module (fmt, clippy,
-   unit, regtest; warns if `crates/` changed since the module's pinned
-   rev), module-nix (`.#lgx-portable`). Likely first-run fixes: the
-   `rzup` install lines, `--locked` on the guest's lock.
-2. Tag `v0.1.0` on `main` once CI is green. No catalogue yet.
-3. Then zXMR's migration (below), by another agent.
+1. zXMR's migration to this repository (the checklist below), by another
+   agent.
+2. The relaying improvements, and the limits below (`ExpectAtLeast` or two
+   phases, a watcher).
+3. A module catalogue entry, once marclawclaw's catalogue exists.
 
-### zXMR migration checklist (so far)
+### zXMR migration checklist
 
 * **Dependencies** (pin this repository by `rev` or the `v0.1.0` tag):
   * root `Cargo.toml`: drop `crates/zxmr-monero` and `crates/zxmr-randomx`

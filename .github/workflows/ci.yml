@@ -82,6 +82,10 @@ jobs:
         with:
           workspaces: program
       - name: risc0 toolchain
+        # rzup asks GitHub's API for releases: authenticated, or the shared
+        # runner IP's anonymous limit fails it.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           curl -fsSL https://risczero.com/install | bash
           echo "$HOME/.risc0/bin" >> "$GITHUB_PATH"
