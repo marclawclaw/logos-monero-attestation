@@ -58,6 +58,18 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// Submit up to `max_blocks` block headers the configured attestation
     /// program has not seen: `{ from, to }`, the heights sent.
     fn relay(&mut self, max_blocks: u64) -> String;
+    /// A relayer's standing on attestation `program` (hex, or empty for the
+    /// configured one): `relayer` in hex, or empty for the configured
+    /// account. `{ relayer, staked: false }` if it has no stake, else also
+    /// `amount` (string), `status` (`active`, `leaving` with `since`, or
+    /// `slashed`), `pending` (claims), `claimed` and `finalized` (header
+    /// claims made, and those whose finalizing added their block) and
+    /// `actsFor` (the account it says it relays for, hex, or null).
+    fn relayer(&mut self, program: String, relayer: String) -> String;
+    /// Name the account the configured account relays for on the configured
+    /// attestation (hex, or empty for none), as the configured account,
+    /// which must be staked there: `{ actsFor }`.
+    fn set_acts_for(&mut self, acts_for: String) -> String;
 
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}
 }
@@ -329,6 +341,32 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
 
     fn relay(&mut self, max_blocks: u64) -> String {
         reply(self.chain().relay(max_blocks).map(|(from, to)| json!({ "from": from, "to": to })))
+    }
+
+    fn relayer(&mut self, program: String, relayer: String) -> String {
+        let run = || {
+            let program = self.program(&program)?;
+            let relayer = if relayer.is_empty() {
+                self.config.account_id()?
+            } else {
+                crate::hash(&relayer).map_err(|e| format!("relayer: {e}"))?
+            };
+            Ok(crate::relayer_json(&relayer, self.chain().relayer(&program, &relayer)?.as_ref()))
+        };
+        reply(run())
+    }
+
+    fn set_acts_for(&mut self, acts_for: String) -> String {
+        let run = || {
+            let acts_for = if acts_for.is_empty() {
+                None
+            } else {
+                Some(crate::hash(&acts_for).map_err(|e| format!("actsFor: {e}"))?)
+            };
+            self.chain().set_acts_for(acts_for)?;
+            Ok(json!({ "actsFor": acts_for.map(hex::encode) }))
+        };
+        reply(run())
     }
 }
 

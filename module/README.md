@@ -48,6 +48,20 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   sent; anyone may); `submit_header(height)` sends one (`{ hash }`). Each
   header is one transaction, signed by the configured account, which waits
   for its block before the next.
+* Relayers (a `FraudProof` attestation's): `relayer(program, relayer)`
+  (`program` and `relayer` hex, or empty for the configured attestation and
+  account): `{ relayer, staked: false }` if it has no stake (never staked,
+  or withdrew: the counts go with the record), else also `amount` (decimal
+  string), `status` (`active`, `leaving` with `since`, or `slashed`),
+  `pending` (its open claims), `claimed` (header claims it made),
+  `finalized` (header claims whose finalizing added their block) and
+  `actsFor` (the account it says it relays for, hex, or null).
+  `set_acts_for(acts_for)` (hex, or empty for none) sets that account for
+  the configured account, which must be staked on the configured
+  attestation: one `SetActsFor` transaction, signed by it (`{ actsFor }`).
+  `actsFor` is the relayer's half of a link: a program that credits
+  relaying (zXMR's markets and vaults) lists its relayers on its own
+  records, and counts a relayer only when both name each other.
 
 A header is sent as a `Submit` to the attestation's root: a dry run of
 `Attestation::submit_header` on the records fetched from LEZ gives the claims
@@ -77,6 +91,10 @@ Planned, as zXMR moves to this module (its own `evidence`, `checkpoint`,
   module already reads the node and the attestation's records
   (`MoneroAttestation::record`). It is not built, and the devnet attestation
   this module talks to checks no proof of work and takes no challenges.
+* **Relaying to a `FraudProof` attestation.** `relay` sends `Submit`s,
+  which only an `Unchecked` attestation takes. Staking, `ClaimHeaders` and
+  `FinalizeAll` are sent by `attestation_smoke` (`program/smoke`), not yet
+  by this module.
 * No catalogue has the module yet: CI builds the `.lgx`.
 
 ## Build and test
