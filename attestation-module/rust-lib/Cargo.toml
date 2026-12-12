@@ -1,0 +1,35 @@
+[package]
+name = "monero_attestation_module"
+version = "0.1.0"
+edition = "2021"
+description = "Logos core module for Monero on LEZ: relays headers to a state attestation program, reads it, and builds the inclusion evidence of Monero transactions."
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+# Standalone crate: the builder compiles only this directory.
+[workspace]
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# The light client and the attestation program's types, pinned. The builder
+# copies only this crate, so a path dependency on ../../crates would not
+# resolve in the Nix build.
+zxmr-monero = { git = "https://github.com/marclawclaw/zxmr", rev = "d66886c" }
+zxmr_attestation_types = { git = "https://github.com/marclawclaw/zxmr", rev = "d66886c" }
+monero-oxide = { version = "0.1", features = ["std"] }
+monero-base58 = "0.1"
+borsh = "1.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+
+logos-rust-sdk = { path = "../logos-rust-sdk-src", optional = true }
+
+[features]
+default = ["logos_module"]
+logos_module = ["dep:logos-rust-sdk"]
+
+[dev-dependencies]
+zxmr-monero = { git = "https://github.com/marclawclaw/zxmr", rev = "d66886c", features = ["sim"] }

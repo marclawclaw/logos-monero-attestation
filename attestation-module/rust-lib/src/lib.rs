@@ -1,0 +1,430 @@
+//! `monero_attestation_module`: Monero on LEZ, as a Logos core module.
+//!
+//! A state attestation program is a Monero light client on LEZ: anyone
+//! submits block headers to it, and other programs read from it which blocks
+//! are on Monero's main chain. The zXMR bridge reads one, and so could any
+//! program that takes XMR (a token sale, say: `docs/xmr-sale.md`). This
+//! module does the generic work around such a program, for any of them:
+//!
+//! * from the node ([`Node`], the `monero_node_module`): blocks, the
+//!   inclusion evidence of a transaction (its pruned form, its block and its
+//!   Merkle path, [`Evidence`]), and a checkpoint to start an attestation;
+//! * to and from LEZ ([`Lez`], the `lez_core` module): relaying headers to an
+//!   attestation ([`MoneroAttestation::relay`]), reading its root (tip,
+//!   published config, stall history: [`MoneroAttestation::head`]), and
+//!   checking where it places a transaction and how deep
+//!   ([`MoneroAttestation::place`]).
+//!
+//! It knows nothing of any program that reads the attestation. A program's
+//! own client (`zxmr_module` for the bridge) asks it for evidence and builds
+//! its proofs on top: payment proofs, key images and whatever its program
+//! checks.
+//!
+//! [`MoneroAttestation`] holds the node, LEZ and the [`Config`]. It is pure:
+//! the Logos glue (behind the default `logos_module` feature) implements the
+//! traits with the generated module clients, and the tests implement them
+//! with a regtest node and an attestation program held in memory.
+//!
+//! Room is left for a watcher (stage 4 of `docs/fraud-proofs.md`): it would
+//! compare the attestation's records ([`MoneroAttestation::record`]) with the
+//! node's chain and challenge a false header. It is not built.
+
+use std::collections::BTreeSet;
+
+use borsh::{BorshDeserialize, BorshSerialize};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use zxmr_attestation_types::{dry_run, record_account, AttestationMessage};
+pub use zxmr_attestation_types::{state_account, AccountId, AttestationHead, Checkpoint};
+pub use zxmr_monero::{
+    block::InclusionProof,
+    chain::{ChainView, Inclusion},
+    keys::Network,
+    tx::TxEvidence,
+    Hash,
+};
+use zxmr_monero::{
+    chain::{seed_height, CheckpointEntry},
+    difficulty::DIFFICULTY_BLOCKS_COUNT,
+    merkle,
+};
+
+pub mod view;
+
+#[cfg(feature = "logos_module")]
+mod glue;
+
+/// Errors cross the module boundary as text.
+pub type Result<T> = std::result::Result<T, String>;
+
+/// A monerod, through `monero_node_module`'s escape hatches.
+pub trait Node {
+    /// A `/json_rpc` method; returns its `result`.
+    fn json_rpc(&self, method: &str, params: Value) -> Result<Value>;
+    /// Another endpoint (`/get_transactions`, say); returns the reply.
+    fn endpoint(&self, path: &str, body: Value) -> Result<Value>;
+}
+
+/// LEZ, through the `lez_core` module.
+pub trait Lez {
+    /// Send a public transaction: `message` delivered to the actor at
+    /// `accounts[root]`, each account acting under the program in
+    /// `actor_programs` at the same index.
+    fn send(
+        &self,
+        accounts: Vec<String>,
+        root: u64,
+        signers: Vec<bool>,
+        message: Vec<u8>,
+        actor_programs: Vec<String>,
+    ) -> Result<Value>;
+    /// A public account as `get_account_public` returns it:
+    /// `{ nonce, actor_states: [{ program, data }] }`, hex. A missing account
+    /// is `Ok(Value::Null)`.
+    fn account(&self, id: &str) -> Result<Value>;
+    /// The time to date a message with, in milliseconds: the wall clock
+    /// [`CLOCK_MARGIN_MS`] back, so the block that includes it is stamped
+    /// after it.
+    fn now_ms(&self) -> Result<u64> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
+        Ok(u64::try_from(now.as_millis()).map_err(|e| e.to_string())?.saturating_sub(CLOCK_MARGIN_MS))
+    }
+}
+
+/// How far behind the wall clock a message is dated. The programs accept it
+/// in blocks stamped within two minutes after that time.
+pub const CLOCK_MARGIN_MS: u64 = 5_000;
+
+/// What the module is pointed at. Persisted by the glue.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Config {
+    /// `mainnet`, `stagenet`, `testnet` or `regtest`: the node's network.
+    pub network: String,
+    /// The LEZ account that signs and pays for relayed headers, as hex;
+    /// empty if this module only reads.
+    pub account: String,
+    /// The attestation program `relay` feeds and `attestation("")` reads, as
+    /// hex; empty if none.
+    pub attestation: String,
+}
+
+impl Config {
+    /// The chain network: regtest blocks count as mainnet's, and regtest
+    /// addresses are mainnet's.
+    pub fn network(&self) -> Result<Network> {
+        match self.network.as_str() {
+            "mainnet" | "regtest" => Ok(Network::Mainnet),
+            "stagenet" => Ok(Network::Stagenet),
+            "testnet" => Ok(Network::Testnet),
+            other => Err(format!("unknown network {other:?}")),
+        }
+    }
+
+    /// The account that relays.
+    pub fn account_id(&self) -> Result<AccountId> {
+        if self.account.is_empty() {
+            return Err("no LEZ account configured".into());
+        }
+        hash(&self.account).map_err(|e| format!("account: {e}"))
+    }
+
+    /// The configured attestation program.
+    pub fn attestation(&self) -> Result<AccountId> {
+        if self.attestation.is_empty() {
+            return Err("no attestation program configured".into());
+        }
+        hash(&self.attestation).map_err(|e| format!("attestation: {e}"))
+    }
+
+    /// Check what can be checked without a node or LEZ.
+    pub fn check(&self) -> Result<()> {
+        self.network()?;
+        if !self.account.is_empty() {
+            self.account_id()?;
+        }
+        if !self.attestation.is_empty() {
+            self.attestation()?;
+        }
+        Ok(())
+    }
+}
+
+/// A block as the light client sees it: its header and its transactions'
+/// hashes, the Merkle tree's leaves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Block {
+    /// Its height.
+    pub height: u64,
+    /// Its hash.
+    pub hash: Hash,
+    /// The serialized header.
+    pub header: Vec<u8>,
+    /// Its transactions' hashes, miner transaction first.
+    pub tx_hashes: Vec<Hash>,
+}
+
+impl Block {
+    /// The root of its transactions' Merkle tree.
+    pub fn tx_root(&self) -> Result<Hash> {
+        merkle::root(&self.tx_hashes).ok_or_else(|| "a block has a miner transaction".into())
+    }
+}
+
+/// A transaction in a block, as any program that checks Monero evidence
+/// takes it: the pruned transaction, its block's header and its Merkle path.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Evidence {
+    /// The pruned transaction.
+    pub tx: TxEvidence,
+    /// Its place in the block.
+    pub inclusion: InclusionProof,
+    /// The block's height.
+    pub height: u64,
+    /// The block's hash.
+    pub block_hash: Hash,
+    /// Blocks on the node's main chain from this block to its tip, inclusive.
+    pub confirmations: u64,
+}
+
+/// The module's logic over a node and LEZ.
+pub struct MoneroAttestation<N, L> {
+    /// The Monero node.
+    pub node: N,
+    /// LEZ.
+    pub lez: L,
+    /// Where things are.
+    pub config: Config,
+}
+
+impl<N: Node, L: Lez> MoneroAttestation<N, L> {
+    /// The node's height: the number of blocks.
+    pub fn height(&self) -> Result<u64> {
+        u64_field(&self.node.json_rpc("get_block_count", serde_json::json!({}))?, "count")
+    }
+
+    /// The block at `height` on the node's main chain.
+    pub fn block(&self, height: u64) -> Result<Block> {
+        let r = self.node.json_rpc("get_block", serde_json::json!({ "height": height }))?;
+        let blob = hex::decode(str_field(&r, "blob")?).map_err(|e| e.to_string())?;
+        let block = monero_oxide::block::Block::read(&mut blob.as_slice()).map_err(|e| e.to_string())?;
+        let mut tx_hashes = vec![block.miner_transaction().hash()];
+        tx_hashes.extend_from_slice(&block.transactions);
+        let hash = block.hash();
+        if let Some(h) = r["block_header"]["hash"].as_str() {
+            if crate::hash(h)? != hash {
+                return Err(format!("the node's block {height} does not hash to its header's hash"));
+            }
+        }
+        Ok(Block { height, hash, header: block.header.serialize(), tx_hashes })
+    }
+
+    /// A confirmed transaction with its inclusion proof.
+    pub fn evidence(&self, txid: &str) -> Result<Evidence> {
+        let tx_hash = hash(txid)?;
+        let r = self.node.endpoint("/get_transactions", serde_json::json!({ "txs_hashes": [txid] }))?;
+        let t = r["txs"].get(0).ok_or_else(|| format!("transaction {txid} not found"))?;
+        if t["in_pool"].as_bool() == Some(true) {
+            return Err(format!("transaction {txid} is not in a block yet"));
+        }
+        let blob = hex::decode(str_field(t, "as_hex")?).map_err(|e| e.to_string())?;
+        let tx = TxEvidence::from_full_tx(&blob).map_err(|e| format!("{e:?}"))?;
+        if tx.parse().map_err(|e| format!("{e:?}"))?.hash != tx_hash {
+            return Err("the node returned another transaction".into());
+        }
+        let height = u64_field(t, "block_height")?;
+        let block = self.block(height)?;
+        let inclusion = InclusionProof::from_leaves(block.header, &block.tx_hashes, &tx_hash)
+            .ok_or("the transaction is not in its block")?;
+        let confirmations = self.height()?.saturating_sub(height);
+        Ok(Evidence { tx, inclusion, height, block_hash: block.hash, confirmations })
+    }
+
+    /// A checkpoint ending at `top`, to start an attestation program on the
+    /// configured network, refusing forks deeper than `max_fork_depth`.
+    pub fn checkpoint(&self, top: u64, max_fork_depth: u64) -> Result<Checkpoint> {
+        let count = DIFFICULTY_BLOCKS_COUNT as u64;
+        let start = (top + 1).checked_sub(count).ok_or("not enough blocks for a checkpoint")?;
+        let r = self
+            .node
+            .json_rpc("get_block_headers_range", serde_json::json!({ "start_height": start, "end_height": top }))?;
+        let entries = r["headers"]
+            .as_array()
+            .ok_or("no headers")?
+            .iter()
+            .map(|h| {
+                Ok(CheckpointEntry {
+                    height: u64_field(h, "height")?,
+                    hash: hash(str_field(h, "hash")?)?,
+                    timestamp: u64_field(h, "timestamp")?,
+                    cumulative_difficulty: difficulty(h)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The seeds of the next epochs' headers that fall below the checkpoint.
+        let heights: BTreeSet<u64> =
+            [top + 1, top + 1 + 2048].iter().map(|&h| seed_height(h)).filter(|&h| h < start).collect();
+        let mut seeds = Vec::new();
+        for h in heights {
+            let r = self.node.json_rpc("get_block_header_by_height", serde_json::json!({ "height": h }))?;
+            seeds.push((h, hash(str_field(&r["block_header"], "hash")?)?));
+        }
+        Ok(Checkpoint { entries, seeds, max_fork_depth, network: self.config.network()? })
+    }
+
+    /// The root of the attestation program `attestation`: its chain's tip,
+    /// its published config and its stall history.
+    pub fn head(&self, attestation: &AccountId) -> Result<AttestationHead> {
+        let data = self
+            .actor_state(&state_account(attestation), attestation)?
+            .ok_or_else(|| format!("attestation {} is not initialized", hex::encode(attestation)))?;
+        borsh::from_slice(&data).map_err(|e| format!("attestation root: {e}"))
+    }
+
+    /// The configured attestation's tip height.
+    pub fn tip_height(&self) -> Result<u64> {
+        Ok(self.head(&self.config.attestation()?)?.chain.tip.height)
+    }
+
+    /// Where the attestation program `attestation` places the transaction
+    /// `tx_hash` proven by `inclusion`: its block on the attestation's main
+    /// chain and its confirmations there, as a program reading the
+    /// attestation would see them. Fails if the attestation does not place
+    /// it (its block not relayed yet, off the main chain or pruned).
+    pub fn place(&self, attestation: &AccountId, tx_hash: &Hash, inclusion: &InclusionProof) -> Result<Inclusion> {
+        let head = self.head(attestation)?;
+        let (placed, _, _) =
+            dry_run(&head, |key| self.record_of(attestation, key), |a| a.verify_inclusion(tx_hash, inclusion))
+                .map_err(|e| format!("dry run: {e:?}"))?;
+        placed.map_err(|e| format!("the attestation does not place it: {e:?}"))
+    }
+
+    /// Submit the block header at `height` to the configured attestation
+    /// program, as the configured account: anyone may. Returns the block's
+    /// hash.
+    pub fn submit_header(&self, height: u64) -> Result<Hash> {
+        let attestation = self.config.attestation()?;
+        let caller = self.config.account_id()?;
+        let block = self.block(height)?;
+        let tx_root = block.tx_root()?;
+        let tx_count = block.tx_hashes.len() as u64;
+        let now = self.lez.now_ms()?;
+        let head = self.head(&attestation)?;
+        let header = block.header;
+        let (out, _, claims) = dry_run(
+            &head,
+            |key| self.record_of(&attestation, key),
+            |a| a.submit_header(&header, &tx_root, tx_count, now),
+        )
+        .map_err(|e| format!("dry run: {e:?}"))?;
+        let hash = out.map_err(|e| format!("refused: {e:?}"))?;
+        let mut actors = vec![(state_account(&attestation), attestation, false), (caller, attestation, true)];
+        actors.extend(claims.iter().map(|cl| (record_account(&attestation, &cl.key), attestation, false)));
+        self.send(actors, &AttestationMessage::Submit { now, header, tx_root, tx_count, claims })?;
+        Ok(hash)
+    }
+
+    /// Submit the blocks the configured attestation has not seen, up to
+    /// `max_blocks` of them: the heights sent, `[from, to)`.
+    pub fn relay(&self, max_blocks: u64) -> Result<(u64, u64)> {
+        let from = self.tip_height()? + 1;
+        let to = self.height()?.min(from.saturating_add(max_blocks)).max(from);
+        for height in from..to {
+            self.submit_header(height).map_err(|e| format!("header {height}: {e}"))?;
+        }
+        Ok((from, to))
+    }
+
+    /// Send `message` to the actor `actors[0]`, declaring each actor as
+    /// `(account, program, signs)`.
+    fn send(&self, actors: Vec<(AccountId, AccountId, bool)>, message: &impl BorshSerialize) -> Result<Value> {
+        self.lez.send(
+            actors.iter().map(|a| hex::encode(a.0)).collect(),
+            0,
+            actors.iter().map(|a| a.2).collect(),
+            borsh::to_vec(message).map_err(|e| e.to_string())?,
+            actors.iter().map(|a| hex::encode(a.1)).collect(),
+        )
+    }
+
+    /// The stored value of the attestation program `attestation`'s record at
+    /// `key` (a header, a height, …), if any.
+    pub fn record(&self, attestation: &AccountId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.record_of(attestation, key)
+    }
+
+    fn record_of(&self, program: &AccountId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.actor_state(&record_account(program, key), program)
+    }
+
+    /// `program`'s state on `account`, if it has any.
+    fn actor_state(&self, account: &AccountId, program: &AccountId) -> Result<Option<Vec<u8>>> {
+        actor_state(&self.lez, account, program)
+    }
+}
+
+/// `program`'s state on `account`, read through `lez`, if it has any.
+pub fn actor_state(lez: &impl Lez, account: &AccountId, program: &AccountId) -> Result<Option<Vec<u8>>> {
+    let program = hex::encode(program);
+    let a = lez.account(&hex::encode(account))?;
+    let Some(states) = a["actor_states"].as_array() else { return Ok(None) };
+    let Some(state) = states.iter().find(|s| s["program"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(&program)))
+    else {
+        return Ok(None);
+    };
+    let data = hex::decode(str_field(state, "data")?).map_err(|e| e.to_string())?;
+    Ok((!data.is_empty()).then_some(data))
+}
+
+/// A 32-byte value from hex.
+pub fn hash(s: &str) -> Result<Hash> {
+    let bytes = hex::decode(s).map_err(|e| e.to_string())?;
+    bytes.try_into().map_err(|_| "expected 32 bytes".into())
+}
+
+fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key].as_str().ok_or_else(|| format!("missing {key}"))
+}
+
+fn u64_field(v: &Value, key: &str) -> Result<u64> {
+    v[key].as_u64().ok_or_else(|| format!("missing {key}"))
+}
+
+/// A header's cumulative difficulty: monerod gives the low 64 bits, and the
+/// whole value as hex in `wide_cumulative_difficulty`.
+fn difficulty(h: &Value) -> Result<u128> {
+    match h["wide_cumulative_difficulty"].as_str() {
+        Some(w) => u128::from_str_radix(w.trim_start_matches("0x"), 16).map_err(|e| e.to_string()),
+        None => u64_field(h, "cumulative_difficulty").map(u128::from),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configs_are_checked() {
+        let ok = Config { network: "regtest".into(), account: hex::encode([1u8; 32]), attestation: String::new() };
+        assert_eq!(ok.check(), Ok(()));
+        assert_eq!(ok.network(), Ok(Network::Mainnet));
+        assert!(ok.attestation().is_err());
+        assert!(Config { network: "moon".into(), ..ok.clone() }.check().is_err());
+        assert!(Config { account: "12".into(), ..ok.clone() }.check().is_err());
+        // A read-only module needs no account.
+        assert_eq!(Config { account: String::new(), ..ok }.check(), Ok(()));
+    }
+
+    #[test]
+    fn evidence_round_trips_as_borsh() {
+        let e = Evidence {
+            tx: TxEvidence { pruned_tx: vec![1, 2, 3], prunable_hash: [4; 32] },
+            inclusion: InclusionProof { header: vec![5; 40], tx_count: 3, tx_index: 1, branch: vec![[6; 32]] },
+            height: 7,
+            block_hash: [8; 32],
+            confirmations: 9,
+        };
+        assert_eq!(borsh::from_slice::<Evidence>(&borsh::to_vec(&e).unwrap()).unwrap(), e);
+    }
+}
