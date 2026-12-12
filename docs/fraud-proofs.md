@@ -5,8 +5,9 @@ in a program: an attestation program that accepts headers optimistically and
 settles disputes by narrowing a RandomX run down to one step. This is how
 the attestation verifies Monero's proof of work
 ([how headers are verified](../README.md#how-headers-are-verified-optimistically-with-fraud-proofs)).
-A Monero header zone is a potential alternative, not being built
-([README](../README.md#a-potential-alternative-a-monero-header-zone)).
+A Monero header zone and validity proofs of headers are potential
+alternatives, not being built
+([README](../README.md#potential-alternatives)).
 
 Status: built (v0.3.0): the program's claims, disputes and stakes, and
 the module's relaying and watching. The stages at the end say what each

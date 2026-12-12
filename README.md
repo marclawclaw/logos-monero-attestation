@@ -20,8 +20,8 @@ loser forfeiting its stake or bond. It holds as long as one honest watcher,
 funded for a bond, gets its moves into LEZ within each response window.
 This is how it works today (v0.3.0): see
 [How headers are verified](#how-headers-are-verified-optimistically-with-fraud-proofs).
-A Monero header zone is a potential alternative, described
-[at the end](#a-potential-alternative-a-monero-header-zone).
+Two potential alternatives, a Monero header zone and validity proofs of
+headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
@@ -307,15 +307,9 @@ None is built or measured yet.
   locally and name it in one move, with bisection as the fallback when
   the roots are withheld. It saves rounds at the cost of storage and
   complexity.
-* **A validity proof of the whole hash** would remove disputes, but
-  RandomX in a zkVM costs billions of cycles. Prior work:
-  [chainjump/randomx-sp1](https://github.com/chainjump/randomx-sp1) proves
-  one light-mode RandomX hash in SP1, verified on Ethereum, at about 6.5G
-  cycles for one block including building the 256 MiB cache (its own
-  figures, not checked here). It proves the hash only, not that the block
-  is on Monero's chain. At a block every two minutes that is far too
-  costly for every header, but it may suit a proof on demand, in place of
-  a dispute's rounds. Not measured here.
+* **A hybrid with validity proofs.** A claimant answers a challenge with
+  one validity proof of the hash in place of the rounds
+  ([validity proofs of headers](#validity-proofs-of-headers-zk)).
 
 ## What's here
 
@@ -723,10 +717,15 @@ API changes, these have to follow. Add yours here.
 | [zXMR](https://github.com/marclawclaw/zxmr): bonded-vault Monero bridge | deposits paid to a vault's reserve (payment proofs), redemptions and handovers paid (justifications), reserve spends (key images), the stall history for its deadlines | prototype, on LEZ v0.4.1; depends on v0.3.0 (crates by tag, `monero_attestation_module` by flake input, this guest deployed by its e2e run) since zxmr e4ccec0, on `Expect`; its Relay page shows disputes. Pending: `ExpectAtLeast` or two phases for its private `ProveDeposit`, and its half of the relayer links ([Moving from v0.1 to v0.2](#moving-from-v01-to-v02)) |
 | [logos-xmr-fundraise](https://github.com/marclawclaw/logos-xmr-fundraise): a LEZ token sale for XMR | contributions paid to the sale address within a window of Monero heights (payment proofs), the seller's early spends (key images), the stall history for its registration deadline | prototype on LEZ v0.4.1, on v0.1.0's crates; guest built, not deployed |
 
-## A potential alternative: a Monero header zone
+## Potential alternatives
 
-Not the current implementation, and not being built: a design kept on
-record because its trade-off could change.
+Two other ways to verify Monero's proof of work on LEZ, kept on record
+because their trade-offs could change. Either would be another attestation
+program a consumer names; neither changes a consumer.
+
+### A Monero header zone
+
+Not the current implementation, and not being built.
 
 **What it would be.** A zone on the Logos blockchain whose sequencers
 follow Monero and check headers natively, RandomX included, on an ordinary
@@ -783,6 +782,36 @@ disputable.
 | Needs from Logos | Nothing | Cross-zone messaging into LEZ (removed, being redesigned), or a signing committee |
 | Cost per header on LEZ | 13.8M, 5.5M in batches of 8 (measured) | about 10 to 50 times less (estimate) |
 | A market's main defence | Watchers and LEZ's censorship resistance | `exposure_cap` below the cost of corrupting the zone |
+
+### Validity proofs of headers (zk)
+
+Not the current implementation, and not being built.
+
+**What it would be.** Each header's RandomX hash proven in a zkVM, and the
+proof checked on LEZ: by recursion, or wrapped into a private transaction,
+since a program's cap is about 10M cycles. No claims, bonds or disputes: a
+header with a valid proof is final as it lands.
+
+**Prior work.** [chainjump/randomx-sp1](https://github.com/chainjump/randomx-sp1)
+proves one light-mode RandomX hash in SP1, with the proof checked on
+Ethereum. By its own account that is about 6.5G SP1 cycles for one hash,
+building the 256 MiB cache included. It proves the hash only, not that the
+block is on Monero's chain (links, difficulty and the transaction root
+would still be checked as the attestation does now). Not measured here.
+
+**Why it is not the current implementation.** The cost: billions of
+cycles per header, with a Monero block every two minutes, and the proving
+time that comes with it, which would hold every header back by at least
+that long.
+
+**What would make it worth revisiting.**
+
+* **Cheaper proving:** zkVM precompiles for RandomX's floating point and
+  AES, GPU proving, or prover markets.
+* **The hybrid:** a claimant answers a challenge with one validity proof
+  in place of the dispute's rounds
+  ([Possible optimisations](#possible-optimisations)), so a proof is paid
+  for only when a header is disputed.
 
 ## License
 
