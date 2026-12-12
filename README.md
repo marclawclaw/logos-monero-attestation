@@ -63,7 +63,7 @@ defends its claims, checks every pending claim and flags a forged one,
 and plays a dispute to the end once a person has started it; it is tested
 in process on LEZ's state machine with the real program, and runs against
 a sequencer next. No `FraudProof` attestation is deployed yet: devnets and
-zXMR's demo use `Unchecked`, which checks no proof of work and holds
+zXMR's demo use `Unchecked` (a devnet mode that skips the RandomX check) and hold
 nothing of value.
 
 ### Next steps
