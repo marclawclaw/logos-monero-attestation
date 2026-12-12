@@ -756,7 +756,14 @@ None is built or measured yet.
   the roots are withheld. It saves rounds at the cost of storage and
   complexity.
 * **A validity proof of the whole hash** would remove disputes, but
-  RandomX in a zkVM costs billions of cycles. It is impractical today.
+  RandomX in a zkVM costs billions of cycles. Prior work:
+  [chainjump/randomx-sp1](https://github.com/chainjump/randomx-sp1) proves
+  one light-mode RandomX hash in SP1, verified on Ethereum, at about 6.5G
+  cycles for one block including building the 256 MiB cache (its own
+  figures, not checked here). It proves the hash only, not that the block
+  is on Monero's chain. At a block every two minutes that is far too
+  costly for every header, but it may suit a proof on demand, in place of
+  a dispute's rounds. Not measured here.
 
 ### Comparing the paths
 
