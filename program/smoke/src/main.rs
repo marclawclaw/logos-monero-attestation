@@ -20,18 +20,22 @@
 //! LEE_WALLET_HOME_DIR=<wallet> attestation_smoke <attestation.bin> <payer> [<attestation>]
 //! LEE_WALLET_HOME_DIR=<wallet> attestation_smoke fraud <attestation.bin> <payer> [<attestation>]
 //! LEE_WALLET_HOME_DIR=<wallet> attestation_smoke private-step <attestation.bin> <payer> <private account> [<attestation>]
+//! attestation_smoke local <attestation.bin>
 //! ```
 //!
 //! `fraud` drives an attestation in `FraudProof` mode instead: stakes,
 //! claims and real RandomX disputes (see the `fraud` module);
 //! `private-step` proves a dispute's last step in a privacy-preserving
-//! transaction (`fraud::private`).
+//! transaction (`fraud::private`); `local` runs the messages in process on
+//! LEZ's state machine, with no sequencer or wallet, and prints their cycles
+//! (the `local` module).
 //!
 //! `payer` is a funded public account of the wallet (base58); it signs every
 //! message and submits the headers. With a program address the program is
 //! not deployed again (an attestation initializes once).
 
 mod fraud;
+mod local;
 mod proven;
 
 use std::{collections::BTreeMap, time::Duration};
@@ -74,6 +78,9 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "fraud") {
         return fraud::run(WalletCore::from_env()?, &args[1..]).await;
+    }
+    if args.first().is_some_and(|a| a == "local") {
+        return local::run(&args[1..]);
     }
     if args.first().is_some_and(|a| a == "private-step") {
         return fraud::private::run(WalletCore::from_env()?, &args[1..]).await;
