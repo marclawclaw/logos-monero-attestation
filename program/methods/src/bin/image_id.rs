@@ -2,7 +2,10 @@
 //! little-endian words (as LEZ's program loader and the smoke print it).
 
 fn main() {
-    let id: String =
-        monero_attestation_methods::ATTESTATION_ID.iter().flat_map(|w| w.to_le_bytes()).map(|b| format!("{b:02x}")).collect();
+    let id: String = monero_attestation_methods::ATTESTATION_ID
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .map(|b| format!("{b:02x}"))
+        .collect();
     println!("{id}");
 }

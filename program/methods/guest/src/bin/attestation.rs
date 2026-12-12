@@ -20,7 +20,6 @@ use lee_core::{
     native_token::{self, custody_transfer},
     program::{PdaSeed, ReceiveInput, Response, SyncMessage},
 };
-use risc0_zkvm::guest::env;
 use monero_attestation_types::{
     applies, burn_account, record_account, record_seed, state_seed, Attestation, AttestationHead, AttestationMessage,
     CacheCommit, Checkpoint, Claim, DisputeId, PowMode, Settlement, StepRoot, StepVerdict, Write, MAX_CLOCK_SKEW,
@@ -28,6 +27,7 @@ use monero_attestation_types::{
 };
 use monero_lightclient::{fraud::StepMachine, store::Partial, Error};
 use monero_randomx::fraud::RandomX;
+use risc0_zkvm::guest::env;
 
 lee_core::actor_entrypoint!(handle_message);
 
