@@ -12,6 +12,17 @@ for example, a LEZ token sale that takes XMR directly
 
 ## Status
 
+v0.2.0 (2026-12-12): cheaper relaying and reads that survive new headers.
+Headers can be claimed and finalized in batches (`ClaimHeaders`,
+`FinalizeAll`); a pending block's difficulty window is stored as a delta;
+a header costs 13.8M at the floor alone and 5.5M in a batch of 8, down
+from 18.3M ([Relaying costs](#relaying-costs)). Each relayer's stake
+record counts the header claims it made and those that finalized, and
+names the account it relays for (`SetActsFor`); finalizing emits a
+`HeaderFinalized` event. `ExpectAtLeast` checks a read that stays true as
+headers land, for private transactions. The module reads a relayer's
+standing and sets its account. The record layout and the messages
+changed: see [Moving from v0.1 to v0.2](#moving-from-v01-to-v02).
 v0.1.1 (2026-12-12): the module's crate names the crates by its own release
 tag, so a consumer can depend on both at one tag ([Releasing](#releasing)).
 v0.1.0 (2026-12-12): zXMR's attestation code, moved here. The crates, the
@@ -22,9 +33,15 @@ runs need a sequencer and have not been run from this repository.
 
 1. ~~zXMR's migration to this repository (the checklist below)~~: done,
    zXMR depends on v0.1.0 (zxmr 7a62341..7e20fe7).
-2. The relaying improvements, and the limits below (`ExpectAtLeast` or two
-   phases, a watcher).
-3. A module catalogue entry, once marclawclaw's catalogue exists.
+2. ~~The relaying improvements and `ExpectAtLeast`~~: v0.2.0. zXMR's half
+   of the relayer links and its move to `ExpectAtLeast` or two phases are
+   zXMR's ([Moving from v0.1 to v0.2](#moving-from-v01-to-v02)).
+3. A watcher, and `FraudProof` relaying from the module
+   ([module/README.md](module/README.md#not-done)).
+4. Cheaper finalizing: the main chain's difficulty window (about 12 KB) is
+   one record read and rewritten by every finalized header; chunking it
+   would save about 0.2M cycles a header.
+5. A module catalogue entry, once marclawclaw's catalogue exists.
 
 ### zXMR migration checklist
 
@@ -75,9 +92,9 @@ runs need a sequencer and have not been run from this repository.
 
 ### What it is
 
-Status: v0.1.0 is zXMR's attestation code moved here unchanged, apart from
-crate names and the config hash's domain tag (below). zXMR still carries its
-own copy until it switches to this repository. The attestation built and
+Status: v0.1.0 was zXMR's attestation code moved here unchanged, apart from
+crate names and the config hash's domain tag (below); zXMR depends on this
+repository since. The attestation built and
 tested here checks no proof of work (`PowMode::Unchecked`, devnets only) or
 settles it by fraud-proof disputes (`PowMode::FraudProof`, prototype): see
 [the paths below](#checking-moneros-proof-of-work-fraud-proofs-or-a-zone).
@@ -114,11 +131,20 @@ cd program
 make guest                            # target/riscv-guest/.../attestation.bin, and target/release/image_id
 make smoke PAYER=<funded account>     # LEE_WALLET_HOME_DIR=<wallet>, against its sequencer
 make fraud PAYER=<funded account>
+cargo run --release -p monero-attestation-smoke -- local \
+    target/riscv-guest/monero-attestation-methods/monero-attestation-guest/riscv32im-risc0-zkvm-elf/release/attestation.bin
 ```
 
+`attestation_smoke local` needs no sequencer: it runs each message on LEZ
+v0.4.1's state machine in process (`r0vm` on PATH), as the sequencer would,
+and prints its cycles, transaction bytes and fee at the floor. On v0.1.1's
+guest it reproduces the sequencer's measurements exactly. CI runs it and
+puts the table in the job summary.
+
 A local build's image id depends on the machine (CI prints its own). At
-v0.1.0 this machine's build is `489d20cde9bbc38550794f8dd1beb10d7f693df6e804b1a07b054f5c2e363ec1`; zXMR's attestation
-guest has another, since its crates and domain tag differ.
+v0.2.0 this machine's build is
+`12809503253dcba6d38406542db840196b2f9d93126bd68bd9fdb79b51544aae` (v0.1.0's
+was `489d20cd…`).
 
 The module (see [module/README.md](module/README.md)):
 
@@ -130,7 +156,7 @@ cargo test --manifest-path rust-lib/Cargo.toml --no-default-features --test regt
 nix build .#lgx-portable --accept-flake-config
 ```
 
-CI runs all of it except the smoke runs, which need a sequencer.
+CI runs all of it except the smoke runs against a sequencer.
 
 ## Releasing
 
@@ -138,9 +164,9 @@ Consumers depend on the crates and on the module's crate
 (`monero_attestation_module`) at **one tag**, for example:
 
 ```toml
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
-monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1", default-features = false }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
+monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0", default-features = false }
 ```
 
 Cargo treats each git reference as its own source, so the module's crate
@@ -182,6 +208,8 @@ strings:
 | `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash. |
 | `place(program, txid)` | Where an attestation places a transaction, as a program reading it would see it. |
 | `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each. |
+| `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
+| `set_acts_for(acts_for)` | Name the account the configured account relays for (hex, or empty for none), in its stake record on the configured attestation. |
 
 ## Reading the attestation from a program
 
@@ -206,6 +234,22 @@ transaction, from claims, and the attestation checks them:
    equals `root` byte for byte, and each claimed record its value; any
    difference fails the whole transaction. Nothing is written.
 
+`Expect` holds only until the root changes, which every new header does: a
+public transaction lands well before, a private one (proven over many
+minutes) rarely does. A read that stays true as the chain grows, such as
+"this block is on the main chain at this height, with at least this many
+confirmations", sends `ExpectAtLeast { config, min_tip_height, main,
+claims }` instead (`expect_at_least(&claims, main)` builds it from the dry
+run's claims): the root checks its config hash, that its tip is at least
+`min_tip_height` high, that each `(height, hash)` in `main` is on its main
+chain (by the main index's record, which the transaction declares too:
+`AttestationMessage::declared_records`) and that each claimed record
+holds. A read of the clock, the stall history or the tip's hash cannot use
+it; those need `Expect`. `crates/monero-attestation-types/tests/read.rs`
+shows an inclusion read failing `Expect` after another header and passing
+`ExpectAtLeast`, and failing it once a reorg takes the block off the main
+chain.
+
 The program must pick the attestation program itself (zXMR fixes it per
 market, with the config hash and network), never take it from the message,
 and should check `pow` (an `Unchecked` attestation is a devnet's). The
@@ -223,24 +267,116 @@ From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob
   chain. A public message lands seconds after its dry run and is fine. A
   privacy-preserving transaction is proven over 15 to 26 minutes, so a
   private message that reads the attestation (zXMR's `ProveDeposit`) nearly
-  always fails at settlement, and is charged. It passed in the measurement
-  only because no relayer was running.
-* **Two fixes, neither built:**
-  1. **Two phases** (recommended there): the private transaction checks the
+  always fails at settlement, and is charged.
+* **Two fixes:**
+  1. **`ExpectAtLeast`** (built in v0.2.0, [above](#reading-the-attestation-from-a-program)):
+     valid while the live tip is at least `min_tip_height` and each named
+     block is still on the main chain at its height. An inclusion read stays
+     true as confirmations grow. It cannot serve a read of the clock or the
+     stall history, which deadlines use, and it does not help a private
+     message whose own program's records change meanwhile.
+  2. **Two phases** (zXMR's docs/gas.md recommends it for `ProveDeposit`,
+     and it is the consumer's to build): the private transaction checks the
      proof and stores the result as an immutable fact record, touching no
      live state; a public message then uses the fact and reads the
-     attestation as now, landing in seconds.
-  2. **`ExpectAtLeast { config, min_tip_height, main: [(height, hash)],
-     records }`**: valid while the live tip is at least `min_tip_height`
-     and each named block is still on the main chain at its height. An
-     inclusion read stays true as confirmations grow. It cannot serve a read
-     of the clock or the stall history, which deadlines use.
+     attestation as now, landing in seconds. It also covers the consumer's
+     own records and deadline reads.
 * **No proof of work in production.** `Unchecked` accepts any heaviest
   chain; `FraudProof` is a prototype whose watcher is not built
   ([module/README.md](module/README.md#not-done)).
 * **Image ids are declared, not checked.** LEZ gives a program no way to
   check another's image id and immutability; a consumer records the
   attestation's image id as its deployer declared it.
+
+## Changes from zXMR
+
+## Relaying costs
+
+Measured by `attestation_smoke local` (each message as LEZ v0.4.1's
+sequencer charges it; split 16, the FraudProof relayer's day of
+`program/smoke/src/local.rs`). Fee units at the floor: 8 × (cycles +
+bytes). v0.1.1's figures are the sequencer's, which the harness reproduces.
+
+| Message | Records (v0.2.0) | v0.1.1 cycles / bytes / fee | v0.2.0 cycles / bytes / fee |
+|---|---:|---:|---:|
+| Header claim, parent final | 9 | 0.98M / 13.8 KB / 7.95M | 0.80M / 13.9 KB / 6.49M |
+| Header claim, parent pending | 12 | 1.03M / 14.5 KB / 8.38M (11 records) | 0.92M / 14.7 KB / 7.51M |
+| Finalize a header | 8 | 1.27M / 25.4 KB / 10.35M | 0.90M / 13.8 KB / 7.27M |
+| `ClaimHeaders`, 4 headers (parent final) | 24 | | 1.67M / 16.0 KB / 13.50M |
+| `ClaimHeaders`, 8 headers (parent pending) | 47 | | 3.03M / 19.8 KB / 24.43M |
+| `FinalizeAll`, 4 headers | 23 | | 1.48M / 17.2 KB / 11.96M |
+| `FinalizeAll`, 8 headers | 43 | | 2.39M / 24.1 KB / 19.28M |
+| Cache claim with the programs | 4 | 1.25M / 32.1 KB / 10.29M | 1.26M / 32.1 KB / 10.32M |
+| Finalize a cache claim | 2 | 0.09M / 0.9 KB / 0.74M | 0.10M / 0.9 KB / 0.77M |
+| Stake | 1 | 0.06M / 1.1 KB / 0.47M | 0.06M / 1.1 KB / 0.48M |
+| `SetActsFor` | 1 | | 0.06M / 0.9 KB / 0.47M |
+| `Expect` (inclusion read, no records) | 0 | 0.02M / 0.8 KB / 0.14M | 0.02M / 0.8 KB / 0.14M |
+| `ExpectAtLeast` (inclusion read, one main-index record) | 1 | | 0.08M / 0.6 KB / 0.62M |
+| `Submit` (`Unchecked`) | 4 | 0.79M / 12.7 KB / 6.40M | 0.79M / 12.7 KB / 6.41M |
+
+Per header, claimed and finalized: **18.3M** at v0.1.1 (2.25M cycles);
+**13.8M** singly at v0.2.0 (1.69M cycles); **6.4M** in batches of 4 and
+**5.5M** in batches of 8 (0.68M cycles). At a header every two minutes that
+is 13.2G a day before, 9.9G singly and 3.9G in batches of 8.
+
+Where it came from:
+
+* **Window deltas.** A pending block's window record was its whole
+  difficulty window (735 entries, about 12 KB), written by the claim and
+  read and moved by finalizing. It is now the blocks pushed since a final
+  block's window, or a pending one's kept whole every 17th block
+  (`MAX_WINDOW_DELTA` = 16), and finalizing never reads it: a block's
+  window is its parent's in the chain plus itself. Finalizing lost a 12 KB
+  record (25.4 to 13.8 KB) and 0.37M cycles.
+* **Batches.** Each record a transaction touches costs a guest run of its
+  own (about 25 to 30k cycles), and a transaction's fixed part (the root,
+  the main window) about 0.5M: a batch pays the fixed part once. A batch
+  claims each header as `ClaimHeader` would, in turn, so a header may name
+  an earlier one of the batch as its parent; a batch of 8 is 3.0M cycles,
+  under LEZ's 10M cap. Batching delays a header's claim, and so its
+  finality, by up to the batch's span (about 15 minutes for 8).
+* **Counts, acts-for and the event** cost no measurable cycles: three
+  fields in the stake record the claim already rewrites.
+
+## Moving from v0.1 to v0.2
+
+A v0.2.0 attestation is a new deployment: the record layout changed (the
+stake record and the pending-window record), so a v0.1 attestation's state
+does not decode under the v0.2 guest, and the image id changed.
+
+* **Dependencies:** the crates and `monero_attestation_module` at
+  `tag = "v0.2.0"` ([Releasing](#releasing)); the module's `metadata.json`
+  version is 0.2.0.
+* **Messages:** tags 0 to 21 are unchanged. Appended: `SetActsFor` (22),
+  `ClaimHeaders` (23), `FinalizeAll` (24), `ExpectAtLeast` (25). `Error`
+  appends `EmptyBatch` and `TipTooLow`, so exit codes are unchanged.
+* **API:** `Attestation::finalize` returns `Finalized` (`Cache`,
+  `Header(HeaderFinalized)`, `Already`, `Stale`) instead of `()`. `Stake`
+  gains `acts_for`, `claimed` and `finalized` (construct it with the
+  attestation's calls, not by hand). `Chain::insert_settled` takes no
+  window closure. New: `claim_headers`, `finalize_all`, `set_acts_for`,
+  `FraudState::pending_window`, `PendingWindow`, `ClaimedHeader`;
+  in `monero_attestation_types`: `stake_key`, `main_key`, `at_least_checks`,
+  `expect_at_least`, `AttestationMessage::declared_records`,
+  `HEADER_FINALIZED` (the event selector, SHA-256 of
+  `"monero_attestation::HeaderFinalized"`, first 8 bytes; its data is the
+  borsh of `HeaderFinalized { claim, block, height, relayer, acts_for }`).
+* **Reads:** `Expect` is unchanged. A private transaction should read with
+  `ExpectAtLeast` (and declare `declared_records()`), or move to two phases.
+* **Relayer links**, the consumer's half (zXMR's design: a link counts only
+  when both sides name each other, and either side can withdraw alone):
+  * the relayer names whom it relays for here, with `SetActsFor` (the
+    module's `set_acts_for`);
+  * the consumer lists its relayers on its own records (zXMR: the curator
+    on the market record, the operator on the vault record), with calls to
+    add and remove them;
+  * to count a relayer, the consumer reads its stake record (`stake_key`,
+    or the module's `relayer`) and checks `acts_for` names the market's or
+    vault's account; `claimed` and `finalized` are lifetime counts until the
+    relayer withdraws, and an indexer can count per link from the
+    `HeaderFinalized` events, which carry `acts_for` as of finalizing;
+  * zxmr_module exposes the link calls and reads, and the UI's columns
+    read them.
 
 ## Changes from zXMR
 
@@ -267,7 +403,7 @@ API changes, these have to follow. Add yours here.
 
 | Consumer | What it checks | Status |
 |---|---|---|
-| [zXMR](https://github.com/marclawclaw/zxmr): bonded-vault Monero bridge | deposits paid to a vault's reserve (payment proofs), redemptions and handovers paid (justifications), reserve spends (key images), the stall history for its deadlines | prototype, on LEZ v0.4.1; depends on v0.1.0 (crates by tag, `monero_attestation_module` by flake input, this guest deployed) since zxmr 7e20fe7 |
+| [zXMR](https://github.com/marclawclaw/zxmr): bonded-vault Monero bridge | deposits paid to a vault's reserve (payment proofs), redemptions and handovers paid (justifications), reserve spends (key images), the stall history for its deadlines | prototype, on LEZ v0.4.1; depends on v0.1.0 (crates by tag, `monero_attestation_module` by flake input, this guest deployed) since zxmr 7e20fe7; v0.2.0 pending ([Moving from v0.1 to v0.2](#moving-from-v01-to-v02)) |
 | [logos-xmr-fundraise](https://github.com/marclawclaw/logos-xmr-fundraise): a LEZ token sale for XMR | contributions paid to the sale address within a window of Monero heights (payment proofs), the seller's early spends (key images), the stall history for its registration deadline | prototype on LEZ v0.4.1, on v0.1.0's crates; guest built, not deployed |
 
 The section below is copied from zXMR's README.
@@ -519,10 +655,12 @@ headers are fast in the usual case and still disputable.
 Estimates, not measurements. Path 2's numbers are measured at the floor fee
 ([docs/fraud-proofs.md](docs/fraud-proofs.md)).
 
-* **Path 2 costs about 18.2M per header** (claim 7.9M, finalize 10.3M), or
-  about 13.1G a day. Most of it is moving difficulty windows: about 12 KB
-  per header, so the program can check difficulty and each header's proof
-  of work without trusting anyone. Every header has to be relayed, whether
+* **Path 2 costs about 13.8M per header** (claim 6.5M, finalize 7.3M), or
+  about 9.9G a day; 5.5M (3.9G a day) in batches of 8
+  ([Relaying costs](#relaying-costs)); it was 18.3M at v0.1. Most of it
+  is moving the difficulty window, about 12 KB per header, so the program
+  can check difficulty and each header's proof of work without trusting
+  anyone. Every header has to be relayed, whether
   anything needs it or not.
 * **Path 1 can skip most of that.** Markets on a zone attestation already
   trust the zone's sequencers to check RandomX, so they can trust them for

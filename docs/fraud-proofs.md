@@ -307,14 +307,18 @@ toward a target of 5M cycles and 500,000 bytes per 10-second block
 `block_create_timeout`). The figures below are fee units at the floor;
 multiply by base fee ÷ 8 for other fee levels. All are measured on a local
 LEZ v0.4.1 sequencer by `zxmr_smoke fraud` (now `attestation_smoke fraud`), a split of 16, one transaction
-each (the whole table is in zXMR's `program/README.md` [before the move](https://github.com/marclawclaw/zxmr/blob/4e20f9e/program/README.md#fraud-proof-messages)).
+each (the whole table is in zXMR's `program/README.md` [before the move](https://github.com/marclawclaw/zxmr/blob/4e20f9e/program/README.md#fraud-proof-messages)),
+except the relaying rows, which are v0.2.0's, measured in process by
+`attestation_smoke local` (which gives the sequencer's figures exactly; the
+README's [Relaying costs](../README.md#relaying-costs) has v0.1.1's beside them).
 
 | Message | Cycles | Bytes | Fee at the floor |
 |---|---:|---:|---:|
-| Header claim | 0.98M | 13.8 KB | 7.9M |
-| Finalize a header (no checks rerun; two difficulty windows moved) | 1.27M | 25.4 KB | 10.3M |
-| Cache claim with the programs | 1.25M | 32.1 KB | 10.3M |
-| Finalize a cache claim | 0.09M | 0.9 KB | 0.74M |
+| Header claim (parent final / pending) | 0.80M / 0.92M | 13.9 / 14.7 KB | 6.5M / 7.5M |
+| Finalize a header (no checks rerun; the main difficulty window moved) | 0.90M | 13.8 KB | 7.3M |
+| `ClaimHeaders`, 8 headers / `FinalizeAll`, 8 headers | 3.03M / 2.39M | 19.8 / 24.1 KB | 24.4M / 19.3M |
+| Cache claim with the programs | 1.26M | 32.1 KB | 10.3M |
+| Finalize a cache claim | 0.10M | 0.9 KB | 0.77M |
 | Stake, unstake, withdraw | 0.06M | ~1 KB | ~0.45M |
 | Challenge a header claim (a cache claim) | 0.25M (0.14M) | 2.2 KB | 2.0M (1.1M) |
 | Bisect, 15 roots / Choose | 0.11M / 0.12M | 1.8 KB | 0.93M / 1.0M |
@@ -363,8 +367,11 @@ multiple of the floor, and `b` the share of a slashed stake that is burnt:
   pay, not a bound.
 
 **What honest relaying costs.** A header claim plus its finalization is
-about 18.2M at the floor (measured): 13.1G a day, 37G per seed epoch, and
-about 4% of LEZ's target throughput per relayer. Two things follow:
+about 13.8M at the floor (measured; 18.3M before v0.2.0): 9.9G a day, 28G
+per seed epoch, and about 3% of LEZ's target throughput per relayer. In
+batches of 8 (`ClaimHeaders`, `FinalizeAll`) it is 5.5M a header, 3.9G a
+day, at the cost of up to a batch's span (about 15 minutes) more latency.
+Two things follow:
 
 * **Fees.** Nothing pays relayers yet. Operators need headers to prove
   their own deposits and payments, and curators their market's liveness,
@@ -380,9 +387,13 @@ about 4% of LEZ's target throughput per relayer. Two things follow:
   (pruning) and whether the fork now starts too deep, and finalizing
   checks both, closing the claim as stale otherwise. (The future-time
   check is against the claim's `now`, and the clock only moves forward.)
-  It still costs more than the claim: it moves two difficulty windows of
-  about 12 KB, the pending block's and the main chain's. Keeping the window
-  as a delta to its parent's would cut both claim and finalization.
+  Since v0.2.0 it reads no pending window: a pending block's window record
+  is a delta (the blocks pushed since a final block's window, or since a
+  pending one's stored whole every 17th block), which the claim checks
+  difficulty with, and finalizing derives the block's window from its
+  parent's in the chain. What is left is the main chain's window (about
+  12 KB, one record), which each finalized header rewrites; chunking it
+  would save about 0.2M cycles more.
 
 **What watchers earn.** Only when someone lies. If the stakes deter lying,
 watchers earn nothing, the "verifier's dilemma". Watchers here are those
