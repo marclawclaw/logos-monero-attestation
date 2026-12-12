@@ -1,11 +1,11 @@
 //! The attestation's wire format: message tags stay put as messages are
 //! added, and the vault and burn sink are the accounts the guest uses.
 
-use zxmr_attestation_types::{
+use monero_attestation_types::{
     burn_account, burn_seed, pda, state_account, vault_account, AttestationMessage, CacheWork, Claim, HeaderWork,
     PowMode,
 };
-use zxmr_monero::fraud::CacheCommit;
+use monero_lightclient::fraud::CacheCommit;
 
 fn tag(m: &AttestationMessage) -> u8 {
     borsh::to_vec(m).unwrap()[0]
@@ -21,7 +21,7 @@ fn message_tags_are_stable() {
         Submit { now: 0, header: vec![], tx_root: [0; 32], tx_count: 1, claims: c() },
         Prune { blocks: vec![], claims: c() },
         Expect { root: vec![], claims: c() },
-        Apply { key: vec![], expect: None, write: zxmr_attestation_types::Write::Keep },
+        Apply { key: vec![], expect: None, write: monero_attestation_types::Write::Keep },
         Check { key: vec![], value: None },
         Stake { relayer: [1; 32], now: 0, claims: c() },
         Unstake { relayer: [1; 32], now: 0, claims: c() },
@@ -64,7 +64,12 @@ fn message_tags_are_stable() {
             caller: [1; 32],
             now: 0,
             dispute: d,
-            verdict: zxmr_attestation_types::StepVerdict { machine: [0; 32], from: [3; 32], to: [4; 32], cache: None },
+            verdict: monero_attestation_types::StepVerdict {
+                machine: [0; 32],
+                from: [3; 32],
+                to: [4; 32],
+                cache: None,
+            },
             claims: c(),
         },
     ];

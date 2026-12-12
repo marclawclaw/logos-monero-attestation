@@ -100,7 +100,7 @@ impl AttestationConfig {
     /// config's borsh encoding.
     pub fn hash(&self) -> Hash {
         let mut data = Vec::with_capacity(96);
-        data.extend_from_slice(b"zXMR attestation config v1");
+        data.extend_from_slice(b"Monero attestation config v1");
         data.extend_from_slice(&borsh::to_vec(self).expect("encodes"));
         keccak256(&data)
     }

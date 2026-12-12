@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/monero-evidence",
+    "crates/monero-lightclient",
+    "crates/monero-randomx",
+    "crates/monero-attestation-types",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/marclawclaw/logos-monero-attestation"
+
+[workspace.dependencies]
+monero-evidence = { path = "crates/monero-evidence", default-features = false }
+monero-lightclient = { path = "crates/monero-lightclient", default-features = false }
+monero-oxide = { version = "0.1", default-features = false }
+monero-address = { version = "0.1", default-features = false }
+monero-base58 = { version = "0.1", default-features = false }
+# Precomputed basepoint tables: about 3x cheaper fixed-base multiplications
+# in the RISC Zero guest, for some 30 KB of static data.
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+rand_core = { version = "0.6", default-features = false }
+zeroize = { version = "1.5", default-features = false, features = ["alloc"] }
+borsh = { version = "1.5", default-features = false, features = ["derive"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+# Merkle trees, state roots and record seeds. A RISC Zero guest patches it
+# with risc0's accelerated fork (program/methods/guest/Cargo.toml).
+sha2 = { version = "0.10.9", default-features = false }
+randomx-rs = "1.6"
+# Dev only.
+monero-wallet = "0.2"
+hex = "0.4"
+serde_json = "1"
+rand = "0.8"
+
+[profile.release]
+# Arithmetic on balances must never wrap, even in release builds.
+overflow-checks = true

@@ -1,6 +1,6 @@
-//! The zXMR *state attestation* LEZ program: a Monero light client that
+//! The Monero *state attestation* LEZ program: a Monero light client that
 //! markets of the bridge name as their source of Monero chain state (see
-//! `zxmr_monero::attestation`). This crate has its messages, state layout and
+//! `monero_lightclient::attestation`). This crate has its messages, state layout and
 //! dry runs, and the account layout both it and the bridge program use. It
 //! does not depend on LEZ (`lee_core`, risc0): accounts are plain 32-byte
 //! ids, encoded as LEZ's `AccountId` is.
@@ -43,8 +43,8 @@
 //!
 //! In [`PowMode::FraudProof`] headers are not submitted but claimed by
 //! staked relayers and final once no one has shown them false in time
-//! (`zxmr_monero::fraud`; the design is `docs/fraud-proofs.md`). The disputes
-//! run on the RandomX step machine (`zxmr_randomx::fraud::RandomX`), whose
+//! (`monero_lightclient::fraud`; the design is `docs/fraud-proofs.md`). The disputes
+//! run on the RandomX step machine (`monero_randomx::fraud::RandomX`), whose
 //! id the config must name. The messages from [`AttestationMessage::Stake`]
 //! on are this mode's; each carries the records it uses as claims, like
 //! `Submit`.
@@ -57,7 +57,7 @@
 //!   native balance actor `(party, native token program)` as a signer, and
 //!   the root lends that grant to a native `Transfer` (as LEZ's
 //!   `sequencer_stake` program does).
-//! * What a message pays out ([`zxmr_monero::fraud::Settlement`]) leaves the
+//! * What a message pays out ([`monero_lightclient::fraud::Settlement`]) leaves the
 //!   vault by `custody_transfer` under the root's seed, a native `Transfer`
 //!   whose `Credit` to the payee is asynchronous: the transaction declares
 //!   the payee's native balance actor, or the credit fails it.
@@ -74,7 +74,7 @@
 //! bridge's callers do. `Withdraw`, `Timeout`, `CloseDispute`, `Finalize`
 //! and `DropClaim` are open to anyone.
 //!
-//! A message the attestation refuses (an [`zxmr_monero::Error`]) halts the
+//! A message the attestation refuses (an [`monero_lightclient::Error`]) halts the
 //! guest with exit code `1 +` the error's index, so the transaction fails
 //! and pays only the cycles it ran; malformed messages and claims panic.
 //!
@@ -95,12 +95,15 @@ extern crate alloc;
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
+#[cfg(feature = "devnet")]
+pub mod devnet;
+
 use borsh::{BorshDeserialize, BorshSerialize};
-pub use zxmr_monero::attestation::{Attestation, AttestationConfig, AttestationHead, PowMode, StallHistory};
-pub use zxmr_monero::fraud::{
+pub use monero_lightclient::attestation::{Attestation, AttestationConfig, AttestationHead, PowMode, StallHistory};
+pub use monero_lightclient::fraud::{
     CacheCommit, CacheWork, ClaimId, DisputeId, FraudProofParams, HeaderWork, Root as StepRoot, Settlement, StepVerdict,
 };
-use zxmr_monero::{
+use monero_lightclient::{
     chain::{CheckpointEntry, HeaderChain},
     keys::Network,
     store::{StoredChange, StoredKey},
@@ -232,7 +235,7 @@ pub enum AttestationMessage {
     },
     /// Claim (`claimant`, staked, signing) that the cache part from a seed
     /// key ends with a commitment, storing the cache's superscalar programs
-    /// (borsh of the eight `zxmr_randomx::superscalar::Program`s), which
+    /// (borsh of the eight `monero_randomx::superscalar::Program`s), which
     /// must be those the commitment names.
     ClaimCache {
         /// The claimant.
@@ -315,7 +318,7 @@ pub enum AttestationMessage {
         now: u64,
         /// The dispute.
         dispute: DisputeId,
-        /// Borsh of a `zxmr_randomx::Witness`.
+        /// Borsh of a `monero_randomx::Witness`.
         witness: Vec<u8>,
         /// The records used, in key order.
         claims: Vec<Claim>,
@@ -384,7 +387,7 @@ pub enum AttestationMessage {
         dispute: DisputeId,
         /// The dispute's agreed root, which the step starts from.
         from: StepRoot,
-        /// Borsh of a `zxmr_randomx::Witness`.
+        /// Borsh of a `monero_randomx::Witness`.
         witness: Vec<u8>,
         /// For a step that reads the cache's programs (a loop end): the cache
         /// claim's commitments and the programs, checked against them.
@@ -475,7 +478,7 @@ impl AttestationClaims {
     /// that looks up a record not claimed fails. Fails on claims out of
     /// order or malformed.
     pub fn view(&self) -> Result<Attestation, &'static str> {
-        use zxmr_monero::store::Partial;
+        use monero_lightclient::store::Partial;
         let head: AttestationHead = borsh::from_slice(&self.root).map_err(|_| "attestation root encoding")?;
         let mut view = Attestation::partial(head);
         for (i, c) in self.claims.iter().enumerate() {
@@ -506,13 +509,13 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     /// The bare light client it starts.
-    pub fn chain(&self) -> Result<HeaderChain, zxmr_monero::Error> {
+    pub fn chain(&self) -> Result<HeaderChain, monero_lightclient::Error> {
         HeaderChain::from_checkpoint_on(self.network, &self.entries, &self.seeds, self.max_fork_depth)
     }
 
     /// The attestation it starts at LEZ time `now`, checking proofs of work
     /// as `pow` says, on LEZ's millisecond clock.
-    pub fn start(&self, pow: PowMode, now: u64) -> Result<Attestation, zxmr_monero::Error> {
+    pub fn start(&self, pow: PowMode, now: u64) -> Result<Attestation, monero_lightclient::Error> {
         Attestation::start(
             self.network,
             &self.entries,
@@ -557,8 +560,8 @@ pub fn dry_run<T, E>(
     head: &AttestationHead,
     fetch: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, E>,
     f: impl FnMut(&mut Attestation) -> T,
-) -> Result<(T, Attestation, Vec<Claim>), zxmr_monero::store::RunError<E>> {
-    let (out, att, used) = zxmr_monero::store::run_loading(|| Attestation::partial(head.clone()), fetch, f)?;
+) -> Result<(T, Attestation, Vec<Claim>), monero_lightclient::store::RunError<E>> {
+    let (out, att, used) = monero_lightclient::store::run_loading(|| Attestation::partial(head.clone()), fetch, f)?;
     Ok((out, att, used.into_iter().map(|(key, value)| Claim { key, value }).collect()))
 }
 
@@ -622,7 +625,7 @@ pub fn record_account(program_account: &[u8; 32], key: &[u8]) -> [u8; 32] {
 }
 
 /// Whether a stored key is one of the light client's records (tags below
-/// 0x10, see `zxmr_monero::chain::tags`) rather than the bridge's.
+/// 0x10, see `monero_lightclient::chain::tags`) rather than the bridge's.
 pub fn is_chain_key(key: &[u8]) -> bool {
     key.first().is_some_and(|t| *t < 0x10)
 }

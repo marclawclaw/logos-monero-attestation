@@ -1,15 +1,15 @@
-//! The RandomX step machine as `zxmr_monero`'s [`StepMachine`], for the
+//! The RandomX step machine as `monero_lightclient`'s [`StepMachine`], for the
 //! attestation's disputes (feature `fraud-proof`).
 //!
-//! It lives here rather than in `zxmr-monero` so that the attestation's
+//! It lives here rather than in `monero-lightclient` so that the attestation's
 //! dispute core stays independent of any machine (it is tested with a toy
-//! one) and does not pull RandomX into every user of `zxmr-monero`; the
+//! one) and does not pull RandomX into every user of `monero-lightclient`; the
 //! attestation guest enables this feature to settle disputes. The machine
 //! needs nothing from the chain but what the trait passes: the claim's seed
 //! key, the cache commitments, the header's hashing blob, the witness, and
 //! for a loop end the superscalar programs the cache claim stores.
 
-use zxmr_monero::{
+use monero_lightclient::{
     fraud::{CacheCommit, Root, StepMachine},
     Error, Hash,
 };

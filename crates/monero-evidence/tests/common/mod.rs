@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 
 use curve25519_dalek::EdwardsPoint;
+use monero_evidence::sim::{SimTx, SimWallet};
 use monero_oxide::{
     block::{Block, BlockHeader},
     transaction::{Input, NotPruned, Pruned, Timelock, Transaction, TransactionPrefix},
 };
 use monero_wallet::{interface::ScannableBlock, Scanner, ViewPair, WalletOutput};
 use zeroize::Zeroizing;
-use zxmr_monero::sim::{SimTx, SimWallet};
 
 pub fn rng() -> rand::rngs::StdRng {
     use rand::SeedableRng;
@@ -43,7 +43,7 @@ pub fn wallet_scan(wallet: &SimWallet, tx: &SimTx, subaddresses: &[(u32, u32)]) 
         .ignore_additional_timelock()
 }
 
-pub fn subaddress(wallet: &SimWallet, account: u32, index: u32) -> zxmr_monero::keys::Address {
+pub fn subaddress(wallet: &SimWallet, account: u32, index: u32) -> monero_evidence::keys::Address {
     let pair = ViewPair::new(
         monero_oxide::ed25519::Point::from(EdwardsPoint::mul_base(&wallet.spend_secret)),
         Zeroizing::new(monero_oxide::ed25519::Scalar::from(wallet.view_secret)),
@@ -53,7 +53,7 @@ pub fn subaddress(wallet: &SimWallet, account: u32, index: u32) -> zxmr_monero::
         monero_wallet::address::Network::Mainnet,
         monero_wallet::address::SubaddressIndex::new(account, index).unwrap(),
     );
-    zxmr_monero::keys::Address {
+    monero_evidence::keys::Address {
         spend: a.spend().compress().to_bytes(),
         view: a.view().compress().to_bytes(),
         subaddress: true,

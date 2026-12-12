@@ -24,7 +24,7 @@
 //!   the guest runs;
 //! * [`prover`]: a run on full memory with trees and checkpoints, which gives
 //!   roots and witnesses at any step;
-//! * `fraud` (feature `fraud-proof`): the machine as `zxmr_monero`'s
+//! * `fraud` (feature `fraud-proof`): the machine as `monero_lightclient`'s
 //!   `StepMachine`.
 
 #![no_std]

@@ -1,6 +1,6 @@
 //! Merkle branches against monero-oxide's `merkle_root`.
 
-use zxmr_monero::{merkle, Hash};
+use monero_evidence::{merkle, Hash};
 
 fn leaves(n: usize) -> Vec<Hash> {
     (0..n).map(|i| monero_oxide::primitives::keccak256((i as u64).to_le_bytes())).collect()

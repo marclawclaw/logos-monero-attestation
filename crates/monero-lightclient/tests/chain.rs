@@ -2,8 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use monero_oxide::block::BlockHeader;
-use zxmr_monero::{
+use monero_lightclient::{
     chain::{
         seed_height, tags, BlockStatus, ChainHead, ChainView, CheckpointEntry, HeaderChain, PowVerifier,
         DEFAULT_MAX_FORK_DEPTH, KEEP_HEADERS, SEEDHASH_EPOCH_BLOCKS,
@@ -13,6 +12,7 @@ use zxmr_monero::{
     store::{run_loading, Partial, StoredKey},
     Error, Hash,
 };
+use monero_oxide::block::BlockHeader;
 
 /// Accepts a block only if it is checked with this seed.
 struct SeedIs(Hash);

@@ -1,12 +1,12 @@
 //! The step machine against the reference C++ library (`randomx-rs`): random
 //! keys and inputs, and mainnet blocks.
 
+use monero_lightclient::{block::hash_block, difficulty::check_pow, merkle};
 use monero_oxide::block::Block;
+use monero_randomx::{cache, hash};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use randomx_rs::{RandomXCache, RandomXFlag, RandomXVM};
 use serde_json::Value;
-use zxmr_monero::{block::hash_block, difficulty::check_pow, merkle};
-use zxmr_randomx::{cache, hash};
 
 fn reference_vm(key: &[u8]) -> RandomXVM {
     let flags = RandomXFlag::get_recommended_flags();
@@ -35,8 +35,9 @@ fn random_keys_and_inputs_match_the_reference() {
 
 #[test]
 fn mainnet_blocks_match_the_reference_and_meet_their_difficulty() {
-    // The fixture of zxmr-monero's mainnet tests (see tools/fetch_fixtures.py).
-    let f: Value = serde_json::from_str(include_str!("../../zxmr-monero/tests/fixtures/mainnet-3800000.json")).unwrap();
+    // The fixture of monero-lightclient's mainnet tests (see tools/fetch_fixtures.py).
+    let f: Value =
+        serde_json::from_str(include_str!("../../monero-lightclient/tests/fixtures/mainnet-3800000.json")).unwrap();
     let blocks = f["blocks"].as_array().unwrap();
     let seed = hex::decode(blocks[0]["seed_hash"].as_str().unwrap()).unwrap();
     let (ours, _) = cache(&seed).unwrap();

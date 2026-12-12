@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fetch Monero mainnet test fixtures from a monerod JSON-RPC endpoint.
 
-The fixtures are public chain data used by the zxmr-monero tests:
+The fixtures are public chain data used by the monero-lightclient tests and monero-randomx's reference test:
 
 * the headers of the blocks before HEIGHT, enough to anchor a header chain and
   recompute the difficulty of HEIGHT and HEIGHT + 1 (735-block window plus the
@@ -13,7 +13,7 @@ The fixtures are public chain data used by the zxmr-monero tests:
   blob already commits to every transaction hash).
 
 Usage:
-    tools/fetch_fixtures.py [HEIGHT] > crates/zxmr-monero/tests/fixtures/mainnet-HEIGHT.json
+    tools/fetch_fixtures.py [HEIGHT] > crates/monero-lightclient/tests/fixtures/mainnet-HEIGHT.json
 
 The node defaults to MONERO_RPC=https://xmr-node.cakewallet.com:18081.
 """

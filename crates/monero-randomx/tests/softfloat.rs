@@ -4,8 +4,8 @@
 
 use core::arch::asm;
 
+use monero_randomx::softfloat::{self, Rounding};
 use rand::{rngs::StdRng, Rng, SeedableRng};
-use zxmr_randomx::softfloat::{self, Rounding};
 
 #[derive(Clone, Copy, Debug)]
 enum Op {

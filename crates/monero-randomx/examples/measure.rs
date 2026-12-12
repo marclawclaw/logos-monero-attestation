@@ -1,11 +1,11 @@
 //! Measure the step machine: steps per kind, host time, the most lines each
 //! kind of step reads and writes, and the state's encoded size.
 //!
-//! `cargo run --release -p zxmr-randomx --example measure`
+//! `cargo run --release -p monero-randomx --example measure`
 
 use std::{collections::BTreeMap, time::Instant};
 
-use zxmr_randomx::{cache, hash, step, LightMemory, Line, Memory, Region, State, StepKind};
+use monero_randomx::{cache, hash, step, LightMemory, Line, Memory, Region, State, StepKind};
 
 /// Counts the lines each step touches.
 struct Counting<'a, M> {
@@ -73,7 +73,7 @@ fn main() {
     let mut state = State::hash(c.programs.clone(), b"This is a test");
     profile(&mut state, &mut LightMemory::new(&c.memory), &mut table);
     let mut state = State::cache(key).unwrap();
-    let mut full = zxmr_randomx::FullMemory::new();
+    let mut full = monero_randomx::FullMemory::new();
     profile(&mut state, &mut full, &mut table);
     println!("halted cache state: {} bytes", borsh::to_vec(&state).unwrap().len());
     println!("most lines per step (reads, writes) and largest encoded state:");

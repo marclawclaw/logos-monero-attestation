@@ -3,8 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use monero_oxide::{block::BlockHeader, primitives::keccak256};
-use zxmr_monero::{
+use monero_lightclient::{
     attestation::{Attestation, AttestationConfig, AttestationHead, PowMode},
     block::{hash_block, InclusionProof},
     chain::{seed_height, BlockStatus, ChainView, HeaderEntry, SEEDHASH_EPOCH_BLOCKS},
@@ -17,6 +16,7 @@ use zxmr_monero::{
     store::{run_loading, Partial, StoredKey},
     Error, Hash,
 };
+use monero_oxide::{block::BlockHeader, primitives::keccak256};
 
 // ---------------------------------------------------------------------------
 // The toy machine.
@@ -491,7 +491,7 @@ fn the_config_hash_covers_the_fraud_proof_parameters() {
 fn each_mode_takes_its_own_messages() {
     let sim = SimChain::new();
     let entries: Vec<_> = (0..735u64)
-        .map(|i| zxmr_monero::chain::CheckpointEntry {
+        .map(|i| monero_lightclient::chain::CheckpointEntry {
             height: 100 + i,
             hash: [i as u8; 32],
             timestamp: i,
@@ -505,8 +505,15 @@ fn each_mode_takes_its_own_messages() {
         FraudProofParams { split: MAX_SPLIT + 1, ..params(2, Toy.id()) },
         FraudProofParams { burn_bps: 10_001, ..params(2, Toy.id()) },
     ] {
-        let start =
-            Attestation::start(zxmr_monero::keys::Network::Mainnet, &entries, &[], 50, PowMode::FraudProof(bad), 1, 0);
+        let start = Attestation::start(
+            monero_lightclient::keys::Network::Mainnet,
+            &entries,
+            &[],
+            50,
+            PowMode::FraudProof(bad),
+            1,
+            0,
+        );
         assert_eq!(start.err(), Some(Error::BadFraudProofParams));
     }
     // Unchecked takes no claims.
@@ -1608,7 +1615,7 @@ fn a_program_runs_disputes_on_the_records_it_needs() {
         now
     ))
     .unwrap();
-    let programs_key = [&[zxmr_monero::fraud::tags::PROGRAMS][..], &cache].concat();
+    let programs_key = [&[monero_lightclient::fraud::tags::PROGRAMS][..], &cache].concat();
     assert_eq!(stored.records.get(&programs_key), Some(&borsh::to_vec(&key.to_vec()).unwrap()));
     let r = Toy::true_r(&commit, &h.blob);
     let fake_work = HeaderWork { r: [0; 32], steps: HASH_STEPS, cache, parent: None };

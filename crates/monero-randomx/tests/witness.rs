@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use zxmr_randomx::{
+use monero_randomx::{
     cache,
     commit::{self, cache_end, cache_start, hash_end, hash_start},
     machine::ARGON_STEPS,
@@ -156,7 +156,7 @@ fn assert_tamper_refused(root: &[u8; 32], w: &[u8], after: &[u8; 32]) {
 /// boundaries, the last block, every superscalar program and the halted
 /// state; its roots start and end where the claim functions say.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p zxmr-randomx")]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p monero-randomx")]
 fn cache_part_witnesses_verify() {
     let mut run = Run::cache(KEY).unwrap();
     assert_eq!(run.root(), cache_start(KEY).unwrap());
@@ -248,7 +248,7 @@ impl Coverage {
 /// FDIV/FSQRT/CFROUND, and one instruction in every 997. Its roots start at
 /// `hash_start` and end at `hash_end(R)`, with the plain run's `R`.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p zxmr-randomx")]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p monero-randomx")]
 fn hash_part_witnesses_verify() {
     let sealed = sealed();
     let mut run = Run::hash(sealed.clone(), INPUT);
@@ -362,7 +362,7 @@ fn run_plain(state: &mut State, sealed: &SealedCache) {
 /// same as the first time, and a root at a step does not depend on how the
 /// cursor got there.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p zxmr-randomx")]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p monero-randomx")]
 fn checkpoints_give_the_same_roots_and_witnesses() {
     let sealed = sealed();
     let mut run = Run::hash(sealed.clone(), INPUT);
