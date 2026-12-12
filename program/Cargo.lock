@@ -5071,6 +5071,7 @@ dependencies = [
  "monero-attestation-types",
  "monero-lightclient",
  "monero-randomx",
+ "monero_attestation_module",
  "program_loader_core",
  "risc0-binfmt",
  "sequencer_service_rpc",
@@ -5257,6 +5258,21 @@ dependencies = [
  "borsh",
  "monero-lightclient",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "monero_attestation_module"
+version = "0.2.0"
+dependencies = [
+ "borsh",
+ "hex",
+ "monero-attestation-types",
+ "monero-base58",
+ "monero-lightclient",
+ "monero-oxide",
+ "monero-randomx",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

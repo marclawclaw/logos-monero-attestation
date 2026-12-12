@@ -25,7 +25,7 @@ use lee_core::{
     program::{PdaSeed, ProgramEvent, ReceiveInput, Response, SyncMessage},
 };
 use monero_attestation_types::{
-    applies, at_least_checks, burn_account, record_account, record_seed, state_seed, AtLeast, Attestation,
+    applies, at_least_checks, burn_account, burn_seed, record_account, record_seed, state_seed, AtLeast, Attestation,
     AttestationHead, AttestationMessage, CacheCommit, Checkpoint, Claim, DisputeId, Finalized, PowMode, Settlement,
     StepRoot, StepVerdict, Write, HEADER_FINALIZED, MAX_CLOCK_SKEW, MAX_PROVING_SKEW,
 };
@@ -43,6 +43,14 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             return record(input, root_actor, &key, expect, Some(write))
         }
         AttestationMessage::Check { key, value } => return record(input, root_actor, &key, value, None),
+        AttestationMessage::AdmitBurnSink => {
+            assert_eq!(input.from, Some(root_actor), "attestation: the burn sink takes messages from the root alone");
+            assert!(input.is_authorized(), "attestation: the root must name the burn sink's seed");
+            let sink = burn_account(program.value());
+            assert_eq!(*input.receiver.account_id.value(), sink, "attestation: not the burn sink");
+            assert!(input.pre_state.is_empty(), "attestation: the burn sink holds no state");
+            return Response::keep_state();
+        }
         AttestationMessage::ProveStep { caller, now, dispute, from, witness, programs, claims } => {
             return prove_step(input, root_actor, caller, now, dispute, from, &witness, programs, claims)
         }
@@ -340,7 +348,9 @@ impl Root<'_> {
         }
         if paid.burnt > 0 {
             let sink = AccountId::new(burn_account(self.program.value()));
-            response = response.send(custody_transfer(self.vault, seed, sink, paid.burnt));
+            let admit = SyncMessage::new(Actor::new(sink, self.program), &AttestationMessage::AdmitBurnSink)
+                .with_pda_seeds([PdaSeed::new(burn_seed())]);
+            response = response.send(admit).send(custody_transfer(self.vault, seed, sink, paid.burnt));
         }
         response
     }

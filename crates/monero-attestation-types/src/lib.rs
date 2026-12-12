@@ -82,11 +82,15 @@
 //!   the payee's native balance actor, or the credit fails it.
 //! * The burnt share of a slashed stake goes to the *burn sink*, the native
 //!   balance of the program's PDA with seed [`BURN_SEED`]
-//!   ([`burn_account`]). The program never sends a message under that seed,
-//!   and no key exists for a PDA, so nothing can ever move those funds: they
-//!   are out of supply, as LEZ's `sequencer_stake` slashes to a sink no one
-//!   debits. A transaction that burns declares the sink's native actor, with
-//!   `PublicAccountEvidence::Pda` for the sink until it exists.
+//!   ([`burn_account`]). The program never sends the native token program a
+//!   message under that seed, and no key exists for a PDA, so nothing can
+//!   ever move those funds: they are out of supply, as LEZ's
+//!   `sequencer_stake` slashes to a sink no one debits. A transaction that
+//!   burns declares the sink's native actor and its actor under this
+//!   program: the root admits the sink by sending that actor
+//!   [`AttestationMessage::AdmitBurnSink`] under the seed (which keeps its
+//!   empty state), so no `PublicAccountEvidence` is needed even before the
+//!   sink exists.
 //!
 //! A party (relayer, challenger, the party to move in a dispute) signs as
 //! its actor under this program, `(party, attestation program)`, as the
@@ -120,8 +124,9 @@ pub mod devnet;
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use monero_lightclient::attestation::{Attestation, AttestationConfig, AttestationHead, PowMode, StallHistory};
 pub use monero_lightclient::fraud::{
-    CacheCommit, CacheWork, ClaimId, ClaimedHeader, DisputeId, Finalized, FraudProofParams, HeaderFinalized,
-    HeaderWork, Root as StepRoot, Settlement, Stake, StakeStatus, StepVerdict,
+    CacheCommit, CacheWork, ClaimId, ClaimState, ClaimedHeader, Closed, Dispute, DisputeId, Finalized,
+    FraudProofParams, HeaderFinalized, HeaderWork, Party, PendingBlock, Root as StepRoot, Settlement, Stake,
+    StakeStatus, StepVerdict, Work, WorkClaim, CACHE_CLAIMS,
 };
 use monero_lightclient::{
     chain::{tags as chain_tags, CheckpointEntry, HeaderChain},
@@ -485,6 +490,10 @@ pub enum AttestationMessage {
         /// Records, in strictly increasing key order.
         claims: Vec<Claim>,
     },
+    /// From the root alone, to the burn sink's actor under this program,
+    /// under the sink's seed, before a burn: admits the sink's account (so a
+    /// burn needs no `PublicAccountEvidence`) and keeps its empty state.
+    AdmitBurnSink,
 }
 
 impl AttestationMessage {
@@ -492,7 +501,7 @@ impl AttestationMessage {
     pub fn claims(&self) -> Option<&[Claim]> {
         use AttestationMessage::*;
         match self {
-            Initialize { .. } | Apply { .. } | Check { .. } => None,
+            Initialize { .. } | Apply { .. } | Check { .. } | AdmitBurnSink => None,
             Submit { claims, .. }
             | Prune { claims, .. }
             | Expect { claims, .. }
@@ -534,6 +543,39 @@ pub fn stake_key(relayer: &AccountId) -> StoredKey {
 /// main-chain block's hash there.
 pub fn main_key(height: u64) -> StoredKey {
     Table::<u64, Hash>::stored_key(chain_tags::MAIN, &height)
+}
+
+/// The stored key of the index of pending claims at `height`
+/// ([`CACHE_CLAIMS`] for cache claims), which holds a `Vec<ClaimId>`.
+pub fn claims_at_key(height: u64) -> StoredKey {
+    Table::<u64, Vec<ClaimId>>::stored_key(fraud_tags::CLAIMS_AT, &height)
+}
+
+/// The stored key of claim `claim`'s record ([`WorkClaim`]).
+pub fn claim_key(claim: &ClaimId) -> StoredKey {
+    Table::<ClaimId, WorkClaim>::stored_key(fraud_tags::CLAIM, claim)
+}
+
+/// The stored key of the marker of a claim closed without becoming final
+/// ([`Closed`]).
+pub fn closed_key(claim: &ClaimId) -> StoredKey {
+    Table::<ClaimId, Closed>::stored_key(fraud_tags::CLOSED, claim)
+}
+
+/// The stored key of the pending block `block`'s record ([`PendingBlock`]).
+pub fn pending_key(block: &Hash) -> StoredKey {
+    Table::<Hash, PendingBlock>::stored_key(fraud_tags::PENDING, block)
+}
+
+/// The stored key of dispute `id`'s record ([`Dispute`]).
+pub fn dispute_key(id: &DisputeId) -> StoredKey {
+    Table::<DisputeId, Dispute>::stored_key(fraud_tags::DISPUTE, id)
+}
+
+/// The stored key of the list of `claim`'s challengers with open disputes,
+/// a `Vec<AccountId>`.
+pub fn challengers_key(claim: &ClaimId) -> StoredKey {
+    Table::<ClaimId, Vec<AccountId>>::stored_key(fraud_tags::CHALLENGERS, claim)
 }
 
 /// Why an [`AttestationMessage::ExpectAtLeast`] does not hold.

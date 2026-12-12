@@ -303,12 +303,24 @@ pub mod tags {
     pub const STAKE: u8 = 0x0c;
     /// The superscalar programs a cache claim stores, by claim id.
     pub const PROGRAMS: u8 = 0x0d;
+    /// The pending claims at each height ([`super::FraudState::claims_at`]):
+    /// header claims at their block's height, cache claims at
+    /// [`super::CACHE_CLAIMS`]. Watchers read it to find claims to check.
+    pub const CLAIMS_AT: u8 = 0x0e;
+    /// The challengers of each claim with open disputes
+    /// ([`super::FraudState::challengers`]), by claim id: a claimant reads it
+    /// to find the disputes it must answer.
+    pub const CHALLENGERS: u8 = 0x0f;
 
     /// Whether `tag` is one of these.
     pub fn contains(tag: u8) -> bool {
-        (PENDING..=PROGRAMS).contains(&tag)
+        (PENDING..=CHALLENGERS).contains(&tag)
     }
 }
+
+/// The [`tags::CLAIMS_AT`] slot of pending cache claims (header claims are
+/// at their block's height).
+pub const CACHE_CLAIMS: u64 = u64::MAX;
 
 /// A block with at least one header claim and not final when first claimed:
 /// what its children are checked against, and what finalizing it adds to
@@ -675,6 +687,8 @@ pub struct FraudState {
     disputes: Table<DisputeId, Dispute>,
     stakes: Table<AccountId, Stake>,
     programs: Table<ClaimId, Vec<u8>>,
+    claims_at: Table<u64, Vec<ClaimId>>,
+    challengers: Table<ClaimId, Vec<AccountId>>,
     /// The window up to the block last claimed, kept in memory only: its
     /// child, next in a batch, starts from it.
     last_window: Option<(Hash, Window)>,
@@ -691,6 +705,8 @@ impl FraudState {
             disputes: Table::new(),
             stakes: Table::new(),
             programs: Table::new(),
+            claims_at: Table::new(),
+            challengers: Table::new(),
             last_window: None,
         }
     }
@@ -705,6 +721,8 @@ impl FraudState {
             disputes: Table::partial(),
             stakes: Table::partial(),
             programs: Table::partial(),
+            claims_at: Table::partial(),
+            challengers: Table::partial(),
             last_window: None,
         }
     }
@@ -744,6 +762,58 @@ impl FraudState {
         self.programs.get(cache_claim).map(Vec::as_slice)
     }
 
+    /// The pending claims at `height`: header claims of blocks at that
+    /// height, or at [`CACHE_CLAIMS`] the cache claims, in the order made.
+    pub fn claims_at(&self, height: u64) -> &[ClaimId] {
+        self.claims_at.get(&height).map_or(&[], Vec::as_slice)
+    }
+
+    /// The challengers of `claim`'s open disputes, in the order they
+    /// challenged: dispute `(claim, challenger)` for each.
+    pub fn challengers(&self, claim: &ClaimId) -> &[AccountId] {
+        self.challengers.get(claim).map_or(&[], Vec::as_slice)
+    }
+
+    /// Index the new pending claim `id` at `slot`.
+    fn index(&mut self, slot: u64, id: ClaimId) {
+        let mut ids = self.claims_at.get(&slot).cloned().unwrap_or_default();
+        ids.push(id);
+        self.claims_at.insert(slot, ids);
+    }
+
+    /// Take `id` out of the index at `slot`.
+    fn unindex(&mut self, slot: u64, id: &ClaimId) {
+        let Some(mut ids) = self.claims_at.get(&slot).cloned() else { return };
+        ids.retain(|i| i != id);
+        if ids.is_empty() {
+            self.claims_at.remove(&slot);
+        } else {
+            self.claims_at.insert(slot, ids);
+        }
+    }
+
+    /// The index slot of a pending claim.
+    fn slot(&self, claim: &WorkClaim) -> Option<u64> {
+        match claim.work {
+            Work::Cache { .. } => Some(CACHE_CLAIMS),
+            Work::Header { block, .. } => self.pending.get(&block).map(|b| b.entry.height),
+        }
+    }
+
+    /// The dispute `(claim, challenger)` is open, or no longer.
+    fn set_challenger(&mut self, claim: &ClaimId, challenger: &AccountId, open: bool) {
+        let mut c = self.challengers.get(claim).cloned().unwrap_or_default();
+        c.retain(|a| a != challenger);
+        if open {
+            c.push(*challenger);
+        }
+        if c.is_empty() {
+            self.challengers.remove(claim);
+        } else {
+            self.challengers.insert(*claim, c);
+        }
+    }
+
     pub(crate) fn records(&self, out: &mut Vec<StoredChange>) {
         self.pending.stored_records(tags::PENDING, out);
         self.windows.stored_records(tags::PENDING_WINDOW, out);
@@ -752,6 +822,8 @@ impl FraudState {
         self.disputes.stored_records(tags::DISPUTE, out);
         self.stakes.stored_records(tags::STAKE, out);
         self.programs.stored_records(tags::PROGRAMS, out);
+        self.claims_at.stored_records(tags::CLAIMS_AT, out);
+        self.challengers.stored_records(tags::CHALLENGERS, out);
     }
 
     pub(crate) fn settle(&mut self) {
@@ -762,6 +834,8 @@ impl FraudState {
         self.disputes.settle();
         self.stakes.settle();
         self.programs.settle();
+        self.claims_at.settle();
+        self.challengers.settle();
     }
 
     pub(crate) fn load(&mut self, tag: u8, key: &[u8], value: Option<&[u8]>) -> Result<(), StoreError> {
@@ -773,6 +847,8 @@ impl FraudState {
             tags::DISPUTE => self.disputes.load_stored(key, value),
             tags::STAKE => self.stakes.load_stored(key, value),
             tags::PROGRAMS => self.programs.load_stored(key, value),
+            tags::CLAIMS_AT => self.claims_at.load_stored(key, value),
+            tags::CHALLENGERS => self.challengers.load_stored(key, value),
             _ => Err(StoreError::UnknownTag),
         }
     }
@@ -785,6 +861,8 @@ impl FraudState {
         self.disputes.stored_misses(tags::DISPUTE, out);
         self.stakes.stored_misses(tags::STAKE, out);
         self.programs.stored_misses(tags::PROGRAMS, out);
+        self.claims_at.stored_misses(tags::CLAIMS_AT, out);
+        self.challengers.stored_misses(tags::CHALLENGERS, out);
     }
 
     pub(crate) fn make_strict(&mut self) {
@@ -795,6 +873,8 @@ impl FraudState {
         self.disputes.make_strict(tags::DISPUTE);
         self.stakes.make_strict(tags::STAKE);
         self.programs.make_strict(tags::PROGRAMS);
+        self.claims_at.make_strict(tags::CLAIMS_AT);
+        self.challengers.make_strict(tags::CHALLENGERS);
     }
 
     pub(crate) fn changes(&self, out: &mut Vec<StoredChange>) {
@@ -805,6 +885,8 @@ impl FraudState {
         self.disputes.stored_changes(tags::DISPUTE, out);
         self.stakes.stored_changes(tags::STAKE, out);
         self.programs.stored_changes(tags::PROGRAMS, out);
+        self.claims_at.stored_changes(tags::CLAIMS_AT, out);
+        self.challengers.stored_changes(tags::CHALLENGERS, out);
     }
 
     /// The seed hash of a block at `height` whose parent is the pending
@@ -968,6 +1050,9 @@ impl FraudState {
 
     /// Close the pending claim `id` as `how`.
     fn close(&mut self, id: &ClaimId, claim: &WorkClaim, how: Closed) {
+        if let Some(slot) = self.slot(claim) {
+            self.unindex(slot, id);
+        }
         self.claims.remove(id);
         self.closed.insert(*id, how);
         self.release_stake(&claim.claimant);
@@ -1099,6 +1184,7 @@ impl Attestation {
         let claimed = Work::Cache { key: work.key, commit: work.commit };
         let id = self.fraud.open_claim(claimant, claimed, work.steps, now)?;
         self.fraud.programs.insert(id, programs.to_vec());
+        self.fraud.index(CACHE_CLAIMS, id);
         Ok(id)
     }
 
@@ -1188,6 +1274,7 @@ impl Attestation {
         }
         let claimed = Work::Header { block: hash, parent, cache: work.cache, r: work.r };
         let id = self.fraud.open_claim(claimant, claimed, work.steps, now)?;
+        self.fraud.index(block.entry.height, id);
         if let Some((record, child)) = window {
             self.fraud.windows.insert(hash, record);
             self.fraud.last_window = Some((hash, child));
@@ -1266,6 +1353,7 @@ impl Attestation {
         }
         c.open += 1;
         self.fraud.claims.insert(*claim, c);
+        self.fraud.set_challenger(claim, challenger, true);
         Ok(id)
     }
 
@@ -1447,6 +1535,7 @@ impl Attestation {
             return Err(Error::DisputeLive);
         }
         self.fraud.disputes.remove(id);
+        self.fraud.set_challenger(&id.0, &id.1, false);
         Ok(Settlement::pay(id.1, d.bond))
     }
 
@@ -1458,6 +1547,7 @@ impl Attestation {
         let p = self.fraud_params()?;
         let d = self.fraud.disputes.remove(id).ok_or(Error::UnknownDispute)?;
         let mut c = *self.fraud.claims.get(&id.0).ok_or(Error::UnknownClaim)?;
+        self.fraud.set_challenger(&id.0, &id.1, false);
         match winner {
             Party::Claimant => {
                 c.open -= 1;
@@ -1508,6 +1598,7 @@ impl Attestation {
             c.state = ClaimState::Final;
             self.fraud.claims.insert(*id, c);
             self.fraud.release_stake(&c.claimant);
+            self.fraud.unindex(CACHE_CLAIMS, id);
             return Ok(Finalized::Cache);
         };
         match self.fraud.claims.get(&cache) {
@@ -1549,6 +1640,7 @@ impl Attestation {
             return Ok(Finalized::Stale);
         }
         self.fraud.claims.remove(id);
+        self.fraud.unindex(b.entry.height, id);
         self.fraud.release_stake(&c.claimant);
         self.fraud.release_block(&block);
         if !added {

@@ -86,15 +86,21 @@ fn message_tags_are_stable() {
         },
         FinalizeAll { now: 0, ids: vec![[1; 32]], claims: c() },
         ExpectAtLeast { config: [0; 32], min_tip_height: 1, main: vec![(1, [2; 32])], claims: c() },
+        AdmitBurnSink,
     ];
-    // Tags 0 to 21 were v0.1's; v0.2 appended the rest.
+    // Tags 0 to 21 were v0.1's, 22 to 25 v0.2's; v0.3 appended the rest.
     assert_eq!(tag(&messages[21]), 21);
+    assert_eq!(tag(&messages[25]), 25);
     for (i, m) in messages.iter().enumerate() {
         assert_eq!(usize::from(tag(m)), i, "{m:?}");
         let back: AttestationMessage = borsh::from_slice(&borsh::to_vec(m).unwrap()).unwrap();
         assert_eq!(&back, m);
         let claims = m.claims();
-        assert_eq!(claims.is_some(), !matches!(m, Initialize { .. } | Apply { .. } | Check { .. }), "{m:?}");
+        assert_eq!(
+            claims.is_some(),
+            !matches!(m, Initialize { .. } | Apply { .. } | Check { .. } | AdmitBurnSink),
+            "{m:?}"
+        );
         assert!(claims.is_none_or(|c| c.len() == 1));
     }
 }
