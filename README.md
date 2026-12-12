@@ -288,8 +288,6 @@ From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob
   check another's image id and immutability; a consumer records the
   attestation's image id as its deployer declared it.
 
-## Changes from zXMR
-
 ## Relaying costs
 
 Measured by `attestation_smoke local` (each message as LEZ v0.4.1's
