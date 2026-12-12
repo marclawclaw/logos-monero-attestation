@@ -266,7 +266,7 @@ dependencies = [
 [[package]]
 name = "monero-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-monero-attestation?tag=v0.1.1#b020afd0e53efa4892fca6fed4a2fb7b9cb65a27"
+source = "git+https://github.com/marclawclaw/logos-monero-attestation?tag=v0.2.0#e194f8b04b64c74b9f49671366e243711d112985"
 dependencies = [
  "borsh",
  "monero-lightclient",
@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "monero-evidence"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-monero-attestation?tag=v0.1.1#b020afd0e53efa4892fca6fed4a2fb7b9cb65a27"
+source = "git+https://github.com/marclawclaw/logos-monero-attestation?tag=v0.2.0#e194f8b04b64c74b9f49671366e243711d112985"
 dependencies = [
  "borsh",
  "curve25519-dalek",
@@ -387,7 +387,7 @@ dependencies = [
 [[package]]
 name = "monero-lightclient"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-monero-attestation?tag=v0.1.1#b020afd0e53efa4892fca6fed4a2fb7b9cb65a27"
+source = "git+https://github.com/marclawclaw/logos-monero-attestation?tag=v0.2.0#e194f8b04b64c74b9f49671366e243711d112985"
 dependencies = [
  "borsh",
  "monero-evidence",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "monero_attestation_module"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "borsh",
  "hex",

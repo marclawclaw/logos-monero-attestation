@@ -35,6 +35,19 @@ impl Node for RpcNode {
     }
 }
 
+/// No node: for the calls that need none.
+struct NoNode;
+
+impl Node for NoNode {
+    fn json_rpc(&self, method: &str, _: Value) -> Result<Value> {
+        Err(format!("no node for {method}"))
+    }
+
+    fn endpoint(&self, path: &str, _: Value) -> Result<Value> {
+        Err(format!("no node for {path}"))
+    }
+}
+
 /// LEZ with an attestation program in memory: its root and one account per
 /// record.
 #[derive(Clone, Default)]
@@ -51,7 +64,11 @@ struct Store {
 impl MemoryLez {
     /// An attestation program started from `checkpoint`.
     fn new(checkpoint: &Checkpoint) -> Self {
-        let att = checkpoint.start(PowMode::Unchecked, now()).unwrap();
+        Self::of(&checkpoint.start(PowMode::Unchecked, now()).unwrap())
+    }
+
+    /// The attestation program holding `att`.
+    fn of(att: &Attestation) -> Self {
         let lez = MemoryLez::default();
         let mut s = lez.0.borrow_mut();
         s.root = borsh::to_vec(&att.head()).unwrap();
@@ -60,12 +77,10 @@ impl MemoryLez {
         lez
     }
 
-    /// Run a `Submit` as the program does: on its claims alone, each of which
-    /// must be declared and hold what the record holds.
+    /// Run a `Submit` or a `SetActsFor` as the program does: on its claims
+    /// alone, each of which must be declared and hold what the record holds.
     fn submit(&self, declared: &[(String, String)], signers: &[bool], m: AttestationMessage) -> Result<Value> {
-        let AttestationMessage::Submit { now, header, tx_root, tx_count, claims } = m else {
-            return Err("the module sends only Submit".into());
-        };
+        let claims = m.claims().ok_or("no claims")?.to_vec();
         let program = hex::encode(ATTESTATION);
         assert_eq!(declared[0], (hex::encode(state_account(&ATTESTATION)), program.clone()));
         assert_eq!((&declared[1], signers[1]), (&(hex::encode(RELAYER), program.clone()), true), "the relayer signs");
@@ -83,7 +98,17 @@ impl MemoryLez {
             att.load(&c.key, c.value.as_deref()).map_err(|e| format!("{e:?}"))?;
         }
         att.make_strict();
-        att.submit_header(&header, &tx_root, tx_count, now).map_err(|e| format!("{e:?}"))?;
+        match m {
+            AttestationMessage::Submit { now, header, tx_root, tx_count, .. } => {
+                att.submit_header(&header, &tx_root, tx_count, now).map(|_| ())
+            }
+            AttestationMessage::SetActsFor { relayer, acts_for, .. } => {
+                assert_eq!(relayer, RELAYER);
+                att.set_acts_for(&relayer, acts_for)
+            }
+            m => return Err(format!("the module sends only Submit and SetActsFor, not {m:?}")),
+        }
+        .map_err(|e| format!("{e:?}"))?;
         let mut changes = Vec::new();
         att.changes(&mut changes);
         for (key, _, write) in applies(&claims, changes).map_err(|k| format!("unclaimed {k:02x?}"))? {
@@ -204,4 +229,46 @@ fn the_module_relays_and_places_a_payment() {
     // Evidence round-trips as the borsh another module decodes.
     let back: monero_attestation_module::Evidence = borsh::from_slice(&borsh::to_vec(&e).unwrap()).unwrap();
     assert_eq!(back, e);
+}
+
+/// A relayer's standing on a fraud-proof attestation, read from its stake
+/// record, and the account it relays for, set by the module as the
+/// configured account.
+#[test]
+fn a_relayer_reads_and_sets_whom_it_relays_for() {
+    let sim = monero_lightclient::sim::SimChain::new();
+    let params = monero_attestation_types::FraudProofParams {
+        machine: [1; 32],
+        challenge_window: 1000,
+        response_window: 1000,
+        stake: 5000,
+        burn_bps: 5000,
+        withdraw_delay: 1000,
+        challenger_bond: 100,
+        split: 16,
+    };
+    let mut att = Attestation::from_chain(sim.chain, PowMode::FraudProof(params), 1000, now());
+    att.stake(&RELAYER, now()).unwrap();
+    let lez = MemoryLez::of(&att);
+    let config =
+        Config { network: "regtest".into(), account: hex::encode(RELAYER), attestation: hex::encode(ATTESTATION) };
+    let m = MoneroAttestation { node: NoNode, lez: lez.clone(), config };
+
+    let s = m.relayer(&ATTESTATION, &RELAYER).unwrap().unwrap();
+    assert_eq!((s.amount, s.pending, s.claimed, s.finalized, s.acts_for), (5000, 0, 0, 0, None));
+    assert_eq!(m.relayer(&ATTESTATION, &[9; 32]).unwrap(), None);
+    let bridge = [0xb7; 32];
+    m.set_acts_for(Some(bridge)).unwrap();
+    assert_eq!(lez.0.borrow().submitted, 1);
+    let s = m.relayer(&ATTESTATION, &RELAYER).unwrap().unwrap();
+    assert_eq!(s.acts_for, Some(bridge));
+    let v = monero_attestation_module::relayer_json(&RELAYER, Some(&s));
+    assert_eq!(v["actsFor"], hex::encode(bridge));
+    assert_eq!(
+        (v["staked"].as_bool(), v["status"].as_str(), v["amount"].as_str()),
+        (Some(true), Some("active"), Some("5000"))
+    );
+    assert_eq!(monero_attestation_module::relayer_json(&[9; 32], None)["staked"], false);
+    m.set_acts_for(None).unwrap();
+    assert_eq!(m.relayer(&ATTESTATION, &RELAYER).unwrap().unwrap().acts_for, None);
 }

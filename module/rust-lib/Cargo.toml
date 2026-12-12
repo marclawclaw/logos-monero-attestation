@@ -1,6 +1,6 @@
 [package]
 name = "monero_attestation_module"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Logos core module for Monero on LEZ: relays headers to a state attestation program, reads it, and builds the inclusion evidence of Monero transactions."
 license = "MIT OR Apache-2.0"
@@ -19,8 +19,8 @@ crate-type = ["staticlib", "rlib"]
 # and this crate at one tag sees one source. logos-module-builder copies only
 # rust-lib/ into its build, so a path dependency would not resolve there.
 # Release order: README, "Releasing".
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0" }
 monero-oxide = { version = "0.1", features = ["std"] }
 monero-base58 = "0.1"
 borsh = "1.5"
@@ -35,4 +35,4 @@ default = ["logos_module"]
 logos_module = ["dep:logos-rust-sdk"]
 
 [dev-dependencies]
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1", features = ["sim"] }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.2.0", features = ["sim"] }

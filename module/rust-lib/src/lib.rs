@@ -13,7 +13,11 @@
 //!   attestation ([`MoneroAttestation::relay`]), reading its root (tip,
 //!   published config, stall history: [`MoneroAttestation::head`]), and
 //!   checking where it places a transaction and how deep
-//!   ([`MoneroAttestation::place`]).
+//!   ([`MoneroAttestation::place`]);
+//! * a relayer's standing on a fraud-proof attestation: its stake, the
+//!   header claims it made and those that finalized, and the account it
+//!   says it relays for ([`MoneroAttestation::relayer`]), which the
+//!   configured account sets for itself ([`MoneroAttestation::set_acts_for`]).
 //!
 //! It knows nothing of any program that reads the attestation. A program's
 //! own client (`zxmr_module` for the bridge) asks it for evidence and builds
@@ -32,8 +36,8 @@
 use std::collections::BTreeSet;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use monero_attestation_types::{dry_run, record_account, AttestationMessage};
-pub use monero_attestation_types::{state_account, AccountId, AttestationHead, Checkpoint};
+use monero_attestation_types::{dry_run, record_account, stake_key, AttestationMessage};
+pub use monero_attestation_types::{state_account, AccountId, AttestationHead, Checkpoint, Stake, StakeStatus};
 pub use monero_lightclient::{
     block::InclusionProof,
     chain::{ChainView, Inclusion},
@@ -336,6 +340,36 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         Ok((from, to))
     }
 
+    /// The relayer `relayer`'s stake record on the attestation program
+    /// `attestation`: its stake and status, its pending claims, the header
+    /// claims it made and those whose finalizing added their block, and the
+    /// account it says it relays for. `None` if it has no stake (never
+    /// staked, or withdrew: the counts go with the record).
+    pub fn relayer(&self, attestation: &AccountId, relayer: &AccountId) -> Result<Option<Stake>> {
+        match self.record_of(attestation, &stake_key(relayer))? {
+            Some(bytes) => borsh::from_slice(&bytes).map(Some).map_err(|e| format!("stake record: {e}")),
+            None => Ok(None),
+        }
+    }
+
+    /// Name the account the configured account relays for on the
+    /// configured attestation (`None`: none), as the configured account:
+    /// the attestation's half of a relayer link, which another program's
+    /// records name back. The account must be staked there.
+    pub fn set_acts_for(&self, acts_for: Option<AccountId>) -> Result<()> {
+        let attestation = self.config.attestation()?;
+        let relayer = self.config.account_id()?;
+        let head = self.head(&attestation)?;
+        let (out, _, claims) =
+            dry_run(&head, |key| self.record_of(&attestation, key), |a| a.set_acts_for(&relayer, acts_for))
+                .map_err(|e| format!("dry run: {e:?}"))?;
+        out.map_err(|e| format!("refused: {e:?}"))?;
+        let mut actors = vec![(state_account(&attestation), attestation, false), (relayer, attestation, true)];
+        actors.extend(claims.iter().map(|cl| (record_account(&attestation, &cl.key), attestation, false)));
+        self.send(actors, &AttestationMessage::SetActsFor { relayer, acts_for, claims })?;
+        Ok(())
+    }
+
     /// Send `message` to the actor `actors[0]`, declaring each actor as
     /// `(account, program, signs)`.
     fn send(&self, actors: Vec<(AccountId, AccountId, bool)>, message: &impl BorshSerialize) -> Result<Value> {
@@ -362,6 +396,32 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     fn actor_state(&self, account: &AccountId, program: &AccountId) -> Result<Option<Vec<u8>>> {
         actor_state(&self.lez, account, program)
     }
+}
+
+/// A relayer's standing as the module's calls give it (`relayer`).
+pub fn relayer_json(relayer: &AccountId, stake: Option<&Stake>) -> Value {
+    let Some(s) = stake else {
+        return serde_json::json!({ "relayer": hex::encode(relayer), "staked": false });
+    };
+    let (status, since) = match s.status {
+        StakeStatus::Active => ("active", None),
+        StakeStatus::Leaving { since } => ("leaving", Some(since)),
+        StakeStatus::Slashed => ("slashed", None),
+    };
+    let mut v = serde_json::json!({
+        "relayer": hex::encode(relayer),
+        "staked": true,
+        "amount": s.amount.to_string(),
+        "status": status,
+        "pending": s.pending,
+        "claimed": s.claimed,
+        "finalized": s.finalized,
+        "actsFor": s.acts_for.map(hex::encode),
+    });
+    if let Some(since) = since {
+        v["since"] = since.into();
+    }
+    v
 }
 
 /// `program`'s state on `account`, read through `lez`, if it has any.
