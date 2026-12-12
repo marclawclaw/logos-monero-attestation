@@ -32,22 +32,22 @@
 use std::collections::BTreeSet;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use zxmr_attestation_types::{dry_run, record_account, AttestationMessage};
-pub use zxmr_attestation_types::{state_account, AccountId, AttestationHead, Checkpoint};
-pub use zxmr_monero::{
+use monero_attestation_types::{dry_run, record_account, AttestationMessage};
+pub use monero_attestation_types::{state_account, AccountId, AttestationHead, Checkpoint};
+pub use monero_lightclient::{
     block::InclusionProof,
     chain::{ChainView, Inclusion},
     keys::Network,
     tx::TxEvidence,
     Hash,
 };
-use zxmr_monero::{
+use monero_lightclient::{
     chain::{seed_height, CheckpointEntry},
     difficulty::DIFFICULTY_BLOCKS_COUNT,
     merkle,
 };
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub mod view;
 

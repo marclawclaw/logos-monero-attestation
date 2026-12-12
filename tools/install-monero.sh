@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Install the Monero CLI (monerod, monero-wallet-rpc, monero-wallet-cli) into
 # PREFIX (default ~/.local/monero), checking the release against the SHA-256
-# that binaryFate signed. Used by CI for the regtest tests; the same pins are
-# in ContainerFile.monero-dev.
+# that binaryFate signed. Used by CI for the module's regtest test.
 #
 # Usage: tools/install-monero.sh [PREFIX]    then add PREFIX to PATH.
 set -euo pipefail

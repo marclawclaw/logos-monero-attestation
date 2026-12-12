@@ -264,6 +264,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "monero-attestation-types"
+version = "0.1.0"
+source = "git+https://github.com/marclawclaw/logos-monero-attestation?rev=b020afd0e53efa4892fca6fed4a2fb7b9cb65a27#b020afd0e53efa4892fca6fed4a2fb7b9cb65a27"
+dependencies = [
+ "borsh",
+ "monero-lightclient",
+ "sha2",
+]
+
+[[package]]
 name = "monero-base58"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -351,12 +361,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "monero-evidence"
+version = "0.1.0"
+source = "git+https://github.com/marclawclaw/logos-monero-attestation?rev=b020afd0e53efa4892fca6fed4a2fb7b9cb65a27#b020afd0e53efa4892fca6fed4a2fb7b9cb65a27"
+dependencies = [
+ "borsh",
+ "curve25519-dalek",
+ "monero-address",
+ "monero-base58",
+ "monero-oxide",
+ "rand_core",
+ "serde",
+ "zeroize",
+]
+
+[[package]]
 name = "monero-io"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9f1a95e908282938246cd0206ee37dcbb8b8317b38c32f6760f7483eff8adb"
 dependencies = [
  "std-shims",
+]
+
+[[package]]
+name = "monero-lightclient"
+version = "0.1.0"
+source = "git+https://github.com/marclawclaw/logos-monero-attestation?rev=b020afd0e53efa4892fca6fed4a2fb7b9cb65a27#b020afd0e53efa4892fca6fed4a2fb7b9cb65a27"
+dependencies = [
+ "borsh",
+ "monero-evidence",
+ "monero-oxide",
+ "serde",
 ]
 
 [[package]]
@@ -408,12 +444,12 @@ dependencies = [
  "borsh",
  "hex",
  "logos-rust-sdk",
+ "monero-attestation-types",
  "monero-base58",
+ "monero-lightclient",
  "monero-oxide",
  "serde",
  "serde_json",
- "zxmr-monero",
- "zxmr_attestation_types",
 ]
 
 [[package]]
@@ -735,28 +771,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zxmr-monero"
-version = "0.1.0"
-source = "git+https://github.com/marclawclaw/zxmr?rev=d66886c#d66886c9b418457dd582ca1dbe4e91c57a10f7af"
-dependencies = [
- "borsh",
- "curve25519-dalek",
- "monero-address",
- "monero-base58",
- "monero-oxide",
- "rand_core",
- "serde",
- "zeroize",
-]
-
-[[package]]
-name = "zxmr_attestation_types"
-version = "0.1.0"
-source = "git+https://github.com/marclawclaw/zxmr?rev=d66886c#d66886c9b418457dd582ca1dbe4e91c57a10f7af"
-dependencies = [
- "borsh",
- "sha2",
- "zxmr-monero",
-]

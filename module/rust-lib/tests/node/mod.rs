@@ -1,6 +1,6 @@
 //! A Monero regtest node with wallets, driven over JSON-RPC.
 //!
-//! Needs `monerod` and `monero-wallet-rpc` on `PATH`. Set `ZXMR_REGTEST_KEEP=1`
+//! Needs `monerod` and `monero-wallet-rpc` on `PATH`. Set `MONERO_REGTEST_KEEP=1`
 //! to keep the data directory (logs included) after the test.
 
 #![allow(dead_code)]
@@ -14,14 +14,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use monero_oxide::block::Block;
-use serde_json::{json, Value};
-use zxmr_monero::{
+use monero_lightclient::{
     chain::{CheckpointEntry, HeaderChain},
     merkle,
     sim::UncheckedPow,
     Hash,
 };
+use monero_oxide::block::Block;
+use serde_json::{json, Value};
 
 pub struct Regtest {
     dir: PathBuf,
@@ -78,7 +78,7 @@ pub fn hash(hex_str: &str) -> Hash {
 impl Regtest {
     /// Start `monerod --regtest` (fixed difficulty 1, offline) in a fresh directory.
     pub fn start(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("zxmr-regtest-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("monero-attestation-regtest-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let port = free_port();
@@ -166,7 +166,7 @@ impl Regtest {
     /// A light client checkpointed on the last 735 blocks.
     pub fn light_client(&self) -> HeaderChain {
         let top = self.height() - 1;
-        let start = top + 1 - zxmr_monero::difficulty::DIFFICULTY_BLOCKS_COUNT as u64;
+        let start = top + 1 - monero_lightclient::difficulty::DIFFICULTY_BLOCKS_COUNT as u64;
         let r = self.rpc("get_block_headers_range", json!({"start_height": start, "end_height": top}));
         let checkpoint: Vec<CheckpointEntry> = r["headers"]
             .as_array()
@@ -211,7 +211,7 @@ impl Drop for Regtest {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if std::env::var_os("ZXMR_REGTEST_KEEP").is_none() {
+        if std::env::var_os("MONERO_REGTEST_KEEP").is_none() {
             let _ = std::fs::remove_dir_all(&self.dir);
         } else {
             eprintln!("regtest data kept in {}", self.dir.display());
