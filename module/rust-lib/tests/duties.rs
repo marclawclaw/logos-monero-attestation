@@ -1,0 +1,558 @@
+//! The duties on a `FraudProof` attestation, against an in-memory LEZ that
+//! runs every message as the program does (its claims alone, each declared
+//! and fresh; deposits, payouts and burns on native balances, each account
+//! declared) and a devnet chain as the node. RandomX is real, at
+//! difficulty 1.
+//!
+//! An honest relayer module claims the node's headers and defends them; a
+//! forger claims a forged header by hand; a watcher module finds it, refuses
+//! to challenge a true claim, challenges the forged one when asked and plays
+//! the dispute to the end, its duties reloaded midway; a wrongful
+//! challenger loses its bond to the relayer's defence.
+//!
+//! `cargo test --no-default-features --test duties` (release builds of
+//! RandomX: see `[profile.dev.package.monero-randomx]`).
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
+
+use monero_attestation_module::{
+    duties::{self, Duties, DutyEvent, Outcome, Reason, Role},
+    state_account, AccountId, Block, Config, Lez, MoneroAttestation, Node, Result,
+};
+use monero_attestation_types::{
+    applies, burn_account,
+    devnet::{self, Relay},
+    dry_run, record_account, Attestation, AttestationHead, AttestationMessage, Checkpoint, DisputeId, FraudProofParams,
+    HeaderWork, Party, PowMode, Settlement, StakeStatus, Write,
+};
+use monero_lightclient::{block::hash_block, chain::seed_height, fraud::StepMachine, store::Partial, Hash};
+use monero_randomx::{fraud::RandomX, prover::Run};
+use serde_json::{json, Value};
+
+const ATT: AccountId = *b"attestationattestationattestatio";
+const NATIVE: AccountId = [0; 32];
+const STAKE: u128 = 1_000_000;
+const BOND: u128 = 50_000;
+const WINDOW: u64 = 60_000;
+const RESPONSE: u64 = 30_000;
+const SPLIT: u32 = 16;
+
+fn params() -> FraudProofParams {
+    FraudProofParams {
+        machine: RandomX.id(),
+        challenge_window: WINDOW,
+        response_window: RESPONSE,
+        stake: STAKE,
+        burn_bps: 5_000,
+        withdraw_delay: 10_000,
+        challenger_bond: BOND,
+        split: SPLIT,
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    root: Vec<u8>,
+    records: BTreeMap<Vec<u8>, Vec<u8>>,
+    balances: BTreeMap<AccountId, u128>,
+    /// Messages run, by name.
+    log: Vec<String>,
+}
+
+/// LEZ in memory, with a clock.
+#[derive(Clone)]
+struct FraudLez {
+    s: Rc<RefCell<Store>>,
+    clock: Rc<Cell<u64>>,
+}
+
+impl FraudLez {
+    fn head(&self) -> AttestationHead {
+        borsh::from_slice(&self.s.borrow().root).unwrap()
+    }
+
+    fn dry<T>(&self, f: impl FnMut(&mut Attestation) -> T) -> (T, Vec<monero_attestation_types::Claim>) {
+        let head = self.head();
+        let s = self.s.borrow();
+        let (out, _, claims) = dry_run(&head, |k| Ok::<_, ()>(s.records.get(k).cloned()), f).unwrap();
+        (out, claims)
+    }
+
+    fn balance(&self, a: &AccountId) -> u128 {
+        self.s.borrow().balances.get(a).copied().unwrap_or_default()
+    }
+
+    /// Run `m` as the program does, with these accounts declared.
+    fn run(&self, declared: &[(AccountId, AccountId, bool)], m: AttestationMessage) -> Result<()> {
+        assert_eq!(declared[0], (state_account(&ATT), ATT, false), "the root first");
+        let signed = |a: &AccountId| declared.contains(&(*a, ATT, true));
+        let name = format!("{m:?}").split([' ', '{']).next().unwrap().to_string();
+        let claims = m.claims().ok_or("no claims")?.to_vec();
+        let mut s = self.s.borrow_mut();
+        for c in &claims {
+            if !declared.contains(&(record_account(&ATT, &c.key), ATT, false)) {
+                return Err(format!("{name}: record {:02x?} not declared", c.key));
+            }
+            if c.value.as_ref() != s.records.get(&c.key) {
+                return Err(format!("{name}: claim on {:02x?} is stale", c.key));
+            }
+        }
+        let mut att = Attestation::partial(borsh::from_slice(&s.root).unwrap());
+        for c in &claims {
+            att.load(&c.key, c.value.as_deref()).map_err(|e| format!("{e:?}"))?;
+        }
+        att.make_strict();
+        let clock = self.clock.get();
+        let e = |e| format!("{name}: {e:?}");
+        let need =
+            |who: &AccountId| if signed(who) { Ok(()) } else { Err(format!("{name}: {who:02x?} does not sign")) };
+        let mut deposit = None;
+        let mut paid = Settlement::default();
+        use AttestationMessage as M;
+        let now = match &m {
+            M::Stake { now, .. }
+            | M::Unstake { now, .. }
+            | M::Withdraw { now, .. }
+            | M::ClaimCache { now, .. }
+            | M::ClaimHeader { now, .. }
+            | M::ClaimHeaders { now, .. }
+            | M::Challenge { now, .. }
+            | M::Bisect { now, .. }
+            | M::Choose { now, .. }
+            | M::OneStep { now, .. }
+            | M::Timeout { now, .. }
+            | M::FinalizeAll { now, .. }
+            | M::Finalize { now, .. } => Some(*now),
+            _ => None,
+        };
+        if now.is_some_and(|n| n > clock) {
+            return Err(format!("{name}: dated after the block"));
+        }
+        match m {
+            M::Stake { relayer, now, .. } => {
+                need(&relayer)?;
+                deposit = Some((relayer, att.stake(&relayer, now).map_err(e)?));
+            }
+            M::Unstake { relayer, now, .. } => {
+                need(&relayer)?;
+                att.unstake(&relayer, now).map_err(e)?;
+            }
+            M::Withdraw { relayer, now, .. } => paid = att.withdraw(&relayer, now).map_err(e)?,
+            M::ClaimCache { claimant, now, work, programs, .. } => {
+                need(&claimant)?;
+                att.claim_cache(&claimant, &work, &programs, &RandomX, now).map_err(e)?;
+            }
+            M::ClaimHeader { claimant, now, header, tx_root, tx_count, work, .. } => {
+                need(&claimant)?;
+                att.claim_header(&claimant, &header, &tx_root, tx_count, &work, now).map_err(e)?;
+            }
+            M::ClaimHeaders { claimant, now, headers, .. } => {
+                need(&claimant)?;
+                att.claim_headers(&claimant, &headers, now).map_err(e)?;
+            }
+            M::Challenge { challenger, now, claim, .. } => {
+                need(&challenger)?;
+                att.challenge(&challenger, &claim, &RandomX, now).map_err(e)?;
+                deposit = Some((challenger, BOND));
+            }
+            M::Bisect { caller, now, dispute, roots, .. } => {
+                need(&caller)?;
+                att.bisect(&caller, &dispute, roots, now).map_err(e)?;
+            }
+            M::Choose { caller, now, dispute, index, .. } => {
+                need(&caller)?;
+                att.choose(&caller, &dispute, index, now).map_err(e)?;
+            }
+            M::OneStep { caller, now, dispute, witness, .. } => {
+                need(&caller)?;
+                paid = att.one_step(&caller, &dispute, &witness, &RandomX, now).map_err(e)?;
+            }
+            M::Timeout { now, dispute, .. } => paid = att.timeout(&dispute, now).map_err(e)?,
+            M::CloseDispute { dispute, .. } => paid = att.close_dispute(&dispute).map_err(e)?,
+            M::Finalize { now, claim, .. } => {
+                att.finalize(&claim, now).map_err(e)?;
+            }
+            M::FinalizeAll { now, ids, .. } => {
+                att.finalize_all(&ids, now).map_err(e)?;
+            }
+            M::DropClaim { claim, .. } => att.drop_claim(&claim).map_err(e)?,
+            m => return Err(format!("not a fraud-proof message: {m:?}")),
+        }
+        let vault = state_account(&ATT);
+        if let Some((who, amount)) = deposit {
+            if !declared.contains(&(who, NATIVE, true)) || !declared.contains(&(vault, NATIVE, false)) {
+                return Err(format!("{name}: the deposit's balances not declared"));
+            }
+            let b = s.balances.entry(who).or_default();
+            *b = b.checked_sub(amount).ok_or(format!("{name}: not enough to deposit"))?;
+            *s.balances.entry(vault).or_default() += amount;
+        }
+        for p in paid.payouts.iter().filter(|p| p.amount > 0) {
+            if !declared.iter().any(|d| (d.0, d.1) == (p.to, NATIVE)) || !declared.contains(&(vault, NATIVE, false)) {
+                return Err(format!("{name}: payee {:02x?} not declared", p.to));
+            }
+            *s.balances.get_mut(&vault).unwrap() -= p.amount;
+            *s.balances.entry(p.to).or_default() += p.amount;
+        }
+        if paid.burnt > 0 {
+            let sink = burn_account(&ATT);
+            if !declared.contains(&(sink, ATT, false)) || !declared.contains(&(sink, NATIVE, false)) {
+                return Err(format!("{name}: the burn sink not declared"));
+            }
+            *s.balances.get_mut(&vault).unwrap() -= paid.burnt;
+            *s.balances.entry(sink).or_default() += paid.burnt;
+        }
+        let mut changes = Vec::new();
+        att.changes(&mut changes);
+        for (key, _, write) in applies(&claims, changes).map_err(|k| format!("{name}: unclaimed {k:02x?}"))? {
+            match write {
+                Write::Keep => {}
+                Write::Put(v) => {
+                    s.records.insert(key, v);
+                }
+                Write::Delete => {
+                    s.records.remove(&key);
+                }
+            }
+        }
+        s.root = borsh::to_vec(&att.head()).unwrap();
+        s.log.push(name);
+        Ok(())
+    }
+
+    /// A party's message by hand: `signer` signing (and paying `deposit`),
+    /// `paid`'s payees and burn sink declared.
+    fn by_hand(&self, signer: Option<AccountId>, deposit: bool, paid: Option<&Settlement>, m: AttestationMessage) {
+        let mut d = vec![(state_account(&ATT), ATT, false)];
+        d.extend(m.declared_records().iter().map(|k| (record_account(&ATT, k), ATT, false)));
+        if let Some(s) = signer {
+            d.push((s, ATT, true));
+            if deposit {
+                d.push((s, NATIVE, true));
+            }
+        }
+        d.push((state_account(&ATT), NATIVE, false));
+        for p in paid.map(|p| p.payouts.clone()).unwrap_or_default() {
+            d.push((p.to, NATIVE, false));
+        }
+        if paid.is_some_and(|p| p.burnt > 0) {
+            d.push((burn_account(&ATT), ATT, false));
+            d.push((burn_account(&ATT), NATIVE, false));
+        }
+        self.run(&d, m).unwrap();
+    }
+}
+
+impl Lez for FraudLez {
+    fn send(
+        &self,
+        accounts: Vec<String>,
+        root: u64,
+        signers: Vec<bool>,
+        message: Vec<u8>,
+        actor_programs: Vec<String>,
+    ) -> Result<Value> {
+        assert_eq!(root, 0);
+        let h = |s: &String| monero_attestation_module::hash(s).unwrap();
+        let declared: Vec<(AccountId, AccountId, bool)> =
+            accounts.iter().zip(&actor_programs).zip(signers).map(|((a, p), s)| (h(a), h(p), s)).collect();
+        self.run(&declared, borsh::from_slice(&message).map_err(|e| e.to_string())?)?;
+        Ok(json!({ "success": true }))
+    }
+
+    fn account(&self, id: &str) -> Result<Value> {
+        let s = self.s.borrow();
+        let data = if id == hex::encode(state_account(&ATT)) {
+            Some(s.root.clone())
+        } else {
+            s.records.iter().find(|(k, _)| hex::encode(record_account(&ATT, k)) == id).map(|(_, v)| v.clone())
+        };
+        Ok(match data {
+            Some(d) => {
+                json!({ "nonce": "0", "actor_states": [{ "program": hex::encode(ATT), "data": hex::encode(d) }] })
+            }
+            None => Value::Null,
+        })
+    }
+
+    fn now_ms(&self) -> Result<u64> {
+        Ok(self.clock.get())
+    }
+}
+
+/// The devnet chain's main chain as the node, the checkpoint's seeds below.
+#[derive(Clone)]
+struct DevNode {
+    relay: Rc<RefCell<Relay>>,
+    seeds: Vec<(u64, Hash)>,
+}
+
+impl Node for DevNode {
+    fn json_rpc(&self, method: &str, _: Value) -> Result<Value> {
+        Err(format!("devnet: no {method}"))
+    }
+
+    fn endpoint(&self, path: &str, _: Value) -> Result<Value> {
+        Err(format!("devnet: no {path}"))
+    }
+
+    fn count(&self) -> Result<u64> {
+        Ok(self.relay.borrow().chain.tip().height + 1)
+    }
+
+    fn block(&self, height: u64) -> Result<Block> {
+        let r = self.relay.borrow();
+        let hash = *r.chain.main_hash(height).ok_or("no such block")?;
+        let (header, leaves) = r.block(&hash).ok_or("a checkpoint block")?;
+        Ok(Block { height, hash, header: header.to_vec(), tx_hashes: leaves.to_vec() })
+    }
+
+    fn hash_at(&self, height: u64) -> Result<Hash> {
+        if let Some(h) = self.relay.borrow().chain.main_hash(height) {
+            return Ok(*h);
+        }
+        self.seeds.iter().find(|s| s.0 == height).map(|s| s.1).ok_or(format!("no block {height}"))
+    }
+}
+
+fn blob(h: &devnet::Header) -> Vec<u8> {
+    hash_block(&h.header, &h.tx_root, h.tx_count).unwrap().pow_blob
+}
+
+fn tick(m: &MoneroAttestation<DevNode, FraudLez>, d: &mut Duties) -> Vec<DutyEvent> {
+    let (events, errors) = m.tick(d);
+    assert!(errors.is_empty(), "{errors:?}");
+    events
+}
+
+#[test]
+fn the_duties_find_a_forged_header_and_play_the_disputes() {
+    let (r, w, f, x) = ([0x61; 32], [0x62; 32], [0x63; 32], [0x64; 32]);
+    // Difficulty 1 a block: any RandomX hash meets it.
+    let mut cp: Checkpoint = devnet::checkpoint();
+    for (i, e) in cp.entries.iter_mut().enumerate() {
+        e.cumulative_difficulty = i as u128 + 1;
+    }
+    let tip = *cp.entries.last().unwrap();
+    let clock = Rc::new(Cell::new(tip.timestamp * 1000 + 1000));
+    let att = cp.start(PowMode::FraudProof(params()), clock.get()).unwrap();
+    let store = Store {
+        root: borsh::to_vec(&att.head()).unwrap(),
+        records: att.records().into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+        balances: [r, w, f, x].iter().map(|a| (*a, 10 * STAKE)).collect(),
+        log: Vec::new(),
+    };
+    let lez = FraudLez { s: Rc::new(RefCell::new(store)), clock: clock.clone() };
+    let relay = Rc::new(RefCell::new(Relay::at(&cp)));
+    let node = DevNode {
+        relay: relay.clone(),
+        seeds: cp.seeds.iter().copied().chain(cp.entries.iter().map(|e| (e.height, e.hash))).collect(),
+    };
+    let dir = std::env::temp_dir().join(format!("attestation-module-duties-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let module = |who: AccountId, relay: bool, watch: bool| MoneroAttestation {
+        node: node.clone(),
+        lez: lez.clone(),
+        config: Config {
+            network: "mainnet".into(),
+            account: hex::encode(who),
+            attestation: hex::encode(ATT),
+            auto_relay: relay,
+            auto_watch: watch,
+            batch: 2,
+        },
+    };
+    let (rm, wm, fm) = (module(r, true, false), module(w, false, true), module(f, false, false));
+    let mut rd = Duties::load(Some(dir.join("r.json")));
+    let w_path = dir.join("w.json");
+    let mut wd = Duties::load(Some(w_path.clone()));
+
+    // The relayer stakes and claims the seed's cache and two headers.
+    assert_eq!(rm.stake().unwrap(), STAKE);
+    assert_eq!(fm.stake().unwrap(), STAKE);
+    for _ in 0..3 {
+        relay.borrow_mut().next(&[]);
+    }
+    clock.set(clock.get() + 3 * devnet::BLOCK_TIME * 1000);
+    tick(&rm, &mut rd);
+    assert_eq!(rd.state.own.len(), 3, "a cache claim and two headers: {:?}", rd.state.own);
+    let first = rd.state.own.iter().find(|c| c.block.is_some_and(|b| b.0 == tip.height + 1)).unwrap().id;
+    let cache = rd.state.caches[0].2;
+    assert!(wm.watch(&mut wd).unwrap().0.is_empty(), "the relayer's claims are true");
+
+    // The forger claims a sibling of the relayer's first header, its RandomX
+    // hash forged.
+    let key = node.hash_at(seed_height(tip.height + 1)).unwrap();
+    let seed = duties::seed(&key).unwrap();
+    let mut fork = Relay::at(&cp);
+    let forged_header = fork.next_on(tip.hash, &[[0xf0; 32]]);
+    let (_, steps) = duties::true_hash(&seed, &blob(&forged_header));
+    let work = HeaderWork { r: [0; 32], steps, cache, parent: None };
+    let now = clock.get();
+    let h = &forged_header;
+    let (out, claims) = lez.dry(|a| a.claim_header(&f, &h.header, &h.tx_root, h.tx_count, &work, now));
+    let forged = out.unwrap();
+    let m = AttestationMessage::ClaimHeader {
+        claimant: f,
+        now,
+        header: h.header.clone(),
+        tx_root: h.tx_root,
+        tx_count: h.tx_count,
+        work,
+        claims,
+    };
+    lez.by_hand(Some(f), false, None, m);
+
+    // The watcher finds it, once; challenges only it, when asked.
+    let (found, events) = wm.watch(&mut wd).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].claim, found[0].reason, found[0].target), (forged, Reason::InvalidPow, Some(forged)));
+    assert_eq!(found[0].relayer, f);
+    assert_eq!(found[0].challenge_bond, BOND);
+    let DutyEvent::FraudDetected(v) = &events[0] else { panic!("{events:?}") };
+    assert_eq!((v["reason"].as_str(), v["challengeable"].as_bool()), (Some("invalid_pow"), Some(true)));
+    assert_eq!(v["height"], json!(tip.height + 1));
+    assert!(wm.watch(&mut wd).unwrap().1.is_empty(), "announced once");
+    assert!(tick(&wm, &mut wd).is_empty(), "watching never challenges");
+    let refused = wm.challenge(&mut wd, &ATT, &first).unwrap_err();
+    assert!(refused.contains("true"), "{refused}");
+    wm.challenge(&mut wd, &ATT, &forged).unwrap();
+    let w_dispute: DisputeId = (forged, w);
+
+    // A wrongful challenger of the relayer's first claim, steering to step
+    // 1000.
+    let now = clock.get();
+    let (out, claims) = lez.dry(|a| a.challenge(&x, &first, &RandomX, now));
+    let x_dispute = out.unwrap();
+    lez.by_hand(Some(x), true, None, AttestationMessage::Challenge { challenger: x, now, claim: first, claims });
+
+    // The forger answers with roots true up to 100 steps before the end.
+    let forge_from = steps - 100;
+    let mut f_run = Run::hash(seed.sealed.clone(), &blob(&forged_header));
+    let mut f_root = |p: u64| {
+        if p >= forge_from {
+            let mut r = [0xf0; 32];
+            r[..8].copy_from_slice(&p.to_le_bytes());
+            r
+        } else {
+            f_run.root_at(p)
+        }
+    };
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        assert!(rounds < 40, "the disputes do not end");
+        clock.set(clock.get() + 1000);
+        let now = clock.get();
+        let (d, _) = lez.dry(|a| a.fraud().dispute(&w_dispute).cloned());
+        if let Some(d) = d.filter(|d| d.turn == Party::Claimant) {
+            if d.hi - d.lo >= 2 {
+                let parts = d.parts(SPLIT);
+                let roots: Vec<Hash> = d.points(parts)[1..parts as usize].iter().map(|&p| f_root(p)).collect();
+                let (out, claims) = lez.dry(|a| a.bisect(&f, &w_dispute, roots.clone(), now));
+                out.unwrap();
+                let m = AttestationMessage::Bisect { caller: f, now, dispute: w_dispute, roots, claims };
+                lez.by_hand(Some(f), false, None, m);
+            } else {
+                assert_eq!(d.lo, forge_from - 1, "the watcher narrowed to the first forged step");
+                let witness = Run::hash(seed.sealed.clone(), &blob(&forged_header)).witness_at(d.lo);
+                let (out, claims) = lez.dry(|a| a.one_step(&f, &w_dispute, &witness, &RandomX, now));
+                let paid = out.unwrap();
+                let m = AttestationMessage::OneStep { caller: f, now, dispute: w_dispute, witness, claims };
+                lez.by_hand(Some(f), false, Some(&paid), m);
+            }
+        }
+        let (d, _) = lez.dry(|a| a.fraud().dispute(&x_dispute).cloned());
+        if let Some(d) = d.filter(|d| d.turn == Party::Challenger) {
+            let parts = d.parts(SPLIT);
+            let points = d.points(parts);
+            let t = 1000u64.clamp(d.lo, d.hi - 1);
+            let index = (0..parts).find(|&j| points[j as usize] <= t && t < points[j as usize + 1]).unwrap();
+            let (out, claims) = lez.dry(|a| a.choose(&x, &x_dispute, index, now));
+            out.unwrap();
+            lez.by_hand(
+                Some(x),
+                false,
+                None,
+                AttestationMessage::Choose { caller: x, now, dispute: x_dispute, index, claims },
+            );
+        }
+        tick(&rm, &mut rd);
+        if rounds == 3 {
+            // The watcher restarts: its disputes come back from disk.
+            wd = Duties::load(Some(w_path.clone()));
+            assert_eq!(wd.state.disputes.len(), 1);
+        }
+        tick(&wm, &mut wd);
+        let open = |id: &DisputeId| lez.dry(|a| a.fraud().dispute(id).is_some()).0;
+        if !open(&w_dispute) && !open(&x_dispute) {
+            break;
+        }
+    }
+    let st = wm.dispute_status(&wd, &ATT, &forged).unwrap();
+    assert_eq!((st["outcome"].as_str(), st["role"].as_str()), (Some("won"), Some("challenger")), "{st}");
+    assert!(st["rounds"].as_u64().unwrap() >= 4, "{st}");
+    let rx = rd.state.disputes.iter().find(|d| d.challenger == x).unwrap();
+    assert_eq!((rx.role, rx.outcome), (Role::Claimant, Outcome::Won));
+    let (fs, _) = lez.dry(|a| a.fraud().stake(&f).copied());
+    assert_eq!(fs.unwrap().status, StakeStatus::Slashed);
+
+    // Balances: the watcher took half the forger's stake, the relayer the
+    // wrongful challenger's bond; half the stake burnt.
+    assert_eq!(lez.balance(&w), 10 * STAKE + STAKE / 2);
+    assert_eq!(lez.balance(&r), 9 * STAKE + BOND);
+    assert_eq!(lez.balance(&x), 10 * STAKE - BOND);
+    assert_eq!(lez.balance(&burn_account(&ATT)), STAKE / 2);
+
+    // The relayer finalizes its claims and claims the third block.
+    clock.set(clock.get() + 2 * WINDOW);
+    tick(&rm, &mut rd);
+    tick(&rm, &mut rd);
+    clock.set(clock.get() + 2 * WINDOW);
+    tick(&rm, &mut rd);
+    assert_eq!(lez.head().chain.tip.height, tip.height + 3);
+    assert!(rd.state.own.is_empty(), "{:?}", rd.state.own);
+    assert!(wm.watch(&mut wd).unwrap().0.is_empty());
+    let log = lez.s.borrow().log.clone();
+    for m in ["ClaimCache", "ClaimHeaders", "Challenge", "Bisect", "Choose", "OneStep", "FinalizeAll"] {
+        assert!(log.iter().any(|l| l == m), "{m} sent: {log:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_header_off_the_node_chain_is_not_challengeable() {
+    assert!(!Reason::NotOnMainChain.challengeable());
+    assert!(Reason::InvalidPow.challengeable() && Reason::InvalidCache.challengeable());
+    assert_eq!(serde_json::to_value(Reason::NotOnMainChain).unwrap(), json!("not_on_main_chain"));
+    assert_eq!(serde_json::to_value(Outcome::Won).unwrap(), json!("won"));
+}
+
+#[test]
+fn duties_survive_a_restart() {
+    let dir = std::env::temp_dir().join(format!("attestation-module-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("duties.json");
+    let mut d = Duties::load(Some(path.clone()));
+    assert_eq!(d.state, Default::default());
+    d.state.reported.push([3; 32]);
+    d.state.disputes.push(duties::DisputeEntry {
+        program: ATT,
+        claim: [4; 32],
+        challenger: [5; 32],
+        role: Role::Challenger,
+        outcome: Outcome::Open,
+        rounds: 2,
+        last: None,
+        block: Some((7, [6; 32])),
+        reason: Some("invalid_pow".into()),
+        note: "chose [0, 10]".into(),
+    });
+    d.save().unwrap();
+    assert_eq!(Duties::load(Some(path)).state, d.state);
+    let _ = std::fs::remove_dir_all(&dir);
+}

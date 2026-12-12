@@ -8,18 +8,40 @@
 //!
 //! The adapters below implement [`Node`] and [`Lez`] with the generated
 //! clients of `monero_node_module` and `lez_core`.
+//!
+//! On a `FraudProof` attestation a worker thread runs the duties
+//! ([`crate::duties`]) every [`TICK`]: relaying (`autoRelay`), watching
+//! (`autoWatch`), and the disputes the configured account is party to. It
+//! never challenges: a person does, through `challenge`.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use serde_json::{json, Value};
 
-use crate::{view, Config, Evidence, Lez, MoneroAttestation, Node, Result};
+use crate::{
+    duties::{Duties, DutyEvent},
+    view, Config, Evidence, Lez, MoneroAttestation, Node, Result,
+};
+
+/// How often the worker runs the duties.
+const TICK: Duration = Duration::from_secs(20);
 
 pub trait MoneroAttestationModule: Send + 'static {
-    /// Store the module's config: `{ network, account, attestation }`
-    /// (network `mainnet`|`stagenet`|`testnet`|`regtest`; `account`, the LEZ
-    /// account that signs relayed headers, and `attestation`, the program
-    /// `relay` feeds and `attestation("")` reads, in hex, each may be empty).
+    /// Store the module's config: `{ network, account, attestation,
+    /// autoRelay, autoWatch, batch }` (network
+    /// `mainnet`|`stagenet`|`testnet`|`regtest`; `account`, the LEZ account
+    /// that signs relayed headers, claims and dispute moves, and
+    /// `attestation`, the program `relay` feeds and `attestation("")` reads,
+    /// in hex, each may be empty; `autoRelay`: relay on its own (claim,
+    /// finalize and defend on a `FraudProof` attestation, submit on an
+    /// `Unchecked` one); `autoWatch`: check every pending claim and announce
+    /// forged ones (`fraud_detected`), never challenging on its own;
+    /// `batch`: headers per `ClaimHeaders`, 0 for 8). An account the module
+    /// signs with on its own is a hot wallet: it holds the stake at risk.
     fn configure(&mut self, config_json: String) -> String;
     /// The stored config.
     fn get_config(&mut self) -> String;
@@ -71,7 +93,57 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// which must be staked there: `{ actsFor }`.
     fn set_acts_for(&mut self, acts_for: String) -> String;
 
+    /// Stake the configured account on the configured `FraudProof`
+    /// attestation: its stake moves from the account's native balance into
+    /// the program's vault. `{ amount }`.
+    fn stake(&mut self) -> String;
+    /// Start leaving: no new claims; `withdraw` once the delay has run and
+    /// no claim is pending.
+    fn unstake(&mut self) -> String;
+    /// Withdraw the configured account's stake: `{ amount }`.
+    fn withdraw(&mut self) -> String;
+    /// The pending claims of attestation `program` (hex, or empty for the
+    /// configured one) the module finds wrong, checked against RandomX and
+    /// the node: `[{ program, claimHash, kind (header|cache), height,
+    /// blockHash, relayer, reason, challengeable, challengeClaim,
+    /// windowEndsAt, challengeBond, challengers }]`. `reason`:
+    /// `invalid_pow` (a forged RandomX hash) or `invalid_cache` (a forged
+    /// cache), challengeable; `forged_cache` (relies on a forged cache
+    /// claim: challenge `challengeClaim`); `not_on_main_chain` (a valid
+    /// proof of work off the node's chain: no fraud proof shows it, the
+    /// heavier chain and the fork bound handle it; not challengeable).
+    fn suspicious_headers(&mut self, program: String) -> String;
+    /// Challenge `claim` (hex) on the configured attestation (`program`,
+    /// hex, or empty), as the configured account: posts the challenger's
+    /// bond, refused unless the module finds the claim false. A person
+    /// calls this, never the module on its own: from then on the module
+    /// plays every round of the dispute itself, and a round missed (the
+    /// module stopped past a deadline) forfeits the bond. The dispute's
+    /// status, as `dispute_status` gives it.
+    fn challenge(&mut self, program: String, claim: String) -> String;
+    /// The configured account's dispute on `claim` (hex) on attestation
+    /// `program` (hex, or empty): `{ program, claim, challenger, role
+    /// (challenger|claimant), outcome (open|won|lost|closed), rounds,
+    /// roundsLeft, height, blockHash, reason, lo, hi, turn (ours|theirs),
+    /// deadline, bond, note }`.
+    fn dispute_status(&mut self, program: String, claim: String) -> String;
+    /// Every dispute the configured account is or was party to, as
+    /// `dispute_status` gives each.
+    fn disputes(&mut self) -> String;
+    /// Run the duties once now (the worker runs them every 20 s): `{ events,
+    /// errors }`.
+    fn tick(&mut self) -> String;
+
     fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}
+}
+
+pub trait MoneroAttestationModuleEvents {
+    /// A pending claim the module finds wrong, once per claim: one entry of
+    /// `suspicious_headers`, as JSON.
+    fn fraud_detected(&self, payload: String);
+    /// A dispute the configured account is party to moved: its
+    /// `dispute_status`, as JSON.
+    fn dispute_changed(&self, payload: String);
 }
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/provider_gen.rs"));
@@ -199,15 +271,56 @@ fn json_of<T: serde::Serialize + ?Sized>(value: &T) -> Result<Value> {
 struct MoneroAttestationModuleImpl {
     config: Config,
     path: Option<PathBuf>,
+    /// The config as the worker reads it.
+    shared: Arc<Mutex<Config>>,
+    /// The duties' memory, saved under the persistence path.
+    duties: Arc<Mutex<Duties>>,
+    worker: bool,
+}
+
+fn chain_of(config: &Config) -> MoneroAttestation<NodeClient, LezClient> {
+    MoneroAttestation { node: NodeClient { network: config.network.clone() }, lez: LezClient, config: config.clone() }
+}
+
+/// Announce what the duties did.
+fn emit(events: &[DutyEvent]) {
+    for e in events {
+        match e {
+            DutyEvent::FraudDetected(v) => emit_fraud_detected(&v.to_string()),
+            DutyEvent::DisputeChanged(v) => emit_dispute_changed(&v.to_string()),
+        }
+    }
+}
+
+/// One pass of the duties, if there is anything to do: relaying or
+/// watching on, or a dispute open.
+fn tick_once(config: &Config, duties: &Mutex<Duties>) -> Result<(Vec<DutyEvent>, Vec<String>)> {
+    if config.attestation.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut d = duties.lock().map_err(|e| e.to_string())?;
+    let open = d.state.disputes.iter().any(|e| e.outcome == crate::duties::Outcome::Open);
+    let owns = !d.state.own.is_empty();
+    if !(config.auto_relay || config.auto_watch || open || owns) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    Ok(chain_of(config).tick(&mut d))
 }
 
 impl MoneroAttestationModuleImpl {
     fn chain(&self) -> MoneroAttestation<NodeClient, LezClient> {
-        MoneroAttestation {
-            node: NodeClient { network: self.config.network.clone() },
-            lez: LezClient,
-            config: self.config.clone(),
-        }
+        chain_of(&self.config)
+    }
+
+    /// `f` on the duties.
+    fn with_duties<T>(&self, f: impl FnOnce(&mut Duties) -> Result<T>) -> Result<T> {
+        let mut d = self.duties.lock().map_err(|e| e.to_string())?;
+        f(&mut d)
+    }
+
+    /// The claim `claim` (hex) on `program` (hex, or the configured).
+    fn claim_of(&self, program: &str, claim: &str) -> Result<(crate::AccountId, crate::AccountId)> {
+        Ok((self.program(program)?, crate::hash(claim).map_err(|e| format!("claim: {e}"))?))
     }
 
     /// `program` in hex, or the configured attestation if empty.
@@ -247,11 +360,41 @@ fn inclusion_json(i: &crate::Inclusion) -> Value {
 
 impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     fn on_context_ready(&mut self, ctx: &RustModuleContext) {
-        let path = PathBuf::from(&ctx.instance_persistence_path).join("monero_attestation.json");
+        let base = PathBuf::from(&ctx.instance_persistence_path);
+        let path = base.join("monero_attestation.json");
         if let Some(c) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
             self.config = c;
         }
         self.path = Some(path);
+        *self.shared.lock().expect("not poisoned") = self.config.clone();
+        // Disputes survive a restart: the duties are saved on every move.
+        *self.duties.lock().expect("not poisoned") = Duties::load(Some(base.join("duties.json")));
+        if self.config.auto_relay || self.config.auto_watch {
+            eprintln!(
+                "monero_attestation_module: account {} signs on its own (autoRelay {}, autoWatch {}): a hot wallet",
+                self.config.account, self.config.auto_relay, self.config.auto_watch
+            );
+        }
+        if !self.worker {
+            self.worker = true;
+            let (shared, duties) = (Arc::clone(&self.shared), Arc::clone(&self.duties));
+            std::thread::spawn(move || loop {
+                std::thread::sleep(TICK);
+                let config = match shared.lock() {
+                    Ok(c) => c.clone(),
+                    Err(_) => return,
+                };
+                match tick_once(&config, &duties) {
+                    Ok((events, errors)) => {
+                        emit(&events);
+                        for e in errors {
+                            eprintln!("monero_attestation_module: duties: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("monero_attestation_module: duties: {e}"),
+                }
+            });
+        }
     }
 
     fn configure(&mut self, config_json: String) -> String {
@@ -266,6 +409,9 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             if let Err(e) = std::fs::write(path, serde_json::to_string_pretty(&config).expect("serializable")) {
                 return err(format!("cannot save the config: {e}"));
             }
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            *shared = config.clone();
         }
         self.config = config;
         ok(Value::Null)
@@ -365,6 +511,78 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             };
             self.chain().set_acts_for(acts_for)?;
             Ok(json!({ "actsFor": acts_for.map(hex::encode) }))
+        };
+        reply(run())
+    }
+
+    fn stake(&mut self) -> String {
+        reply(self.chain().stake().map(|a| json!({ "amount": a.to_string() })))
+    }
+
+    fn unstake(&mut self) -> String {
+        reply(self.chain().unstake().map(|()| Value::Null))
+    }
+
+    fn withdraw(&mut self) -> String {
+        reply(self.chain().withdraw().map(|a| json!({ "amount": a.to_string() })))
+    }
+
+    fn suspicious_headers(&mut self, program: String) -> String {
+        let run = || {
+            let program = self.program(&program)?;
+            let found = self.chain().suspicious(&program)?;
+            Ok(Value::Array(found.iter().map(|s| s.to_json()).collect()))
+        };
+        reply(run())
+    }
+
+    fn challenge(&mut self, program: String, claim: String) -> String {
+        let run = || {
+            let (program, claim) = self.claim_of(&program, &claim)?;
+            let chain = self.chain();
+            let event = self.with_duties(|d| chain.challenge(d, &program, &claim))?;
+            emit(std::slice::from_ref(&event));
+            let DutyEvent::DisputeChanged(status) = event else { return Err("unexpected event".into()) };
+            Ok(status)
+        };
+        reply(run())
+    }
+
+    fn dispute_status(&mut self, program: String, claim: String) -> String {
+        let run = || {
+            let (program, claim) = self.claim_of(&program, &claim)?;
+            let chain = self.chain();
+            self.with_duties(|d| chain.dispute_status(d, &program, &claim))
+        };
+        reply(run())
+    }
+
+    fn disputes(&mut self) -> String {
+        let run = || {
+            let chain = self.chain();
+            self.with_duties(|d| {
+                let ids: Vec<_> = d.state.disputes.iter().map(|e| (e.claim, e.challenger)).collect();
+                ids.iter().map(|id| chain.dispute_json(d, id)).collect::<Result<Vec<_>>>().map(Value::Array)
+            })
+        };
+        reply(run())
+    }
+
+    fn tick(&mut self) -> String {
+        let run = || {
+            let (events, errors) = {
+                let chain = self.chain();
+                self.with_duties(|d| Ok(chain.tick(d)))?
+            };
+            emit(&events);
+            let events: Vec<Value> = events
+                .iter()
+                .map(|e| match e {
+                    DutyEvent::FraudDetected(v) => json!({ "fraudDetected": v }),
+                    DutyEvent::DisputeChanged(v) => json!({ "disputeChanged": v }),
+                })
+                .collect();
+            Ok(json!({ "events": events, "errors": errors }))
         };
         reply(run())
     }

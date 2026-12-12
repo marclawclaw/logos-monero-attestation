@@ -26,5 +26,6 @@ program_loader_core = { git = "https://github.com/logos-blockchain/logos-executi
 risc0-binfmt = "3.0.6"
 borsh = "1.5"
 hex = "0.4"
+serde_json = "1"
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
