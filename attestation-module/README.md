@@ -2,8 +2,8 @@
 
 > **Status (wip/attestation-module):** parked here, to move into its own
 > repository. Written and tested on its own: `cargo test` (unit, and the
-> regtest relay/evidence/place test) passes; `nix build .#lgx-portable` was
-> not confirmed. Next steps: move `attestation-module/` to the new
+> regtest relay/evidence/place test) passes, and `nix build .#lgx-portable`
+> builds the package. Next steps: move `attestation-module/` to the new
 > repository, and point its crate's `zxmr-monero`/`zxmr_attestation_types`
 > deps at this repository by `rev`, and its regtest test's `#[path]` node
 > helper at a copy; then have `zxmr_module` call it for `evidence` and drop
