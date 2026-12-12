@@ -25,6 +25,17 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.6 (2026-12-12): the module no longer locks up when a call comes in
+while its duties are sending. The duties' worker holds them for a whole
+pass, and a pass waits on `lez_core`, whose answers reach the module
+through its main thread; a call on that thread that waited for the duties
+(`dispute_status`, `disputes`, `challenge`, `push_headers`, `tick`) waited
+for good, and so did every call after it. A challenger's module froze
+this way as its `Timeout` won. Now `dispute_status` and `disputes` answer
+from the state the duties were last left in, and `challenge`,
+`push_headers` and `tick` answer `busy: …` at once, to be tried again in a
+few seconds. The program check no longer holds its lock while LEZ
+answers. Module only: the guest is v0.3.5's.
 v0.3.5 (2026-12-12): the guest accepts `Initialize` sent to the signer's own
 actor, which hands it to the root naming the root's seed, and the module has
 `initialize(checkpoint, pow)`. The root is a PDA with no account yet, and
@@ -673,6 +684,15 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.5 to v0.3.6
+
+* **No redeploy:** the guest is v0.3.5's, and the crates are unchanged.
+* **Dependencies:** a Basecamp app pins the module at v0.3.6.
+* **`busy: …` from `challenge`, `push_headers` and `tick`** while the
+  module's own duties are sending (a pass waits for each transaction's
+  block): try again a few seconds later. `dispute_status` and `disputes`
+  may answer from the duties' state as the last pass left it.
 
 ## Moving from v0.3.4 to v0.3.5
 
