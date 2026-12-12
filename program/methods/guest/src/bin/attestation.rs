@@ -1,8 +1,8 @@
-//! The zXMR state attestation program on LEZ: a Monero light client that
-//! anyone extends, which bridge markets name as their source of Monero chain
-//! state. Its root actor holds the tip, the published config and the stall
+//! The Monero state attestation program on LEZ: a Monero light client that
+//! anyone extends, which other programs (zXMR's bridge markets, say) name as
+//! their source of Monero chain state. Its root actor holds the tip, the published config and the stall
 //! history; each light-client record is an actor of its own. See
-//! `zxmr_attestation_types` for the messages, the state, the native-token
+//! `monero_attestation_types` for the messages, the state, the native-token
 //! vault and burn sink, and how another program reads it (`Expect`).
 //!
 //! The proof-of-work mode is chosen at `Initialize` and published in the
@@ -11,7 +11,7 @@
 //! disputed on the RandomX step machine.
 //!
 //! A message the attestation refuses halts the guest with a non-zero exit
-//! code (`1 +` the `zxmr_monero::Error`'s index), so the transaction fails,
+//! code (`1 +` the `monero_lightclient::Error`'s index), so the transaction fails,
 //! changes nothing and pays only the cycles it ran; a malformed message,
 //! claim or record panics.
 
@@ -21,13 +21,13 @@ use lee_core::{
     program::{PdaSeed, ReceiveInput, Response, SyncMessage},
 };
 use risc0_zkvm::guest::env;
-use zxmr_attestation_types::{
+use monero_attestation_types::{
     applies, burn_account, record_account, record_seed, state_seed, Attestation, AttestationHead, AttestationMessage,
     CacheCommit, Checkpoint, Claim, DisputeId, PowMode, Settlement, StepRoot, StepVerdict, Write, MAX_CLOCK_SKEW,
     MAX_PROVING_SKEW,
 };
-use zxmr_monero::{fraud::StepMachine, store::Partial, Error};
-use zxmr_randomx::fraud::RandomX;
+use monero_lightclient::{fraud::StepMachine, store::Partial, Error};
+use monero_randomx::fraud::RandomX;
 
 lee_core::actor_entrypoint!(handle_message);
 

@@ -1,4 +1,4 @@
-//! `zxmr_smoke private-step`: a dispute's last step proven in a
+//! `attestation_smoke private-step`: a dispute's last step proven in a
 //! privacy-preserving transaction instead of run by the sequencer.
 //!
 //! The claimant sends `ProveStep` to its own private actor under the
@@ -23,7 +23,7 @@
 //! size, and how long the wallet took to build, prove and send it.
 //!
 //! ```text
-//! LEE_WALLET_HOME_DIR=<wallet> zxmr_smoke private-step <attestation.bin> <payer> <private account> [<attestation>]
+//! LEE_WALLET_HOME_DIR=<wallet> attestation_smoke private-step <attestation.bin> <payer> <private account> [<attestation>]
 //! ```
 //!
 //! The private account must be the wallet's own and hold enough native
@@ -33,8 +33,8 @@
 use std::borrow::Cow;
 
 use lee::{privacy_preserving_transaction::circuit::ProgramCatalog, program::Program};
+use monero_attestation_types::{CacheCommit, StepVerdict};
 use wallet::{AccountIdentity, AccountMention};
-use zxmr_program_core::attestation::{CacheCommit, StepVerdict};
 
 use super::*;
 use crate::proven::Proven;
@@ -45,7 +45,7 @@ const RESPONSE_WINDOW: u64 = 3_600_000;
 
 pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     let [att_bin, payer, private, rest @ ..] = args else {
-        bail!("usage: zxmr_smoke private-step <attestation.bin> <payer> <private account> [<attestation>]");
+        bail!("usage: attestation_smoke private-step <attestation.bin> <payer> <private account> [<attestation>]");
     };
     let payer: AccountId = payer.trim_start_matches("Public/").parse().map_err(|e| anyhow!("payer: {e:?}"))?;
     let private: AccountId =
@@ -57,8 +57,7 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     };
     let program = Program::new(Cow::Owned(elf)).map_err(|e| anyhow!("attestation binary: {e}"))?;
     let catalog: ProgramCatalog = [(att, program.clone())].into_iter().collect();
-    let tokens = zxmr_program_core::TokenPrograms { token: [0; 32], ata: [0; 32] };
-    let mut s = Smoke { w, payer, zxmr: att, att, tokens };
+    let mut s = Smoke { w, payer, att };
     let (image, _) = s.program_header(att).await?;
     if image.chunks(4).map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes"))).ne(program.id()) {
         bail!("the attestation program at {att} is not the binary given");
@@ -92,7 +91,7 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     let commit = CacheCommit { root, programs: programs_hash };
     let programs = borsh::to_vec(&cache_run.state().superscalar)?;
     drop(cache_run);
-    let sealed = Arc::new(SealedCache::new(zxmr_randomx::cache(&key).ok_or(anyhow!("cache"))?.0));
+    let sealed = Arc::new(SealedCache::new(monero_randomx::cache(&key).ok_or(anyhow!("cache"))?.0));
     let work = CacheWork { key, commit, steps: cache_steps };
     let now = now_ms()? - LAG;
     let (cache_claim, claims) = s.att_dry(|a| a.claim_cache(l.value(), &work, &programs, &RandomX, now)).await?;
@@ -133,7 +132,7 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     let out = s.private_step(private, &catalog, &a, l, &mut lie, None, "A: private one-step").await?;
     let burnt = STAKE * u128::from(BURN_BPS) / 10_000;
     let expected = Settlement {
-        payouts: vec![zxmr_monero::fraud::Payout { to: *w1.value(), amount: BOND + STAKE - burnt }],
+        payouts: vec![monero_lightclient::fraud::Payout { to: *w1.value(), amount: BOND + STAKE - burnt }],
         burnt,
     };
     assert_eq!(out.0, expected, "W1 wins A, L is slashed");

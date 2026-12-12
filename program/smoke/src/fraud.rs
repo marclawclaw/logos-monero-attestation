@@ -1,4 +1,4 @@
-//! `zxmr_smoke fraud`: the attestation in `FraudProof` mode on a sequencer,
+//! `attestation_smoke fraud`: the attestation in `FraudProof` mode on a sequencer,
 //! with real RandomX claims and disputes, stakes and bonds in the native
 //! token.
 //!
@@ -26,7 +26,7 @@
 //! It prints each transaction's gas and the balances before and after.
 //!
 //! ```text
-//! LEE_WALLET_HOME_DIR=<wallet> zxmr_smoke fraud <attestation.bin> <payer> [<attestation>]
+//! LEE_WALLET_HOME_DIR=<wallet> attestation_smoke fraud <attestation.bin> <payer> [<attestation>]
 //! ```
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -37,28 +37,25 @@ use lee_core::{
     native_token::{self, decode_balance, NATIVE_TOKEN_PROGRAM_ID},
     program::PdaSeed,
 };
-use sequencer_service_rpc::RpcClient as _;
-use zxmr_monero::{
+use monero_attestation_types::{
+    burn_account, burn_seed,
+    devnet::{self, Header, Relay},
+    record_account, state_account, AttestationMessage, CacheWork, Checkpoint, ClaimId, FraudProofParams, HeaderWork,
+    PowMode,
+};
+use monero_lightclient::{
     block::hash_block,
     chain::{seed_height, CheckpointEntry},
     difficulty::DIFFICULTY_BLOCKS_COUNT,
     fraud::{CacheCommit, Dispute, DisputeId, Settlement, StepMachine},
-    store::RunError,
     Error, Hash,
 };
-use zxmr_program_core::{
-    attestation::{
-        self, burn_account, burn_seed, record_account, state_account, Attestation, AttestationMessage, CacheWork,
-        Checkpoint, Claim, ClaimId, FraudProofParams, HeaderWork, PowMode,
-    },
-    devnet::{self, Header, Relay},
-    tokens::TokenPlan,
-};
-use zxmr_randomx::{
+use monero_randomx::{
     fraud::RandomX,
     prover::{Run, SealedCache},
     StepKind,
 };
+use sequencer_service_rpc::RpcClient as _;
 
 use crate::{deploy, now_ms, Smoke, Wallet, LAG};
 
@@ -116,15 +113,14 @@ type Rows = Vec<(String, usize, u64, bool)>;
 
 pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     let [att_bin, payer, rest @ ..] = args else {
-        bail!("usage: zxmr_smoke fraud <attestation.bin> <payer> [<attestation>]");
+        bail!("usage: attestation_smoke fraud <attestation.bin> <payer> [<attestation>]");
     };
     let payer: AccountId = payer.trim_start_matches("Public/").parse().map_err(|e| anyhow!("payer: {e:?}"))?;
     let att = match rest {
         [a] => a.parse().map_err(|e| anyhow!("program: {e:?}"))?,
         _ => deploy(&mut w, "attestation", std::fs::read(att_bin)?, payer).await?,
     };
-    let tokens = zxmr_program_core::TokenPrograms { token: [0; 32], ata: [0; 32] };
-    let mut s = Smoke { w, payer, zxmr: att, att, tokens };
+    let mut s = Smoke { w, payer, att };
     let mut rows: Rows = Vec::new();
     let cp = init(&mut s, params(CHALLENGE_WINDOW, RESPONSE_WINDOW), &mut rows).await?;
     run_on(s, cp, rows).await
@@ -159,9 +155,7 @@ async fn init(s: &mut Smoke, params: FraudProofParams, rows: &mut Rows) -> Resul
         let now = now_ms()? - LAG;
         let records: Vec<Vec<u8>> = cp.start(pow, now)?.records().into_iter().map(|(k, _)| k).collect();
         let init = AttestationMessage::Initialize { checkpoint: borsh::to_vec(&cp)?, now, pow };
-        let gas = s
-            .send_to("initialize (FraudProof)", att, &init, &records, vec![], &TokenPlan::default(), true, &[])
-            .await?;
+        let gas = s.send_to("initialize (FraudProof)", &init, &records, true).await?;
         rows.push(("Initialize (FraudProof, 735-block checkpoint)".into(), borsh::to_vec(&init)?.len(), gas, true));
         cp
     } else {
@@ -217,7 +211,7 @@ async fn run_on(mut s: Smoke, cp: Checkpoint, mut rows: Rows) -> Result<()> {
     let (root, programs_hash) = cache_run.cache_commit().ok_or(anyhow!("cache commit"))?;
     let commit = CacheCommit { root, programs: programs_hash };
     let programs = borsh::to_vec(&cache_run.state().superscalar)?;
-    let sealed = Arc::new(SealedCache::new(zxmr_randomx::cache(&key).ok_or(anyhow!("cache"))?.0));
+    let sealed = Arc::new(SealedCache::new(monero_randomx::cache(&key).ok_or(anyhow!("cache"))?.0));
     println!(
         "cache of {}: {cache_steps} steps, {} program bytes, in {:.1?}",
         hex::encode(key),
@@ -308,7 +302,7 @@ async fn run_on(mut s: Smoke, cp: Checkpoint, mut rows: Rows) -> Result<()> {
     let out = s.play(&a, l, w1, &mut side, &mut rows, "A (hash chunk)").await?;
     let burnt = STAKE * u128::from(BURN_BPS) / 10_000;
     let expected = Settlement {
-        payouts: vec![zxmr_monero::fraud::Payout { to: *w1.value(), amount: BOND + STAKE - burnt }],
+        payouts: vec![monero_lightclient::fraud::Payout { to: *w1.value(), amount: BOND + STAKE - burnt }],
         burnt,
     };
     assert_eq!(out, expected, "W1 wins A, L is slashed");
@@ -436,24 +430,6 @@ impl Smoke {
             out.push(self.native_balance(*a).await?);
         }
         Ok(out)
-    }
-
-    /// Dry-run `f` on the attestation's records, fetching them as it asks:
-    /// what it returned and the claims a message running it carries.
-    async fn att_dry<T>(&self, mut f: impl FnMut(&mut Attestation) -> T) -> Result<(T, Vec<Claim>)> {
-        let head = self.att_root().await?;
-        let mut fetched: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-        loop {
-            let fetch = |k: &[u8]| fetched.get(k).cloned().ok_or_else(|| k.to_vec());
-            match attestation::dry_run(&head, fetch, &mut f) {
-                Ok((out, _, claims)) => return Ok((out, claims)),
-                Err(RunError::Fetch(key)) => {
-                    let value = self.record_bytes(self.att, &key).await?;
-                    fetched.insert(key, value);
-                }
-                Err(e) => bail!("dry run: {e:?}"),
-            }
-        }
     }
 
     async fn dispute(&self, id: &DisputeId) -> Result<Dispute> {
@@ -597,8 +573,8 @@ impl Smoke {
         if side.checkpoints {
             // A witness that does not open the agreed root: refused,
             // and charged only the cycles it ran.
-            let mut bad: zxmr_randomx::Witness = borsh::from_slice(&witness)?;
-            if let zxmr_randomx::Witness::Running(s) = &mut bad {
+            let mut bad: monero_randomx::Witness = borsh::from_slice(&witness)?;
+            if let monero_randomx::Witness::Running(s) = &mut bad {
                 s.state.seed[7] ^= 1;
             }
             let bad = borsh::to_vec(&bad)?;

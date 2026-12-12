@@ -1,4 +1,4 @@
-# monero-ed25519 0.1.0, vendored for the zXMR guest
+# monero-ed25519 0.1.0, vendored for the attestation guest (from zXMR)
 
 Unchanged from crates.io (MIT, see LICENSE) except in `src/point.rs`:
 `Point::biased_hash` computes its `A`, `-A` and `Z` constants at run time

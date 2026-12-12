@@ -1,0 +1,5 @@
+# For SPEL v0.8.1's `spel` CLI. Add `address = "<base58>"` from your deploy
+# (each deploy is a new program).
+[programs.attestation]
+idl = "attestation-idl.json"
+binary = "target/riscv-guest/monero-attestation-methods/monero-attestation-guest/riscv32im-risc0-zkvm-elf/release/attestation.bin"
