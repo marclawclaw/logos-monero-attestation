@@ -115,8 +115,10 @@ pub trait Lez {
         actor_programs: Vec<String>,
     ) -> Result<Value>;
     /// A public account as `get_account_public` returns it:
-    /// `{ nonce, actor_states: [{ program, data }] }`, hex. A missing account
-    /// is `Ok(Value::Null)`.
+    /// `{ nonce, actor_states: [{ program, data }] }`, hex. `Ok(Value::Null)`
+    /// when lez_core answers nothing, which it does for a missing account and
+    /// for a failed read alike (no wallet open, any wallet error): a reader
+    /// that must tell them apart treats `Null` as unread.
     fn account(&self, id: &str) -> Result<Value>;
     /// The time to date a message with, in milliseconds: the wall clock
     /// [`CLOCK_MARGIN_MS`] back, so the block that includes it is stamped
@@ -472,8 +474,13 @@ pub fn relayer_json(relayer: &AccountId, stake: Option<&Stake>) -> Value {
 
 /// `program`'s state on `account`, read through `lez`, if it has any.
 pub fn actor_state(lez: &impl Lez, account: &AccountId, program: &AccountId) -> Result<Option<Vec<u8>>> {
+    state_on(&lez.account(&hex::encode(account))?, program)
+}
+
+/// `program`'s state on `a`, an account as [`Lez::account`] gives it, if it
+/// has any.
+pub fn state_on(a: &Value, program: &AccountId) -> Result<Option<Vec<u8>>> {
     let program = hex::encode(program);
-    let a = lez.account(&hex::encode(account))?;
     let Some(states) = a["actor_states"].as_array() else { return Ok(None) };
     let Some(state) = states.iter().find(|s| s["program"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(&program)))
     else {

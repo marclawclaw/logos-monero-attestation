@@ -246,6 +246,9 @@ impl Lez for LezClient {
 
     fn account(&self, id: &str) -> Result<Value> {
         let r = modules().lez_core.get_account_public(id).map_err(|e| format!("lez_core: {e}"))?;
+        // Empty for a missing account and for any wallet error alike (FFI
+        // error 1 while no wallet is open, 10 for an account the sequencer
+        // does not have): `Lez::account`'s Null.
         if r.is_empty() {
             return Ok(Value::Null);
         }
@@ -308,19 +311,18 @@ fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<P
         return None;
     }
     let mut slot = slot.lock().ok()?;
-    if let Some(c) = slot.as_ref().filter(|c| c.is_for(config) && c.settled()) {
-        return Some(c.clone());
-    }
     let program = config.attestation().ok()?;
-    let c = match program_check::check(&LezClient { refuse: None }, &program, config) {
+    let c = match program_check::kept_or_new(slot.as_ref(), &LezClient { refuse: None }, &program, config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("monero_attestation_module: program check: {e}");
             return None;
         }
     };
-    if c.settled() && slot.as_ref() != Some(&c) {
-        if c.ok {
+    if slot.as_ref() != Some(&c) {
+        if !c.settled() {
+            eprintln!("monero_attestation_module: attestation not checked yet: {}", c.reason);
+        } else if c.ok {
             eprintln!(
                 "monero_attestation_module: attestation {} verified: image id {} ({}), immutable {}{}",
                 c.program,
