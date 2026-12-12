@@ -56,6 +56,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
+      # risc0-build reads the risc0 Rust toolchain's version for the guest's
+      # flags, even when it builds in Docker.
+      - name: risc0 toolchain (its version only)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL https://risczero.com/install | bash
+          "$HOME/.risc0/bin/rzup" install rust 1.94.1
       - name: Guest, in risc0's Docker image
         working-directory: program
         env:
