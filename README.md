@@ -25,6 +25,15 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.1 (2026-12-12): the module checks the attestation program it sends
+to. At startup (and `configure`) `monero_attestation_module` reads the
+program's header from LEZ's program loader and sends nothing to it unless
+its image id is the reviewed build's and it is immutable
+([How to verify the attestation program on LEZ](#how-to-verify-the-attestation-program-on-lez)).
+The guest builds reproducibly in risc0's Docker image (CI's
+`guest-docker`); `monero_attestation_types::loader` decodes a program
+header for any client. The guest is v0.3.0's: no redeploy. See
+[Moving from v0.3.0 to v0.3.1](#moving-from-v030-to-v031).
 v0.3.0 (2026-12-12): the watcher, which completes the optimistic
 verification's off-chain half. `monero_attestation_module` relays to a
 `FraudProof` attestation (stake,
@@ -358,10 +367,14 @@ against a forger, with real RandomX. On v0.1.1's
 guest it reproduces the sequencer's measurements exactly. CI runs it and
 puts the table in the job summary.
 
-A local build's image id depends on the machine (CI prints its own). At
-v0.3.0 this machine's build is
+A local build's image id depends on the machine and the checkout's path
+(CI's `program` job prints its own: `3c7d951f…` at v0.3.0 and v0.3.1). At
+v0.3.0 and v0.3.1 this machine's build is
 `c70315d89a90f5f1d5d5c6d8db06a08c6c5d32be04fda580ba0d9d4377802a21` (v0.2.0's
-was `12809503…`, v0.1.0's `489d20cd…`).
+was `12809503…`, v0.1.0's `489d20cd…`). The reproducible build, in risc0's
+Docker image (`RISC0_USE_DOCKER=1`, CI's `guest-docker`), is the one to
+deploy and check against: v0.3.1's is
+`b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`.
 
 The module (see [module/README.md](module/README.md)):
 
@@ -381,9 +394,9 @@ Consumers depend on the crates and on the module's crate
 (`monero_attestation_module`) at **one tag**, for example:
 
 ```toml
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.0" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.0" }
-monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.0", default-features = false }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1" }
+monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1", default-features = false }
 ```
 
 Cargo treats each git reference as its own source, so the module's crate
@@ -448,7 +461,7 @@ tag gives it: the guest built in risc0's pinned Docker image
 (`RISC0_USE_DOCKER=1 cargo build --release -p monero-attestation-methods`
 in `program/`, then `target/release/image_id`), which CI's `guest-docker`
 job runs and prints. v0.3.1's is
-`IMAGE_ID_PLACEHOLDER`. (A build with
+`b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`. (A build with
 the local risc0 toolchain gives an id that depends on the machine and the
 checkout's path: fine for a devnet, not for checking a deployment.)
 
@@ -622,6 +635,20 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.0 to v0.3.1
+
+* **No redeploy:** the guest is unchanged.
+* **Dependencies:** the crates and `monero_attestation_module` at
+  `tag = "v0.3.1"`; `monero-attestation-types`'s new feature `loader`
+  decodes a program header.
+* **The module refuses an unverified attestation.** It sends nothing to an
+  attestation whose image id is not the reviewed build's
+  (`ATTESTATION_IMAGE_ID`) or that is mutable. A devnet that deploys its
+  own build adds `expectedImageId` (its image id, hex) to the module's
+  config, and `allowMutable: true` if it redeploys in place.
+* **API:** `Config` gains `expected_image_id` and `allow_mutable`
+  (construct it with `..Config::default()`); new `program_check`.
 
 ## Moving from v0.2 to v0.3
 

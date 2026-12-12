@@ -19,10 +19,10 @@ crate-type = ["staticlib", "rlib"]
 # and this crate at one tag sees one source. logos-module-builder copies only
 # rust-lib/ into its build, so a path dependency would not resolve there.
 # Release order: README, "Releasing".
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "fb34a2c" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "fb34a2c", features = ["loader"] }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1", features = ["loader"] }
 # RandomX as the disputes' step machine: the watcher's and relayer's runs.
-monero-randomx = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "fb34a2c", features = ["fraud-proof"] }
+monero-randomx = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1", features = ["fraud-proof"] }
 monero-oxide = { version = "0.1", features = ["std"] }
 monero-base58 = "0.1"
 borsh = "1.5"
@@ -37,8 +37,8 @@ default = ["logos_module"]
 logos_module = ["dep:logos-rust-sdk"]
 
 [dev-dependencies]
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "fb34a2c", features = ["sim"] }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "fb34a2c", features = ["devnet"] }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1", features = ["sim"] }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.1", features = ["devnet"] }
 
 # RandomX runs are seconds in release and minutes unoptimized: the tests
 # build the step machine and its hashing optimized.
