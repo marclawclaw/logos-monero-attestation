@@ -72,7 +72,23 @@ fn message_tags_are_stable() {
             },
             claims: c(),
         },
+        SetActsFor { relayer: [1; 32], acts_for: Some([7; 32]), claims: c() },
+        ClaimHeaders {
+            claimant: [1; 32],
+            now: 0,
+            headers: vec![monero_attestation_types::ClaimedHeader {
+                header: vec![],
+                tx_root: [0; 32],
+                tx_count: 1,
+                work: HeaderWork { r: [0; 32], steps: 1, cache: [0; 32], parent: None },
+            }],
+            claims: c(),
+        },
+        FinalizeAll { now: 0, ids: vec![[1; 32]], claims: c() },
+        ExpectAtLeast { config: [0; 32], min_tip_height: 1, main: vec![(1, [2; 32])], claims: c() },
     ];
+    // Tags 0 to 21 were v0.1's; v0.2 appended the rest.
+    assert_eq!(tag(&messages[21]), 21);
     for (i, m) in messages.iter().enumerate() {
         assert_eq!(usize::from(tag(m)), i, "{m:?}");
         let back: AttestationMessage = borsh::from_slice(&borsh::to_vec(m).unwrap()).unwrap();
@@ -90,4 +106,11 @@ fn the_vault_is_the_root_and_the_burn_sink_is_its_own_pda() {
     assert_eq!(burn_account(&program), pda(&program, &burn_seed()));
     assert_ne!(burn_account(&program), vault_account(&program));
     assert_eq!(&burn_seed()[..5], b"burn\0");
+}
+
+#[test]
+fn the_finalize_event_selector_is_its_name_hashed() {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(b"monero_attestation::HeaderFinalized");
+    assert_eq!(monero_attestation_types::HEADER_FINALIZED[..], h[..8]);
 }

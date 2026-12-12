@@ -917,6 +917,165 @@
           "docs": "The records used, in key order."
         }
       ]
+    },
+    {
+      "name": "SetActsFor",
+      "tag": 22,
+      "docs": "Name (`relayer`, staked, signing) the account it relays for, or\nnone: kept in its stake record for other programs to read. Refused\nif it has no stake, or was slashed.",
+      "fields": [
+        {
+          "name": "relayer",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The relayer."
+        },
+        {
+          "name": "acts_for",
+          "type": {
+            "option": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          "docs": "The account, opaque to the attestation."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "ClaimHeaders",
+      "tag": 23,
+      "docs": "Claim several headers (`claimant`, staked, signing), each as\n`ClaimHeader` would, in turn: a header may name an earlier one's\nclaim as its parent (its id is `claim_id` of the claimant, the work\nand the steps, known beforehand). Refused whole if empty or if any\nis.",
+      "fields": [
+        {
+          "name": "claimant",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claimant."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds)."
+        },
+        {
+          "name": "headers",
+          "type": {
+            "vec": {
+              "defined": "ClaimedHeader"
+            }
+          },
+          "docs": "The headers, parents first."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "FinalizeAll",
+      "tag": 24,
+      "docs": "Finalize several claims (anyone), each as `Finalize` would, in turn.\nRefused whole if empty or if any is.",
+      "fields": [
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds)."
+        },
+        {
+          "name": "ids",
+          "type": {
+            "vec": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          "docs": "The claims, parents first."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
+    },
+    {
+      "name": "ExpectAtLeast",
+      "tag": 25,
+      "docs": "From anyone, to the root: as `Expect`, for a read that stays true as\nthe chain grows, checked against the live root: its config hash is\n`config`, its tip at least `min_tip_height` high (else refused,\n`TipTooLow`), each of `main` a block on its main chain at that height\n(the main index's record holds it), and each record holds its claim.\nChange nothing. Only what these fix may be read: never the clock, the\nstall history or the tip's hash. See `at_least_checks`.",
+      "fields": [
+        {
+          "name": "config",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The attestation's config hash."
+        },
+        {
+          "name": "min_tip_height",
+          "type": "u64",
+          "docs": "The lowest tip height the read holds at: the tip of the root it\nwas made on."
+        },
+        {
+          "name": "main",
+          "type": {
+            "vec": {
+              "tuple": [
+                "u64",
+                {
+                  "array": [
+                    "u8",
+                    32
+                  ]
+                }
+              ]
+            }
+          },
+          "docs": "Main-chain blocks the read relies on, as `(height, hash)`."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "Records, in strictly increasing key order."
+        }
+      ]
     }
   ],
   "types": [
@@ -1178,6 +1337,41 @@
             }
           },
           "docs": "The cache commitments the step's programs were checked against, if it\nwas given programs."
+        }
+      ]
+    },
+    {
+      "name": "ClaimedHeader",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "header",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "The serialized header."
+        },
+        {
+          "name": "tx_root",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The root of its transaction tree."
+        },
+        {
+          "name": "tx_count",
+          "type": "u64",
+          "docs": "Its transaction count, coinbase included."
+        },
+        {
+          "name": "work",
+          "type": {
+            "defined": "HeaderWork"
+          },
+          "docs": "`R`, the hash part's steps, the cache claim and the parent's claim."
         }
       ]
     }
