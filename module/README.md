@@ -65,6 +65,15 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   sent; anyone may); `submit_header(height)` sends one (`{ hash }`). Each
   header is one transaction, signed by the configured account, which waits
   for its block before the next.
+* Heights: `headers(program, from, to)` (`program` hex, or empty for the
+  configured one; at most 32 heights, lowest first): `[{ height, block,
+  claims }]`. `block` is the main chain's block there if final (`{ hash,
+  timestamp }`, the header's seconds) or null; `claims` the pending header
+  claims there, a `FraudProof` attestation's: `{ claim, hash, timestamp,
+  relayer, ours (the configured account's), claimedAt, windowEndsAt
+  (the attestation's clock; null while a dispute pauses the window),
+  disputes }`. A final block's claim record goes when it is finalized, so
+  who relayed it is not kept; an `Unchecked` attestation records no relayer.
 * Relayers (a `FraudProof` attestation's): `relayer(program, relayer)`
   (`program` and `relayer` hex, or empty for the configured attestation and
   account): `{ relayer, staked: false }` if it has no stake (never staked,

@@ -26,8 +26,8 @@ use monero_attestation_module::{
 use monero_attestation_types::{
     applies, burn_account,
     devnet::{self, Relay},
-    dry_run, record_account, Attestation, AttestationHead, AttestationMessage, Checkpoint, DisputeId, FraudProofParams,
-    HeaderWork, Party, PowMode, Settlement, StakeStatus, Write,
+    dry_run, record_account, Attestation, AttestationHead, AttestationMessage, Checkpoint, ClaimId, DisputeId,
+    FraudProofParams, HeaderWork, Party, PowMode, Settlement, StakeStatus, Write,
 };
 use monero_lightclient::{block::hash_block, chain::seed_height, fraud::StepMachine, store::Partial, Hash};
 use monero_randomx::{fraud::RandomX, prover::Run};
@@ -418,6 +418,38 @@ fn the_duties_find_a_forged_header_and_play_the_disputes() {
     assert_eq!((v["reason"].as_str(), v["challengeable"].as_bool()), (Some("invalid_pow"), Some(true)));
     assert_eq!(v["height"], json!(tip.height + 1));
     assert!(wm.watch(&mut wd).unwrap().1.is_empty(), "announced once");
+
+    // headers: the tip final, and at the next height both pending claims,
+    // each with its relayer and window; the relayer's own marked ours.
+    let hs = rm.headers(&ATT, tip.height, tip.height + 2).unwrap();
+    assert_eq!(hs.iter().map(|h| h.height).collect::<Vec<_>>(), vec![tip.height, tip.height + 1, tip.height + 2]);
+    assert_eq!(hs[0].block.map(|b| (b.hash, b.timestamp)), Some((tip.hash, tip.timestamp)));
+    assert!(hs[0].claims.is_empty());
+    assert_eq!(hs[1].block, None);
+    let mut at_next: Vec<(ClaimId, AccountId)> = hs[1].claims.iter().map(|c| (c.claim, c.relayer)).collect();
+    at_next.sort();
+    let mut want = vec![(first, r), (forged, f)];
+    want.sort();
+    assert_eq!(at_next, want);
+    let fc = hs[1].claims.iter().find(|c| c.claim == forged).unwrap();
+    assert_eq!(
+        fc.hash,
+        hash_block(&forged_header.header, &forged_header.tx_root, forged_header.tx_count).unwrap().hash
+    );
+    assert_eq!(fc.claimed_at, Some(now));
+    assert_eq!(fc.window_ends_at, Some(now + WINDOW));
+    assert_eq!(fc.disputes, 0);
+    assert_eq!(hs[2].claims.len(), 1, "the relayer's second header");
+    let v = hs[1].to_json(Some(&r));
+    let ours: Vec<(String, bool)> = v["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["relayer"].as_str().unwrap().to_string(), c["ours"].as_bool().unwrap()))
+        .collect();
+    assert!(ours.contains(&(hex::encode(r), true)) && ours.contains(&(hex::encode(f), false)), "{v}");
+    assert_eq!(v["block"], Value::Null);
+    assert!(rm.headers(&ATT, 5, 4).is_err() && rm.headers(&ATT, 0, 32).is_err());
     assert!(tick(&wm, &mut wd).is_empty(), "watching never challenges");
     let refused = wm.challenge(&mut wd, &ATT, &first).unwrap_err();
     assert!(refused.contains("true"), "{refused}");
@@ -517,6 +549,14 @@ fn the_duties_find_a_forged_header_and_play_the_disputes() {
     tick(&rm, &mut rd);
     assert_eq!(lez.head().chain.tip.height, tip.height + 3);
     assert!(rd.state.own.is_empty(), "{:?}", rd.state.own);
+    // Finalized: each height's main-chain block, the claims gone with them.
+    let hs = rm.headers(&ATT, tip.height + 1, tip.height + 3).unwrap();
+    for (i, h) in hs.iter().enumerate() {
+        let want = node.hash_at(tip.height + 1 + i as u64).ok();
+        assert_eq!(h.block.map(|b| b.hash), want, "height {}", h.height);
+        assert!(h.block.unwrap().timestamp > tip.timestamp);
+        assert!(h.claims.is_empty());
+    }
     assert!(wm.watch(&mut wd).unwrap().0.is_empty());
     let log = lez.s.borrow().log.clone();
     for m in ["ClaimCache", "ClaimHeaders", "Challenge", "Bisect", "Choose", "OneStep", "FinalizeAll"] {

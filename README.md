@@ -25,6 +25,11 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.4 (2026-12-12): the module reads what an attestation holds at each
+height, `headers(program, from, to)`: the main chain's block there if
+final, and the pending header claims there with their relayer and
+challenge window, for an app that shows Monero's chain beside the attested
+one (zXMR's Relay page). Module only: the crates and the guest are v0.3.1's.
 v0.3.3 (2026-12-12): the module pays the fees of the messages no account
 signs. `FinalizeAll`, `Finalize`, `Timeout`, `Withdraw`, `CloseDispute`
 and `DropClaim` carry no signer, and v0.3.2 left `lez_core` to pick the
@@ -389,7 +394,7 @@ v0.3.0 and v0.3.1 this machine's build is
 `c70315d89a90f5f1d5d5c6d8db06a08c6c5d32be04fda580ba0d9d4377802a21` (v0.2.0's
 was `12809503…`, v0.1.0's `489d20cd…`). The reproducible build, in risc0's
 Docker image (`RISC0_USE_DOCKER=1`, CI's `guest-docker`), is the one to
-deploy and check against: v0.3.1's (and v0.3.2's and v0.3.3's, the same guest) is
+deploy and check against: v0.3.1's (and v0.3.2's to v0.3.4's, the same guest) is
 `b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`.
 
 The module (see [module/README.md](module/README.md)):
@@ -410,9 +415,9 @@ Consumers depend on the crates and on the module's crate
 (`monero_attestation_module`) at **one tag**, for example:
 
 ```toml
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.3" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.3" }
-monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.3", default-features = false }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.4" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.4" }
+monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.4", default-features = false }
 ```
 
 Cargo treats each git reference as its own source, so the module's crate
@@ -462,6 +467,7 @@ strings:
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
 | `set_acts_for(acts_for)` | Name the account the configured account relays for (hex, or empty for none), in its stake record on the configured attestation. |
 | `stake()`, `unstake()`, `withdraw()` | The configured account's stake on the configured `FraudProof` attestation. |
+| `headers(program, from, to)` | What an attestation holds at each height from `from` to `to` (at most 32): `block` (its main-chain block's hash and timestamp, if final) and `claims` (the pending header claims there: `claim`, `hash`, `timestamp`, `relayer`, `ours`, `claimedAt`, `windowEndsAt`, `disputes`). A final block's claim record goes when it is finalized, so who relayed it is not kept. |
 | `suspicious_headers(program)` | The pending claims the module finds false: `claimHash`, `height`, `relayer`, `reason` (`invalid_pow`, `invalid_cache`, `forged_cache`, `not_on_main_chain`), `challengeable`, `windowEndsAt`, `challengeBond`, `challengers`. |
 | `challenge(program, claim)` | A person's call: post the bond and start a dispute, which the module then plays to the end. Refused unless the module finds the claim false. |
 | `dispute_status(program, claim)`, `disputes()` | The configured account's disputes: role, outcome, rounds, range, whose turn, deadline, bond. |
@@ -476,7 +482,7 @@ cannot choose it. The reproducible build of this repository at a release
 tag gives it: the guest built in risc0's pinned Docker image
 (`RISC0_USE_DOCKER=1 cargo build --release -p monero-attestation-methods`
 in `program/`, then `target/release/image_id`), which CI's `guest-docker`
-job runs and prints. v0.3.1's, v0.3.2's and v0.3.3's is
+job runs and prints. v0.3.1's to v0.3.4's is
 `b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`. (A build with
 the local risc0 toolchain gives an id that depends on the machine and the
 checkout's path: fine for a devnet, not for checking a deployment.)
@@ -653,6 +659,13 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.3 to v0.3.4
+
+* **No redeploy:** the guest is unchanged, and so are the crates.
+* **Dependencies:** `tag = "v0.3.4"` for all three, or keep the crates at
+  v0.3.1 to v0.3.3; a Basecamp app pins the module at v0.3.4.
+* **A new call,** `headers(program, from, to)`: nothing else changes.
 
 ## Moving from v0.3.2 to v0.3.3
 
