@@ -8,8 +8,9 @@ use monero_lightclient::{
     block::{hash_block, InclusionProof},
     chain::{seed_height, BlockStatus, ChainView, HeaderEntry, SEEDHASH_EPOCH_BLOCKS},
     fraud::{
-        AccountId, CacheCommit, CacheWork, ClaimId, ClaimState, Closed, Dispute, DisputeId, FraudProofParams,
-        HeaderWork, Party, Payout, Root, Settlement, Stake, StakeStatus, StepMachine, StepVerdict, MAX_SPLIT,
+        AccountId, CacheCommit, CacheWork, ClaimId, ClaimState, ClaimedHeader, Closed, Dispute, DisputeId, Finalized,
+        FraudProofParams, HeaderWork, Party, Payout, PendingWindow, Root, Settlement, StakeStatus, StepMachine,
+        StepVerdict, MAX_SPLIT, MAX_WINDOW_DELTA,
     },
     merkle,
     sim::SimChain,
@@ -561,7 +562,7 @@ fn an_honest_header_finalizes_after_its_window() {
     net.wait(WINDOW - 10);
     assert_eq!(net.att.finalize(&claim, net.now), Err(Error::NotFinalYet));
     assert_eq!(net.att.challenge(&WATCHER, &cache.0, &Toy, net.now), Err(Error::ChallengeWindowClosed));
-    assert_eq!(net.att.finalize(&cache.0, net.now), Ok(()));
+    assert_eq!(net.att.finalize(&cache.0, net.now), Ok(Finalized::Cache));
     assert_eq!(net.att.fraud().claim(&cache.0).unwrap().state, ClaimState::Final);
     assert_eq!(net.att.finalize(&cache.0, net.now), Err(Error::AlreadyFinal));
     // One unit short of the header's window.
@@ -569,7 +570,9 @@ fn an_honest_header_finalizes_after_its_window() {
     assert_eq!(net.att.finalize(&claim, net.now), Err(Error::NotFinalYet));
     net.wait(1);
     assert_eq!(net.att.challenge(&WATCHER, &claim, &Toy, net.now), Err(Error::ChallengeWindowClosed));
-    assert_eq!(net.att.finalize(&claim, net.now), Ok(()));
+    let done = net.att.finalize(&claim, net.now).unwrap();
+    let Finalized::Header(f) = done else { panic!("{done:?}") };
+    assert_eq!((f.claim, f.block, f.height, f.relayer, f.acts_for), (claim, h.hash, h.height, RELAY, None));
 
     // Final: the tip, evidence and the stall history.
     assert_eq!(net.tip().hash, h.hash);
@@ -670,7 +673,7 @@ fn a_block_claimed_twice_finalizes_once() {
     // The block's record stays for the other claim.
     assert_eq!(net.att.fraud().pending_block(&h.hash).unwrap().claims, 1);
     let tip_before = net.tip();
-    assert_eq!(net.att.finalize(&b, net.now), Ok(()));
+    assert_eq!(net.att.finalize(&b, net.now), Ok(Finalized::Already));
     assert_eq!(net.tip(), tip_before);
     assert!(net.att.fraud().pending_block(&h.hash).is_none());
 }
@@ -721,7 +724,10 @@ fn a_fake_header_is_rejected_with_its_descendants() {
     assert_eq!(net.att.fraud().closed(&fake), Some(&Closed::Rejected));
     assert!(net.att.fraud().claim(&fake).is_none());
     assert!(net.att.fraud().dispute(&id).is_none());
-    assert_eq!(net.att.fraud().stake(&LIAR), Some(&Stake { amount: 0, pending: 1, status: StakeStatus::Slashed }));
+    assert_eq!(
+        net.att.fraud().stake(&LIAR).map(|s| (s.amount, s.pending, s.status)),
+        Some((0, 1, StakeStatus::Slashed))
+    );
 
     // The liar's other claim is rejected with it, true or not: it can be
     // neither challenged nor finalized, only dropped.
@@ -741,7 +747,10 @@ fn a_fake_header_is_rejected_with_its_descendants() {
     assert_eq!(net.att.drop_claim(&c1_claim), Ok(()));
     assert_eq!(net.att.drop_claim(&c2_claim), Ok(()));
     assert_eq!(net.att.fraud().closed(&c2_claim), Some(&Closed::Rejected));
-    assert_eq!(net.att.fraud().stake(&RELAY2), Some(&Stake { amount: STAKE, pending: 0, status: StakeStatus::Active }));
+    assert_eq!(
+        net.att.fraud().stake(&RELAY2).map(|s| (s.amount, s.pending, s.status)),
+        Some((STAKE, 0, StakeStatus::Active))
+    );
     assert_eq!(net.att.drop_claim(&c1_honest), Err(Error::NotDroppable));
     assert_eq!(net.att.drop_claim(&c2_claim), Err(Error::UnknownClaim));
     assert!(net.att.fraud().pending_block(&c2.hash).is_none(), "the last claim takes the block");
@@ -952,7 +961,7 @@ fn the_window_pauses_and_resumes() {
     assert_eq!(net.att.finalize(&claim, net.now), Err(Error::NotFinalYet));
     net.wait(1);
     assert_eq!(net.att.challenge(&SHILL, &claim, &Toy, net.now), Err(Error::ChallengeWindowClosed));
-    assert_eq!(net.att.finalize(&claim, net.now), Ok(()));
+    assert!(matches!(net.att.finalize(&claim, net.now), Ok(Finalized::Header(_))));
 }
 
 /// A claim cannot finalize while a dispute on it is open, even past its
@@ -1229,7 +1238,10 @@ fn a_claim_to_drop_is_not_lost_by_a_timeout() {
     assert_eq!(net.att.close_dispute(&id), Err(Error::DisputeLive));
     net.att.drop_claim(&on_fake).unwrap();
     assert_eq!(net.att.close_dispute(&id), Ok(Settlement::pay(WATCHER, CHALLENGER_BOND)));
-    assert_eq!(net.att.fraud().stake(&RELAY), Some(&Stake { amount: STAKE, pending: 0, status: StakeStatus::Active }));
+    assert_eq!(
+        net.att.fraud().stake(&RELAY).map(|s| (s.amount, s.pending, s.status)),
+        Some((STAKE, 0, StakeStatus::Active))
+    );
 }
 
 /// Finalizing adds the entry the claim computed, without checking the
@@ -1383,7 +1395,7 @@ fn pending_branches_past_the_fork_bound_go_stale() {
     assert_eq!(net.claim(&RELAY, &late, r, cache.0, None), Err(Error::ForkTooDeep));
 
     // S1's window has run: it cannot join, so it closes stale, refunded.
-    assert_eq!(net.att.finalize(&s1_claim, net.now), Ok(()));
+    assert_eq!(net.att.finalize(&s1_claim, net.now), Ok(Finalized::Stale));
     assert_eq!(net.att.fraud().closed(&s1_claim), Some(&Closed::Stale));
     assert_eq!(net.att.block_status(&s1.hash), BlockStatus::Unknown);
     // S2 may be dropped as stale at once, refunded; S3 only once its
@@ -1394,7 +1406,7 @@ fn pending_branches_past_the_fork_bound_go_stale() {
     // F is past the bound: anyone prunes it, and its pending child goes stale.
     assert_eq!(net.att.prune_fork(&[f.hash]), Ok(1));
     net.wait(WINDOW);
-    assert_eq!(net.att.finalize(&f_child_claim, net.now), Ok(()));
+    assert_eq!(net.att.finalize(&f_child_claim, net.now), Ok(Finalized::Stale));
     assert_eq!(net.att.fraud().closed(&f_child_claim), Some(&Closed::Stale));
     assert!(net.att.fraud().pending_block(&f_child.hash).is_none());
 }
@@ -1667,4 +1679,232 @@ fn a_program_runs_disputes_on_the_records_it_needs() {
     both!(|a: &mut Attestation| a.finalize(&claim, later)).unwrap();
     assert_eq!(net.tip().hash, h.hash);
     assert!(stored.records.keys().all(|k| k[0] < 0x10));
+}
+
+// ---------------------------------------------------------------------------
+// Relaying.
+
+/// Run `f` on the attestation and, as a program would, on the stored
+/// records, and check both agree.
+macro_rules! both {
+    ($net:expr, $stored:expr, $f:expr) => {{
+        let f = $f;
+        let a = f(&mut $net.att);
+        let b = $stored.run(f);
+        assert_eq!(a, b);
+        assert_eq!($stored.head, $net.att.head());
+        assert_eq!($stored.records, Stored::of(&$net.att).records);
+        a
+    }};
+}
+
+/// A long run of pending blocks keeps deltas of its windows, a block every
+/// [`MAX_WINDOW_DELTA`] its window whole. Claims on any of them, on
+/// branches too, check difficulty as submitting checks it, whichever way
+/// the window is found (the tip in a delta, a base kept whole, a final
+/// base); finalizing them, the run still growing, gives the chain
+/// submitting gives, forks included.
+#[test]
+fn pending_windows_are_deltas_and_check_as_submitting_would() {
+    let sim = SimChain::new();
+    let start = sim.chain.tip().timestamp;
+    let mut reference = Attestation::from_chain(sim.chain.clone(), PowMode::Unchecked, 1, start);
+    let mut plain = Attestation::from_chain(sim.chain.clone(), PowMode::Unchecked, 1, start);
+    let mut net = Net::with(sim, 2, Toy.id());
+    let base = net.tip();
+    let cache = net.true_cache(base.height + 1);
+    let mut stored = Stored::of(&net.att);
+    let gaps = [60, 200, 90, 150, 30, 400, 120, 75];
+
+    // Claim `h` on `parent` (with its claim) and check its entry against
+    // the reference, which takes every header as it is claimed.
+    let mut claim = |net: &mut Net, stored: &mut Stored, h: &Hdr, parent: Option<ClaimId>| -> ClaimId {
+        net.now = net.now.max(h.timestamp);
+        let now = net.now;
+        let work = HeaderWork { r: Toy::true_r(&cache.1, &h.blob), steps: HASH_STEPS, cache: cache.0, parent };
+        let id = both!(net, stored, |a: &mut Attestation| a
+            .claim_header(&RELAY, &h.bytes, &h.root, h.count, &work, now))
+        .unwrap();
+        reference.submit_header(&h.bytes, &h.root, h.count, h.timestamp).unwrap();
+        assert_eq!(net.att.fraud().pending_block(&h.hash).unwrap().entry, *reference.chain().get(&h.hash).unwrap());
+        id
+    };
+
+    let mut run: Vec<(Hdr, ClaimId)> = Vec::new();
+    let mut parent = (base.hash, None);
+    for i in 0..40 {
+        let h = net.header_after(&parent.0, gaps[i % gaps.len()], &[]);
+        let c = claim(&mut net, &mut stored, &h, parent.1);
+        parent = (h.hash, Some(c));
+        run.push((h, c));
+    }
+    // Deltas of at most MAX_WINDOW_DELTA blocks, then a whole window.
+    for (i, (h, _)) in run.iter().enumerate() {
+        let w = net.att.fraud().pending_window(&h.hash).unwrap();
+        let k = i % (MAX_WINDOW_DELTA + 1);
+        match w {
+            PendingWindow::Full(_) => assert_eq!(k, MAX_WINDOW_DELTA, "block {i}"),
+            PendingWindow::Delta { pushed, .. } => {
+                assert_eq!(pushed.len(), if i <= MAX_WINDOW_DELTA { i + 1 } else { k + 1 }, "block {i}");
+                assert_eq!(pushed.last().unwrap().hash, h.hash);
+            }
+        }
+    }
+    let whole = borsh::to_vec(net.att.fraud().pending_window(&run[MAX_WINDOW_DELTA].0.hash).unwrap()).unwrap().len();
+    let delta =
+        borsh::to_vec(net.att.fraud().pending_window(&run[MAX_WINDOW_DELTA + 1].0.hash).unwrap()).unwrap().len();
+    assert!(whole > 10_000 && delta < 100, "{whole} {delta}");
+
+    // A branch from a pending block past the whole window (its base kept
+    // whole and pending).
+    let f1 = net.header_after(&run[25].0.hash, 77, &[]);
+    let f1c = claim(&mut net, &mut stored, &f1, Some(run[25].1));
+
+    // The first ten become final; the run grows on.
+    net.wait(WINDOW);
+    let now = net.now;
+    both!(net, stored, |a: &mut Attestation| a.finalize(&cache.0, now)).unwrap();
+    let mut finalize = |net: &mut Net, stored: &mut Stored, h: &Hdr, c: &ClaimId| {
+        let now = net.now;
+        let done = both!(net, stored, |a: &mut Attestation| a.finalize(c, now)).unwrap();
+        assert!(matches!(done, Finalized::Header(f) if f.block == h.hash), "{done:?}");
+        plain.submit_header(&h.bytes, &h.root, h.count, h.timestamp).unwrap();
+        assert_eq!(net.att.chain().records(), plain.chain().records(), "after {}", h.height);
+        assert!(net.att.fraud().pending_window(&h.hash).is_none());
+    };
+    for (h, c) in &run[..10] {
+        finalize(&mut net, &mut stored, h, c);
+    }
+    assert_eq!(net.tip().hash, run[9].0.hash);
+    // A branch from a pending block whose delta holds the tip.
+    let f2 = net.header_after(&run[12].0.hash, 33, &[]);
+    let f2c = claim(&mut net, &mut stored, &f2, Some(run[12].1));
+    // The run grows on its last block (a delta on a base kept whole).
+    let h = net.header_after(&run[39].0.hash, 100, &[]);
+    let c = claim(&mut net, &mut stored, &h, Some(run[39].1));
+    run.push((h, c));
+
+    // Ten more final: a branch of a pending block whose base is final and
+    // not the tip, and the tip not in its delta.
+    net.wait(WINDOW);
+    for (h, c) in &run[10..20] {
+        finalize(&mut net, &mut stored, h, c);
+    }
+    let f3 = net.header_after(&f2.hash, 45, &[]);
+    let f3c = claim(&mut net, &mut stored, &f3, Some(f2c));
+
+    // The rest of the run, then the branches.
+    net.wait(WINDOW);
+    for (h, c) in &run[20..] {
+        finalize(&mut net, &mut stored, h, c);
+    }
+    for (h, c) in [(&f2, f2c), (&f3, f3c), (&f1, f1c)] {
+        finalize(&mut net, &mut stored, h, &c);
+    }
+    assert_eq!(net.tip().hash, run.last().unwrap().0.hash);
+    assert!(stored.records.keys().all(|k| k[0] != monero_lightclient::fraud::tags::PENDING_WINDOW));
+}
+
+/// A batch of claims is its claims, one after the other.
+#[test]
+fn a_batch_claims_as_its_claims_would() {
+    let mut net = Net::new(2);
+    let tip = net.tip().hash;
+    let cache = net.true_cache(net.tip().height + 1);
+    // Claimed one by one on a copy, which knows each parent when its child
+    // is made.
+    let mut one_by_one = Net::new(2);
+    one_by_one.att = net.att.clone();
+    let mut batch = Vec::new();
+    let mut singly = Vec::new();
+    let mut parent = (tip, None);
+    let now = net.now;
+    for _ in 0..5 {
+        let h = one_by_one.header_on(&parent.0);
+        let work =
+            HeaderWork { r: Toy::true_r(&cache.1, &h.blob), steps: HASH_STEPS, cache: cache.0, parent: parent.1 };
+        let id = monero_lightclient::fraud::claim_id(&RELAY, &work_of(&h, &work), HASH_STEPS);
+        let c = ClaimedHeader { header: h.bytes.clone(), tx_root: h.root, tx_count: h.count, work };
+        singly.push(one_by_one.att.claim_header(&RELAY, &c.header, &c.tx_root, c.tx_count, &c.work, now).unwrap());
+        batch.push(c);
+        parent = (h.hash, Some(id));
+    }
+    let mut stored = Stored::of(&net.att);
+    let ids = both!(net, stored, |a: &mut Attestation| a.claim_headers(&RELAY, &batch, now)).unwrap();
+    assert_eq!(ids, singly);
+    assert_eq!(ids.last(), parent.1.as_ref());
+    assert_eq!(Stored::of(&net.att).records, Stored::of(&one_by_one.att).records);
+    assert_eq!(net.att.fraud().stake(&RELAY).unwrap().claimed, 5);
+    assert_eq!(net.att.claim_headers(&RELAY, &[], now), Err(Error::EmptyBatch));
+    // A batch is refused whole if any claim is: here a repeated one.
+    assert_eq!(net.att.claim_headers(&RELAY, &batch[4..], now), Err(Error::ClaimExists));
+
+    // And finalized as one.
+    net.wait(WINDOW);
+    let now = net.now;
+    assert_eq!(net.att.finalize_all(&[], now), Err(Error::EmptyBatch));
+    let mut all = vec![cache.0];
+    all.extend(&ids);
+    let done = both!(net, stored, |a: &mut Attestation| a.finalize_all(&all, now)).unwrap();
+    assert_eq!(done[0], Finalized::Cache);
+    assert!(done[1..].iter().all(|f| matches!(f, Finalized::Header(_))));
+    assert_eq!(net.tip().hash, batch_hash(&batch[4]));
+    assert_eq!(net.att.fraud().stake(&RELAY).unwrap().finalized, 5);
+}
+
+fn work_of(h: &Hdr, work: &HeaderWork) -> monero_lightclient::fraud::Work {
+    monero_lightclient::fraud::Work::Header { block: h.hash, parent: work.parent, cache: work.cache, r: work.r }
+}
+
+fn batch_hash(h: &ClaimedHeader) -> Hash {
+    hash_block(&h.header, &h.tx_root, h.tx_count).unwrap().hash
+}
+
+/// A relayer's stake counts the header claims it made and those that added
+/// their block, and names whom it relays for, which finalizing reports.
+#[test]
+fn relayers_count_their_headers_and_name_whom_they_relay_for() {
+    let mut net = Net::new(2);
+    let tip = net.tip().hash;
+    let bridge: AccountId = [0xb0; 32];
+    let s = |net: &Net, r: &AccountId| net.att.fraud().stake(r).map(|s| (s.claimed, s.finalized, s.acts_for));
+    assert_eq!(s(&net, &RELAY), Some((0, 0, None)));
+    let mut stored = Stored::of(&net.att);
+    both!(net, stored, |a: &mut Attestation| a.set_acts_for(&RELAY, Some(bridge))).unwrap();
+    assert_eq!(s(&net, &RELAY), Some((0, 0, Some(bridge))));
+    assert_eq!(net.att.set_acts_for(&WATCHER, Some(bridge)), Err(Error::NotStaked));
+
+    // Two relayers claim one block; RELAY its child too. Cache claims do
+    // not count.
+    let h = net.header_on(&tip);
+    let cache = net.true_cache(h.height);
+    let a = net.claim_true(&RELAY, &h, cache, None);
+    let b = net.claim_true(&RELAY2, &h, cache, None);
+    let child = net.header_on(&h.hash);
+    let c = net.claim_true(&RELAY, &child, cache, Some(a));
+    assert_eq!(s(&net, &RELAY), Some((2, 0, Some(bridge))));
+    assert_eq!(s(&net, &RELAY2), Some((1, 0, None)));
+    net.wait(WINDOW);
+    net.att.finalize(&cache.0, net.now).unwrap();
+    // RELAY2's claim finalizes first and adds the block; RELAY's then
+    // finds it final and does not count.
+    let done = net.att.finalize(&b, net.now).unwrap();
+    let Finalized::Header(f) = done else { panic!("{done:?}") };
+    assert_eq!((f.relayer, f.acts_for, f.block, f.height), (RELAY2, None, h.hash, h.height));
+    assert_eq!(net.att.finalize(&a, net.now), Ok(Finalized::Already));
+    // RELAY now names none, then the bridge again: the event carries it.
+    net.att.set_acts_for(&RELAY, None).unwrap();
+    net.att.set_acts_for(&RELAY, Some(bridge)).unwrap();
+    let done = net.att.finalize(&c, net.now).unwrap();
+    let Finalized::Header(f) = done else { panic!("{done:?}") };
+    assert_eq!((f.claim, f.relayer, f.acts_for, f.block), (c, RELAY, Some(bridge), child.hash));
+    assert_eq!(s(&net, &RELAY), Some((2, 1, Some(bridge))));
+    assert_eq!(s(&net, &RELAY2), Some((1, 1, None)));
+
+    // Leaving, it may still change it; gone, its record and counts go.
+    net.att.unstake(&RELAY, net.now).unwrap();
+    net.att.set_acts_for(&RELAY, None).unwrap();
+    assert_eq!(net.att.withdraw(&RELAY, net.now + DELAY), Ok(Settlement::pay(RELAY, STAKE)));
+    assert_eq!(net.att.set_acts_for(&RELAY, Some(bridge)), Err(Error::NotStaked));
+    assert_eq!(s(&net, &RELAY), None);
 }

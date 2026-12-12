@@ -80,6 +80,29 @@
 //! relied on it, header claims naming it as parent or as cache, are dropped
 //! by anyone ([`Attestation::drop_claim`]), nobody slashed for them.
 //!
+//! # Relaying
+//!
+//! A relayer may claim several headers at once ([`Attestation::claim_headers`]),
+//! each a child of the one before it or of any block, exactly as one claim
+//! each would; a claim's id does not depend on the batch, so a header's
+//! parent claim can be named before it is made. Anyone may finalize several
+//! claims at once ([`Attestation::finalize_all`]).
+//!
+//! A pending block's record of the difficulty window its children are
+//! checked against ([`PendingWindow`]) holds only what changed: the blocks
+//! pushed onto the window of an earlier block, a final one or one whose
+//! window is kept whole, every [`MAX_WINDOW_DELTA`] blocks. Finalizing reads
+//! no window of the pending block: a block joining the main chain extends
+//! the main window, and one joining a fork takes its window from its parent
+//! in the chain.
+//!
+//! Each relayer's stake record counts the header claims it made and those
+//! whose finalizing added their block to the chain ([`Stake`]), and names
+//! the account it says it relays for, if any ([`Attestation::set_acts_for`]):
+//! another program (a bridge, say) can link its own records to relayers by
+//! it, a link counting only when both sides name each other. Finalizing a
+//! header says who relayed it ([`Finalized`]).
+//!
 //! Amounts are paid by the program running the attestation: it collects a
 //! stake ([`Attestation::stake`]) and a challenger's bond
 //! ([`Attestation::challenge`]) as the config's [`FraudProofParams`] say,
@@ -266,7 +289,8 @@ impl FraudProofParams {
 pub mod tags {
     /// [`super::PendingBlock`]s, by block hash.
     pub const PENDING: u8 = 0x07;
-    /// The difficulty window up to each pending block, by block hash.
+    /// The difficulty window up to each pending block
+    /// ([`super::PendingWindow`]), by block hash.
     pub const PENDING_WINDOW: u8 = 0x08;
     /// [`super::WorkClaim`]s, by claim id.
     pub const CLAIM: u8 = 0x09;
@@ -444,7 +468,8 @@ pub enum StakeStatus {
     Slashed,
 }
 
-/// A relayer's stake.
+/// A relayer's stake, and what it relayed while staked. The record goes
+/// when the stake is withdrawn, its counts with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 pub struct Stake {
     /// What the program holds for it (0 once slashed).
@@ -454,6 +479,97 @@ pub struct Stake {
     pub pending: u32,
     /// Active, leaving or slashed.
     pub status: StakeStatus,
+    /// The account it says it relays for ([`Attestation::set_acts_for`]):
+    /// opaque here, for other programs to match against their own records.
+    pub acts_for: Option<AccountId>,
+    /// Header claims it made.
+    pub claimed: u64,
+    /// Header claims of its whose finalizing added their block to the chain
+    /// (a claim finalized after another claim's had added the block does
+    /// not count).
+    pub finalized: u64,
+}
+
+impl Stake {
+    fn new(amount: u128) -> Self {
+        Stake { amount, pending: 0, status: StakeStatus::Active, acts_for: None, claimed: 0, finalized: 0 }
+    }
+}
+
+/// The difficulty window up to a pending block, as its record keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub enum PendingWindow {
+    /// The whole window.
+    Full(Window),
+    /// The window up to `base` with `pushed` pushed onto it, oldest first,
+    /// the last the block itself. `base` is a block that was final when the
+    /// delta started, or a pending block whose record is [`PendingWindow::Full`].
+    Delta {
+        /// The block whose window the delta extends.
+        base: Hash,
+        /// The blocks after it, up to this one.
+        pushed: Vec<Pushed>,
+    },
+}
+
+/// A block pushed onto a difficulty window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct Pushed {
+    /// The block.
+    pub hash: Hash,
+    /// Its timestamp.
+    pub timestamp: u64,
+    /// Its own difficulty.
+    pub difficulty: u64,
+}
+
+/// The most blocks a [`PendingWindow::Delta`] holds: the next block keeps
+/// its window whole.
+pub const MAX_WINDOW_DELTA: usize = 16;
+
+/// A header for [`Attestation::claim_headers`]: what
+/// [`Attestation::claim_header`] takes.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct ClaimedHeader {
+    /// The serialized header.
+    pub header: Vec<u8>,
+    /// The root of its transaction tree.
+    pub tx_root: Hash,
+    /// Its transaction count, coinbase included.
+    pub tx_count: u64,
+    /// `R`, the hash part's steps, the cache claim and the parent's claim.
+    pub work: HeaderWork,
+}
+
+/// A header claim's finalizing that added its block to the chain: who
+/// relayed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct HeaderFinalized {
+    /// The claim.
+    pub claim: ClaimId,
+    /// The block.
+    pub block: Hash,
+    /// Its height.
+    pub height: u64,
+    /// The claimant.
+    pub relayer: AccountId,
+    /// The account the claimant said it relays for, when finalized.
+    pub acts_for: Option<AccountId>,
+}
+
+/// What finalizing a claim did ([`Attestation::finalize`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub enum Finalized {
+    /// A cache claim became final.
+    Cache,
+    /// A header claim's block joined the chain.
+    Header(HeaderFinalized),
+    /// A header claim's block was already final, by another claim: the
+    /// claim is done, nobody's count moves.
+    Already,
+    /// A header claim's block can no longer join the chain: it closed
+    /// stale.
+    Stale,
 }
 
 /// A dispute's parties.
@@ -553,12 +669,15 @@ pub fn claim_id(claimant: &AccountId, work: &Work, steps: u64) -> ClaimId {
 #[derive(Clone, Debug)]
 pub struct FraudState {
     pending: Table<Hash, PendingBlock>,
-    windows: Table<Hash, Window>,
+    windows: Table<Hash, PendingWindow>,
     claims: Table<ClaimId, WorkClaim>,
     closed: Table<ClaimId, Closed>,
     disputes: Table<DisputeId, Dispute>,
     stakes: Table<AccountId, Stake>,
     programs: Table<ClaimId, Vec<u8>>,
+    /// The window up to the block last claimed, kept in memory only: its
+    /// child, next in a batch, starts from it.
+    last_window: Option<(Hash, Window)>,
 }
 
 impl FraudState {
@@ -572,6 +691,7 @@ impl FraudState {
             disputes: Table::new(),
             stakes: Table::new(),
             programs: Table::new(),
+            last_window: None,
         }
     }
 
@@ -585,6 +705,7 @@ impl FraudState {
             disputes: Table::partial(),
             stakes: Table::partial(),
             programs: Table::partial(),
+            last_window: None,
         }
     }
 
@@ -611,6 +732,11 @@ impl FraudState {
     /// A relayer's stake.
     pub fn stake(&self, relayer: &AccountId) -> Option<&Stake> {
         self.stakes.get(relayer)
+    }
+
+    /// A pending block's record of its difficulty window.
+    pub fn pending_window(&self, hash: &Hash) -> Option<&PendingWindow> {
+        self.windows.get(hash)
     }
 
     /// The programs a pending or final cache claim stores.
@@ -717,6 +843,72 @@ impl FraudState {
         }
     }
 
+    /// The difficulty window up to the pending block `block`, from its
+    /// record: the window of the delta's base, or of the newest block of
+    /// the delta that is final now (the tip, usually), with the blocks
+    /// after it pushed.
+    fn window_of(&self, chain: &HeaderChain, block: &Hash) -> Result<Window, Error> {
+        if let Some((hash, w)) = &self.last_window {
+            if hash == block {
+                return Ok(w.clone());
+            }
+        }
+        let (base, pushed) = match self.windows.get(block).ok_or(Error::InsufficientHistory)? {
+            PendingWindow::Full(w) => return Ok(w.clone()),
+            PendingWindow::Delta { base, pushed } => (base, pushed),
+        };
+        let extend = |mut w: Window, pushed: &[Pushed]| -> Result<Window, Error> {
+            for p in pushed {
+                w.push(p.timestamp, u128::from(p.difficulty), DIFFICULTY_BLOCKS_COUNT)?;
+            }
+            Ok(w)
+        };
+        // Cheapest first: the tip is in the head; a base kept whole or final
+        // is one record; else the newest final block of the delta.
+        let tip = *chain.tip();
+        if let Some(i) = pushed.iter().position(|p| p.hash == tip.hash) {
+            return extend(chain.window_for(&tip)?, &pushed[i + 1..]);
+        }
+        if *base == tip.hash {
+            return extend(chain.window_for(&tip)?, pushed);
+        }
+        if let Some(PendingWindow::Full(w)) = self.windows.get(base) {
+            return extend(w.clone(), pushed);
+        }
+        if let Some(e) = chain.get(base) {
+            if let Ok(w) = chain.window_for(e) {
+                return extend(w, pushed);
+            }
+        }
+        for (i, p) in pushed.iter().enumerate().rev() {
+            if let Some(e) = chain.get(&p.hash) {
+                if let Ok(w) = chain.window_for(e) {
+                    return extend(w, &pushed[i + 1..]);
+                }
+            }
+        }
+        Err(Error::InsufficientHistory)
+    }
+
+    /// The window record of a new pending block, `pushed` onto its parent
+    /// `prev` (final if `parent_final`), whose whole window is `window`.
+    fn window_record(&self, prev: &Hash, parent_final: bool, pushed: Pushed, window: &Window) -> PendingWindow {
+        let delta = |base: Hash, mut before: Vec<Pushed>| {
+            before.push(pushed);
+            PendingWindow::Delta { base, pushed: before }
+        };
+        if parent_final {
+            return delta(*prev, Vec::new());
+        }
+        match self.windows.get(prev) {
+            Some(PendingWindow::Full(_)) => delta(*prev, Vec::new()),
+            Some(PendingWindow::Delta { base, pushed: before }) if before.len() < MAX_WINDOW_DELTA => {
+                delta(*base, before.clone())
+            }
+            _ => PendingWindow::Full(window.clone()),
+        }
+    }
+
     /// The active stake of `relayer`, about to back one more claim.
     fn backing(&self, relayer: &AccountId) -> Result<Stake, Error> {
         match self.stakes.get(relayer) {
@@ -737,6 +929,9 @@ impl FraudState {
             return Err(Error::ClaimExists);
         }
         stake.pending = stake.pending.checked_add(1).ok_or(Error::StakeLocked)?;
+        if let Work::Header { .. } = work {
+            stake.claimed = stake.claimed.saturating_add(1);
+        }
         self.stakes.insert(*claimant, stake);
         self.claims.insert(
             id,
@@ -843,8 +1038,22 @@ impl Attestation {
         if self.fraud.stakes.contains_key(relayer) {
             return Err(Error::StakeExists);
         }
-        self.fraud.stakes.insert(*relayer, Stake { amount: p.stake, pending: 0, status: StakeStatus::Active });
+        self.fraud.stakes.insert(*relayer, Stake::new(p.stake));
         Ok(p.stake)
+    }
+
+    /// Name (the relayer `relayer`) the account it relays for, or none:
+    /// recorded in its stake for other programs to read. Refused unless it
+    /// has a stake that was not slashed.
+    pub fn set_acts_for(&mut self, relayer: &AccountId, acts_for: Option<AccountId>) -> Result<(), Error> {
+        self.fraud_params()?;
+        let mut s = *self.fraud.stakes.get(relayer).ok_or(Error::NotStaked)?;
+        if s.status == StakeStatus::Slashed {
+            return Err(Error::StakeSlashed);
+        }
+        s.acts_for = acts_for;
+        self.fraud.stakes.insert(*relayer, s);
+        Ok(())
     }
 
     /// Stop claiming (the relayer `relayer`), at clock time `now`: the
@@ -926,16 +1135,16 @@ impl Attestation {
                 if hashed.header.hardfork_version < RANDOMX_HARD_FORK {
                     return Err(Error::UnsupportedHardFork);
                 }
-                let (parent, window, seed) = match self.chain.get(&prev) {
+                let (parent, window, seed, parent_final) = match self.chain.get(&prev) {
                     Some(parent) => {
                         let window = self.chain.child_window(parent)?;
-                        (*parent, window, self.chain.seed_for(parent.height + 1, parent)?)
+                        (*parent, window, self.chain.seed_for(parent.height + 1, parent)?, true)
                     }
                     None => {
                         let parent = self.fraud.pending.get(&prev).cloned().ok_or(Error::UnknownParent)?;
-                        let window = self.fraud.windows.get(&prev).cloned().ok_or(Error::InsufficientHistory)?;
+                        let window = self.fraud.window_of(&self.chain, &prev)?;
                         let seed = self.fraud.seed_for(&self.chain, parent.entry.height + 1, &parent)?;
-                        (parent.entry, window, seed)
+                        (parent.entry, window, seed, false)
                     }
                 };
                 let difficulty = window.next_difficulty_for(hashed.header.timestamp)?;
@@ -951,6 +1160,12 @@ impl Attestation {
                 };
                 let mut child = window;
                 child.push(entry.timestamp, difficulty, DIFFICULTY_BLOCKS_COUNT)?;
+                let pushed = Pushed {
+                    hash,
+                    timestamp: entry.timestamp,
+                    difficulty: u64::try_from(difficulty).map_err(|_| Error::DifficultyOverflow)?,
+                };
+                let record = self.fraud.window_record(&prev, parent_final, pushed, &child);
                 let block = PendingBlock {
                     entry,
                     header: header.to_vec(),
@@ -960,7 +1175,7 @@ impl Attestation {
                     difficulty,
                     claims: 0,
                 };
-                (block, Some(child))
+                (block, Some((record, child)))
             }
         };
         let parent = self.fraud.parent_claim(&self.chain, &prev, work.parent)?;
@@ -973,11 +1188,28 @@ impl Attestation {
         }
         let claimed = Work::Header { block: hash, parent, cache: work.cache, r: work.r };
         let id = self.fraud.open_claim(claimant, claimed, work.steps, now)?;
-        if let Some(w) = window {
-            self.fraud.windows.insert(hash, w);
+        if let Some((record, child)) = window {
+            self.fraud.windows.insert(hash, record);
+            self.fraud.last_window = Some((hash, child));
         }
         self.fraud.pending.insert(hash, PendingBlock { claims: block.claims + 1, ..block });
         Ok(id)
+    }
+
+    /// [`Attestation::claim_header`] for each of `headers` in turn, as one:
+    /// a header may be a child of an earlier one, naming its claim (whose id
+    /// [`claim_id`] gives beforehand) as parent. Returns the claims' ids, in
+    /// order. Refused if empty, or if any claim is.
+    pub fn claim_headers(
+        &mut self,
+        claimant: &AccountId,
+        headers: &[ClaimedHeader],
+        now: u64,
+    ) -> Result<Vec<ClaimId>, Error> {
+        if headers.is_empty() {
+            return Err(Error::EmptyBatch);
+        }
+        headers.iter().map(|h| self.claim_header(claimant, &h.header, &h.tx_root, h.tx_count, &h.work, now)).collect()
     }
 
     /// Challenge (anyone, on the config's challenger bond, which the program
@@ -1257,8 +1489,10 @@ impl Attestation {
     /// history records it); if it can no longer join (its branch fell past
     /// the fork bound or was pruned), its claim closes stale. A claim of a
     /// block made final meanwhile by another claim just closes. Refused for
-    /// a claim to be dropped ([`Attestation::drop_claim`]).
-    pub fn finalize(&mut self, id: &ClaimId, now: u64) -> Result<(), Error> {
+    /// a claim to be dropped ([`Attestation::drop_claim`]). Says what it did
+    /// ([`Finalized`]); a header claim whose block it added counts in its
+    /// claimant's [`Stake::finalized`].
+    pub fn finalize(&mut self, id: &ClaimId, now: u64) -> Result<Finalized, Error> {
         let p = self.fraud_params()?;
         let mut c = *self.fraud.claims.get(id).ok_or(Error::UnknownClaim)?;
         if c.state != ClaimState::Pending {
@@ -1274,7 +1508,7 @@ impl Attestation {
             c.state = ClaimState::Final;
             self.fraud.claims.insert(*id, c);
             self.fraud.release_stake(&c.claimant);
-            return Ok(());
+            return Ok(Finalized::Cache);
         };
         match self.fraud.claims.get(&cache) {
             Some(WorkClaim { state: ClaimState::Final, .. }) => {}
@@ -1298,26 +1532,49 @@ impl Attestation {
                 },
             }
         };
+        let mut added = false;
         if !stale && self.chain.get(&block).is_none() {
             let before = self.tip_time();
-            let windows = &self.fraud.windows;
-            let child_window = || windows.get(&block).cloned().ok_or(Error::InsufficientHistory);
-            match self.chain.insert_settled(b.entry, b.difficulty, child_window) {
+            match self.chain.insert_settled(b.entry, b.difficulty) {
                 Ok(()) => {
                     let after = self.tip_time();
                     self.stalls.advance(now, before, after);
+                    added = true;
                 }
                 Err(_) => stale = true,
             }
         }
         if stale {
             self.fraud.close(id, &c, Closed::Stale);
-        } else {
-            self.fraud.claims.remove(id);
-            self.fraud.release_stake(&c.claimant);
-            self.fraud.release_block(&block);
+            return Ok(Finalized::Stale);
         }
-        Ok(())
+        self.fraud.claims.remove(id);
+        self.fraud.release_stake(&c.claimant);
+        self.fraud.release_block(&block);
+        if !added {
+            return Ok(Finalized::Already);
+        }
+        let mut acts_for = None;
+        if let Some(s) = self.fraud.stakes.get_mut(&c.claimant) {
+            s.finalized = s.finalized.saturating_add(1);
+            acts_for = s.acts_for;
+        }
+        Ok(Finalized::Header(HeaderFinalized {
+            claim: *id,
+            block,
+            height: b.entry.height,
+            relayer: c.claimant,
+            acts_for,
+        }))
+    }
+
+    /// [`Attestation::finalize`] each of `ids` in turn, as one. Refused if
+    /// empty, or if any is.
+    pub fn finalize_all(&mut self, ids: &[ClaimId], now: u64) -> Result<Vec<Finalized>, Error> {
+        if ids.is_empty() {
+            return Err(Error::EmptyBatch);
+        }
+        ids.iter().map(|id| self.finalize(id, now)).collect()
     }
 
     /// Drop (anyone) the pending claim `id` if its claimant was slashed, if

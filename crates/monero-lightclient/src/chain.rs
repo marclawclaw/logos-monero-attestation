@@ -513,7 +513,7 @@ impl HeaderChain {
     }
 
     /// The difficulty window ending at `parent`.
-    fn window_for(&self, parent: &HeaderEntry) -> Result<Window, Error> {
+    pub(crate) fn window_for(&self, parent: &HeaderEntry) -> Result<Window, Error> {
         if self.on_main(parent) {
             let depth =
                 usize::try_from(self.head.tip.height - parent.height).map_err(|_| Error::InsufficientHistory)?;
@@ -616,7 +616,7 @@ impl HeaderChain {
                 .checked_add(difficulty)
                 .ok_or(Error::DifficultyOverflow)?,
         };
-        self.insert_entry(entry, &parent, fork_height, difficulty, || {
+        self.insert_entry(entry, &parent, fork_height, difficulty, |_| {
             let mut child = window;
             child.push(entry.timestamp, difficulty, DIFFICULTY_BLOCKS_COUNT)?;
             Ok(child)
@@ -626,19 +626,14 @@ impl HeaderChain {
 
     /// Add a header checked earlier, when the attestation took a claim of it
     /// ([`crate::fraud`]): its `entry` and `difficulty` as computed then from
-    /// its parent, and `child_window`, the difficulty window up to it, which
-    /// only a block off the main chain needs. Every check
+    /// its parent. A block off the main chain takes the difficulty window up
+    /// to it from its parent's, which is in the chain. Every check
     /// [`HeaderChain::submit_header`] makes is a function of the header and
     /// its ancestors, which the block hash fixes, except two that depend on
     /// the chain as it is now and are made again: the parent must be in the
     /// chain (not pruned) and its branch within the fork bound. A block
     /// already in the chain is accepted again.
-    pub(crate) fn insert_settled(
-        &mut self,
-        entry: HeaderEntry,
-        difficulty: u128,
-        child_window: impl FnOnce() -> Result<Window, Error>,
-    ) -> Result<(), Error> {
+    pub(crate) fn insert_settled(&mut self, entry: HeaderEntry, difficulty: u128) -> Result<(), Error> {
         if self.get(&entry.hash).is_some() {
             return Ok(());
         }
@@ -652,6 +647,11 @@ impl HeaderChain {
         if self.too_deep(fork_height) {
             return Err(Error::ForkTooDeep);
         }
+        let child_window = |chain: &Self| {
+            let mut w = chain.window_for(&parent)?;
+            w.push(entry.timestamp, difficulty, DIFFICULTY_BLOCKS_COUNT)?;
+            Ok(w)
+        };
         self.insert_entry(entry, &parent, fork_height, difficulty, child_window)
     }
 
@@ -664,7 +664,7 @@ impl HeaderChain {
         parent: &HeaderEntry,
         fork_height: u64,
         difficulty: u128,
-        child_window: impl FnOnce() -> Result<Window, Error>,
+        child_window: impl FnOnce(&Self) -> Result<Window, Error>,
     ) -> Result<(), Error> {
         self.entries.insert(entry.hash, entry);
         if parent.hash == self.head.tip.hash {
@@ -677,7 +677,8 @@ impl HeaderChain {
         } else if entry.cumulative_difficulty > self.head.tip.cumulative_difficulty {
             self.reorganise_to(entry)?;
         } else {
-            self.windows.insert(entry.hash, Branch { fork_height, window: child_window()? });
+            let window = child_window(self)?;
+            self.windows.insert(entry.hash, Branch { fork_height, window });
         }
         Ok(())
     }
