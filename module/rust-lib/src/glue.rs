@@ -14,11 +14,8 @@
 //! (`autoWatch`), and the disputes the configured account is party to. It
 //! never challenges: a person does, through `challenge`.
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+// `Mutex` comes from the generated scaffold (`std::sync::Mutex`).
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 

@@ -21,6 +21,23 @@ loser forfeiting its bond. One honest watcher keeps it safe. See
 
 ## Status
 
+v0.3.0 (2026-12-12): the watcher, which completes the optimistic
+verification's off-chain half. `monero_attestation_module` relays to a
+`FraudProof` attestation (stake,
+`ClaimHeaders` in batches, `FinalizeAll`) and defends its claims on its
+own; it checks every pending claim against RandomX and the node, and
+announces false ones (`suspicious_headers`, `fraud_detected`); a
+**person** challenges one (`challenge`), and the module then plays every
+round of the dispute to the end (`dispute_status`, `dispute_changed`),
+across restarts. Missing a round's deadline forfeits the challenger's
+bond: starting a challenge is agreeing to the dispute. The program indexes
+pending claims by height and each claim's challengers (two record kinds),
+and admits its burn sink itself (`AdmitBurnSink`). Measured in process with
+two module instances, a forger and real RandomX (`attestation_smoke
+duties`): every dispute message is under 2.2M cycles and 23 KB
+([docs/fraud-proofs.md](docs/fraud-proofs.md#disputes-measured-in-process)).
+The indexes add about 7% to relaying. See
+[Moving from v0.2 to v0.3](#moving-from-v02-to-v03).
 v0.2.0 (2026-12-12): cheaper relaying and reads that survive new headers.
 Headers can be claimed and finalized in batches (`ClaimHeaders`,
 `FinalizeAll`); a pending block's difficulty window is stored as a delta;
@@ -38,12 +55,16 @@ v0.1.0 (2026-12-12): zXMR's attestation code, moved here. The crates, the
 guest, the smoke runner and the module build and pass CI here; the smoke
 runs need a sequencer and have not been run from this repository.
 
-**Where the design stands.** The optimistic verification's on-chain half
-(claims, bisection disputes, the one-step RandomX check, slashing) is built
-and has run on a sequencer. Its off-chain half, the watcher that spots a
-forged header so a person can challenge it, comes in v0.3.0. Until then
-the attestation runs in `Unchecked` mode, as devnets and zXMR's demo do,
-and holds nothing of value.
+**Where the design stands.** Both halves of the optimistic verification
+are built. The on-chain half (claims, bisection disputes, the one-step
+RandomX check, slashing) has run on a sequencer. The off-chain half, in
+`monero_attestation_module` since v0.3.0, relays headers on a stake,
+defends its claims, checks every pending claim and flags a forged one,
+and plays a dispute to the end once a person has started it; it is tested
+in process on LEZ's state machine with the real program, and runs against
+a sequencer next. No `FraudProof` attestation is deployed yet: devnets and
+zXMR's demo use `Unchecked`, which checks no proof of work and holds
+nothing of value.
 
 ### Next steps
 
@@ -52,8 +73,9 @@ and holds nothing of value.
 2. ~~The relaying improvements and `ExpectAtLeast`~~: v0.2.0. zXMR's half
    of the relayer links and its move to `ExpectAtLeast` or two phases are
    zXMR's ([Moving from v0.1 to v0.2](#moving-from-v01-to-v02)).
-3. A watcher, and `FraudProof` relaying from the module
-   ([module/README.md](module/README.md#not-done)).
+3. ~~A watcher, and `FraudProof` relaying from the module~~: v0.3.0. Next:
+   a run against a local sequencer through `lez_core`, and the consumers'
+   UI (zXMR's Relay page, Disputes).
 4. Cheaper finalizing: the main chain's difficulty window (about 12 KB) is
    one record read and rewritten by every finalized header; chunking it
    would save about 0.2M cycles a header.
@@ -217,7 +239,7 @@ strings:
 
 | Call | What |
 |---|---|
-| `configure({ network, account, attestation })`, `get_config()` | The node's network, the LEZ account that signs relayed headers, the attestation program to relay to and read. |
+| `configure({ network, account, attestation, autoRelay, autoWatch, batch })`, `get_config()` | The node's network, the LEZ account that signs relayed headers, the attestation program to relay to and read; whether to relay and to watch on its own, and the headers per claim. |
 | `height()`, `block(height)` | From the node: its height; a block's hash, header, transaction root and hashes. |
 | `evidence(txid)` | A transaction's pruned form, its inclusion proof, height and node confirmations, all of it as borsh hex, and where the configured attestation places it (`attested`). |
 | `checkpoint(top, max_fork_depth)` | The 735-block checkpoint an attestation's `Initialize` carries, as borsh hex. |
@@ -226,6 +248,11 @@ strings:
 | `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each. |
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
 | `set_acts_for(acts_for)` | Name the account the configured account relays for (hex, or empty for none), in its stake record on the configured attestation. |
+| `stake()`, `unstake()`, `withdraw()` | The configured account's stake on the configured `FraudProof` attestation. |
+| `suspicious_headers(program)` | The pending claims the module finds false: `claimHash`, `height`, `relayer`, `reason` (`invalid_pow`, `invalid_cache`, `forged_cache`, `not_on_main_chain`), `challengeable`, `windowEndsAt`, `challengeBond`, `challengers`. |
+| `challenge(program, claim)` | A person's call: post the bond and start a dispute, which the module then plays to the end. Refused unless the module finds the claim false. |
+| `dispute_status(program, claim)`, `disputes()` | The configured account's disputes: role, outcome, rounds, range, whose turn, deadline, bond. |
+| `tick()` | Run the duties now (a worker runs them every 20 s). Events: `fraud_detected`, `dispute_changed`. |
 
 ## Reading the attestation from a program
 
@@ -297,7 +324,6 @@ From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob
      live state; a public message then uses the fact and reads the
      attestation as now, landing in seconds. It also covers the consumer's
      own records and deadline reads.
-
 * **Image ids are declared, not checked.** LEZ gives a program no way to
   check another's image id and immutability; a consumer records the
   attestation's image id as its deployer declared it.
@@ -349,6 +375,36 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.2 to v0.3
+
+A v0.3.0 `FraudProof` attestation is a new deployment: the program keeps
+two more record kinds (pending claims by height, a claim's challengers),
+so a v0.2 attestation's pending claims are not indexed, and the image id
+changed. An `Unchecked` attestation's records are unchanged, but the image
+id is new all the same.
+
+* **Dependencies:** the crates and `monero_attestation_module` at
+  `tag = "v0.3.0"`, `monero-randomx` too if used; the module's
+  `metadata.json` version is 0.3.0.
+* **Messages:** tags 0 to 25 are unchanged; `AdmitBurnSink` (26) is the
+  program's to itself. A transaction that slashes a claimant (a `OneStep`,
+  `StepVerdict`, `Timeout` or `Concede` it loses) declares the burn sink
+  twice, as the attestation's actor and as its native balance; the module
+  and `attestation_smoke` do.
+* **Records:** `claims_at_key(height)` (`CACHE_CLAIMS` for cache claims)
+  and `challengers_key(claim)`; a claim's touches add a record: a header
+  claim 0.80M to 0.83M cycles, `ClaimHeaders` of 8 3.03M to 3.24M,
+  `FinalizeAll` of 8 2.39M to 2.61M; per header in batches of 8, 5.9M at
+  the floor (was 5.5M).
+* **The module:** `Config` gains `autoRelay`, `autoWatch` and `batch`
+  (default off, off, 8); with either on, the account signs on its own and
+  is a hot wallet. New calls and events: [The module's calls](#the-modules-calls).
+  The duties keep `duties.json` in the instance's persistence directory.
+* **A deployment** (a devnet's script): redeploy the guest, initialize with
+  `PowMode::FraudProof(params)`, fund the relayer account with the stake
+  and fees, configure the module with `autoRelay` on (and a watcher's with
+  `autoWatch`), and call `stake` once.
 
 ## Moving from v0.1 to v0.2
 
