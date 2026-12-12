@@ -1,0 +1,25 @@
+{
+  "name": "monero_attestation_module",
+  "display_name": "Monero attestation",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "cdylib",
+  "category": "wallet",
+  "description": "Monero on LEZ: relays block headers to a state attestation program (a Monero light client), reads its tip, config and stall history, and builds a Monero transaction's inclusion evidence (block, Merkle path, confirmations) from the node module, for any program that reads the attestation.",
+  "author": "marclawclaw",
+  "main": "monero_attestation_module_plugin",
+  "dependencies": [
+    { "name": "monero_node_module", "version": "~0.2.0" },
+    { "name": "lez_core", "version": "~0.8.1" }
+  ],
+  "include": [],
+  "capabilities": [],
+  "codegen": {
+    "rust": { "crate": "rust-lib", "trait": "MoneroAttestationModule", "source": "src/glue.rs" }
+  },
+  "nix": {
+    "external_libraries": [],
+    "packages": { "build": [], "runtime": [] },
+    "cmake": { "find_packages": [], "extra_include_dirs": [] }
+  }
+}
