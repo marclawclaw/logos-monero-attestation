@@ -25,7 +25,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use serde_json::{json, Value};
 
 use crate::{
-    duties::{Duties, DutyEvent},
+    duties::{Duties, DutyEvent, DutyState},
     program_check::{self, ProgramCheck},
     view, Checkpoint, Config, Evidence, Lez, MoneroAttestation, Node, Result,
 };
@@ -329,6 +329,8 @@ struct MoneroAttestationModuleImpl {
     shared: Arc<Mutex<Config>>,
     /// The duties' memory, saved under the persistence path.
     duties: Arc<Mutex<Duties>>,
+    /// The duties' state as last left, for reads while `duties` is held.
+    seen: Arc<Mutex<DutyState>>,
     /// The configured attestation's program check, shared with the worker.
     check: Arc<Mutex<Option<ProgramCheck>>>,
     worker: bool,
@@ -341,10 +343,12 @@ fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<P
     if config.attestation.is_empty() {
         return None;
     }
-    let mut slot = slot.lock().ok()?;
+    // Not held while lez_core answers: its answers come through the main
+    // thread, which may be waiting for this lock (see `with_duties`).
+    let kept = slot.lock().ok()?.clone();
     let program = config.attestation().ok()?;
     let c = match program_check::kept_or_new(
-        slot.as_ref(),
+        kept.as_ref(),
         &LezClient { refuse: None, payer: String::new() },
         &program,
         config,
@@ -355,7 +359,7 @@ fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<P
             return None;
         }
     };
-    if slot.as_ref() != Some(&c) {
+    if kept.as_ref() != Some(&c) {
         if !c.settled() {
             eprintln!("monero_attestation_module: attestation not checked yet: {}", c.reason);
         } else if c.ok {
@@ -371,7 +375,9 @@ fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<P
             eprintln!("monero_attestation_module: attestation refused: {}", c.reason);
         }
     }
-    *slot = Some(c.clone());
+    if let Ok(mut slot) = slot.lock() {
+        *slot = Some(c.clone());
+    }
     Some(c)
 }
 
@@ -410,6 +416,7 @@ fn emit(events: &[DutyEvent]) {
 fn tick_once(
     config: &Config,
     duties: &Mutex<Duties>,
+    seen: &Mutex<DutyState>,
     check: &Mutex<Option<ProgramCheck>>,
 ) -> Result<(Vec<DutyEvent>, Vec<String>)> {
     if config.attestation.is_empty() {
@@ -422,18 +429,53 @@ fn tick_once(
         return Ok((Vec::new(), Vec::new()));
     }
     let check = ensure_check(config, check);
-    Ok(chain_of(config, &check).tick(&mut d))
+    let out = chain_of(config, &check).tick(&mut d);
+    if let Ok(mut seen) = seen.lock() {
+        *seen = d.state.clone();
+    }
+    Ok(out)
 }
+
+/// What a call that needs the duties says while the worker holds them.
+const BUSY: &str =
+    "busy: the module's duties are running (a transaction waits for its block); try again in a few seconds";
 
 impl MoneroAttestationModuleImpl {
     fn chain(&self) -> MoneroAttestation<NodeClient, LezClient> {
         chain_of(&self.config, &ensure_check(&self.config, &self.check))
     }
 
-    /// `f` on the duties.
+    /// `f` on the duties, if no one else holds them; else refused, [`BUSY`].
+    ///
+    /// The worker holds them for a whole pass of its duties, and a pass
+    /// waits on lez_core, whose answers come through this, the main,
+    /// thread: waiting here for the lock would never end. So would a call
+    /// that comes in while this thread waits on lez_core with the lock held
+    /// (its event loop runs meanwhile).
     fn with_duties<T>(&self, f: impl FnOnce(&mut Duties) -> Result<T>) -> Result<T> {
-        let mut d = self.duties.lock().map_err(|e| e.to_string())?;
-        f(&mut d)
+        let mut d = match self.duties.try_lock() {
+            Ok(d) => d,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(BUSY.into()),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Err(e.to_string()),
+        };
+        let r = f(&mut d);
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = d.state.clone();
+        }
+        r
+    }
+
+    /// `f` on the duties to read them: while someone else holds them, on
+    /// the state they were last left in.
+    fn read_duties<T>(&self, f: impl FnOnce(&mut Duties) -> Result<T>) -> Result<T> {
+        match self.duties.try_lock() {
+            Ok(mut d) => f(&mut d),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let state = self.seen.lock().map_err(|e| e.to_string())?.clone();
+                f(&mut Duties::view(state))
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => Err(e.to_string()),
+        }
     }
 
     /// The claim `claim` (hex) on `program` (hex, or the configured).
@@ -486,7 +528,9 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         self.path = Some(path);
         *self.shared.lock().expect("not poisoned") = self.config.clone();
         // Disputes survive a restart: the duties are saved on every move.
-        *self.duties.lock().expect("not poisoned") = Duties::load(Some(base.join("duties.json")));
+        let loaded = Duties::load(Some(base.join("duties.json")));
+        *self.seen.lock().expect("not poisoned") = loaded.state.clone();
+        *self.duties.lock().expect("not poisoned") = loaded;
         // The attestation's program check, once LEZ answers (again on each
         // call until it does).
         ensure_check(&self.config, &self.check);
@@ -498,14 +542,15 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         }
         if !self.worker {
             self.worker = true;
-            let (shared, duties, check) = (Arc::clone(&self.shared), Arc::clone(&self.duties), Arc::clone(&self.check));
+            let (shared, duties, seen, check) =
+                (Arc::clone(&self.shared), Arc::clone(&self.duties), Arc::clone(&self.seen), Arc::clone(&self.check));
             std::thread::spawn(move || loop {
                 std::thread::sleep(TICK);
                 let config = match shared.lock() {
                     Ok(c) => c.clone(),
                     Err(_) => return,
                 };
-                match tick_once(&config, &duties, &check) {
+                match tick_once(&config, &duties, &seen, &check) {
                     Ok((events, errors)) => {
                         emit(&events);
                         for e in errors {
@@ -727,7 +772,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         let run = || {
             let (program, claim) = self.claim_of(&program, &claim)?;
             let chain = self.chain();
-            self.with_duties(|d| chain.dispute_status(d, &program, &claim))
+            self.read_duties(|d| chain.dispute_status(d, &program, &claim))
         };
         reply(run())
     }
@@ -735,7 +780,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     fn disputes(&mut self) -> String {
         let run = || {
             let chain = self.chain();
-            self.with_duties(|d| {
+            self.read_duties(|d| {
                 let ids: Vec<_> = d.state.disputes.iter().map(|e| (e.claim, e.challenger)).collect();
                 ids.iter().map(|id| chain.dispute_json(d, id)).collect::<Result<Vec<_>>>().map(Value::Array)
             })

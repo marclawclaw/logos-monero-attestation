@@ -138,6 +138,12 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   * `tick()`: run the duties now; `{ events, errors }`.
   * Disputes survive a restart: the duties save `duties.json` in the
     instance's persistence directory on every move.
+  * While the module's own pass of the duties runs (it waits for each
+    transaction's block), `challenge`, `push_headers` and `tick` answer
+    `busy: …` at once: try again a few seconds later. `dispute_status` and
+    `disputes` answer meanwhile from the state the last pass left. (A call
+    waiting for the pass would wait for good: the pass's `lez_core` answers
+    come through the module's main thread, the one the call holds.)
   * An account the module signs with on its own (`autoRelay`, or any
     dispute) is a **hot wallet**: the stake, and a bond, are at risk if it
     misbehaves or stops.

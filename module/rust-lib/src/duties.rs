@@ -288,6 +288,12 @@ impl Duties {
         Duties { state, path, runs: BTreeMap::new() }
     }
 
+    /// A copy of `state` that saves nowhere: the duties as last left, to
+    /// read while another thread holds them.
+    pub fn view(state: DutyState) -> Self {
+        Duties { state, path: None, runs: BTreeMap::new() }
+    }
+
     /// Save them, if they have a path.
     pub fn save(&self) -> Result<()> {
         if let Some(p) = &self.path {
