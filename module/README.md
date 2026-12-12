@@ -94,11 +94,12 @@ nix build .#lgx-portable
 ```
 
 The crate depends on this repository's `monero-lightclient` and
-`monero-attestation-types` by git revision, not by path: logos-module-builder
-copies only `rust-lib/` into its build. After changing `crates/`, push, then
-bump the `rev` in `rust-lib/Cargo.toml` (and `cargo update -p
-monero-lightclient` for the lock). CI warns while the pinned revision's
-crates differ from the tree's. The regtest test's node helper
+`monero-attestation-types` by the release tag it is itself tagged with, not
+by path: logos-module-builder copies only `rust-lib/` into its build, and a
+consumer that pins the crates and this crate at one tag must see one source.
+Its `Cargo.lock` locks that tag to the commit that released the crates. The
+order of a release is in the top-level README ("Releasing"). CI warns while
+`crates/` differs from the locked commit. The regtest test's node helper
 (`rust-lib/tests/node/`) is a copy of zXMR's.
 
 `flake.nix` adds `tor_module` to this module's dependencies for bundling
