@@ -1,6 +1,6 @@
 {
   "version": "2",
-  "name": "zxmr_attestation",
+  "name": "monero_attestation",
   "messages": [
     {
       "name": "Initialize",
@@ -271,7 +271,7 @@
     {
       "name": "ClaimCache",
       "tag": 9,
-      "docs": "Claim (`claimant`, staked, signing) that the cache part from a seed\nkey ends with a commitment, storing the cache's superscalar programs\n(borsh of the eight `zxmr_randomx::superscalar::Program`s), which\nmust be those the commitment names.",
+      "docs": "Claim (`claimant`, staked, signing) that the cache part from a seed\nkey ends with a commitment, storing the cache's superscalar programs\n(borsh of the eight `monero_randomx::superscalar::Program`s), which\nmust be those the commitment names.",
       "fields": [
         {
           "name": "claimant",
@@ -578,7 +578,7 @@
           "type": {
             "vec": "u8"
           },
-          "docs": "Borsh of a `zxmr_randomx::Witness`."
+          "docs": "Borsh of a `monero_randomx::Witness`."
         },
         {
           "name": "claims",
@@ -831,7 +831,7 @@
           "type": {
             "vec": "u8"
           },
-          "docs": "Borsh of a `zxmr_randomx::Witness`."
+          "docs": "Borsh of a `monero_randomx::Witness`."
         },
         {
           "name": "programs",
@@ -1000,7 +1000,7 @@
               32
             ]
           },
-          "docs": "The step machine's id (`zxmr_randomx::commit::machine_id`)."
+          "docs": "The step machine's id (`monero_randomx::commit::machine_id`)."
         },
         {
           "name": "challenge_window",
