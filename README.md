@@ -13,6 +13,16 @@ for example, a LEZ token sale that takes XMR directly
 Status: the code is being moved here from zXMR. Until then, see zXMR's
 `crates/zxmr-monero`, `program/attestation_types` and `module/`.
 
+## Consumers
+
+Programs and apps that read Monero through this attestation. When the read
+API changes, these have to follow. Add yours here.
+
+| Consumer | What it checks | Status |
+|---|---|---|
+| [zXMR](https://github.com/marclawclaw/zxmr): bonded-vault Monero bridge | deposits paid to a vault's reserve (payment proofs), redemptions and handovers paid (justifications), reserve spends (key images), the stall history for its deadlines | prototype, on LEZ v0.4.1 |
+| [logos-xmr-fundraise](https://github.com/marclawclaw/logos-xmr-fundraise): a LEZ token sale for XMR | contributions paid to the sale address within a window of Monero heights (payment proofs), the seller's early spends (key images), the stall history for its registration deadline | started |
+
 The section below is copied from zXMR's README.
 
 ## Checking Monero's proof of work: fraud proofs or a zone
