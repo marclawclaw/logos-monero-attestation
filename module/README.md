@@ -1,21 +1,12 @@
 # monero_attestation_module
 
-> **Status (wip/attestation-module):** parked here, to move into its own
-> repository. Written and tested on its own: `cargo test` (unit, and the
-> regtest relay/evidence/place test) passes, and `nix build .#lgx-portable`
-> builds the package. Next steps: move `attestation-module/` to the new
-> repository, and point its crate's `zxmr-monero`/`zxmr_attestation_types`
-> deps at this repository by `rev`, and its regtest test's `#[path]` node
-> helper at a copy; then have `zxmr_module` call it for `evidence` and drop
-> its own `evidence`, `checkpoint`, `relay` and `attestation` (and update
-> `ui/`, `module/e2e/logosctl.sh` and CI to call the new module).
-
 Monero on LEZ as a Logos core module, written in Rust. A state attestation
 program is a Monero light client on LEZ: anyone submits block headers to it,
 and other programs read from it which blocks are on Monero's main chain. This
 module does the generic work around one, for any program that reads it: the
-zXMR bridge ([`zxmr_module`](../module/README.md)) or a token sale that takes
-XMR ([xmr-sale](../docs/xmr-sale.md)).
+zXMR bridge ([`zxmr_module`](https://github.com/marclawclaw/zxmr/tree/master/module))
+or a token sale that takes XMR
+([logos-xmr-fundraise](https://github.com/marclawclaw/logos-xmr-fundraise)).
 
 | Depends on | For |
 |---|---|
@@ -67,13 +58,16 @@ minutes after its time.
 
 ## Used by
 
+Planned, as zXMR moves to this module (its own `evidence`, `checkpoint`,
+`relay` and `attestation` calls go):
+
 * `zxmr_module` calls `evidence` for every proof it builds (deposits, spends,
   reports). It reads attestations' roots and records for its own dry runs
   through `lez_core` directly, since they are claims of its transactions.
 * The zXMR app (`ui/`) reads `attestation("")` for its Relay tab and the
   Markets screen's header status.
-* `module/e2e/logosctl.sh` takes the checkpoint that starts the attestation
-  from it, relays through it and reads the attestation back.
+* zXMR's `module/e2e/logosctl.sh` takes the checkpoint that starts the
+  attestation from it, relays through it and reads the attestation back.
 
 ## Not done
 
@@ -83,7 +77,7 @@ minutes after its time.
   module already reads the node and the attestation's records
   (`MoneroAttestation::record`). It is not built, and the devnet attestation
   this module talks to checks no proof of work and takes no challenges.
-* No catalogue has the module yet: CI builds it and installs the `.lgx`.
+* No catalogue has the module yet: CI builds the `.lgx`.
 
 ## Build and test
 
@@ -99,10 +93,13 @@ nix build
 nix build .#lgx-portable
 ```
 
-The crate depends on `zxmr-monero` and `zxmr_attestation_types` by git
-revision: the builder compiles only `rust-lib/`. `zxmr_module` depends on this
-crate the same way (for its types and, in its tests, the logic itself), so
-bump the `rev` in `module/rust-lib/Cargo.toml` after changing it.
+The crate depends on this repository's `monero-lightclient` and
+`monero-attestation-types` by git revision, not by path: logos-module-builder
+copies only `rust-lib/` into its build. After changing `crates/`, push, then
+bump the `rev` in `rust-lib/Cargo.toml` (and `cargo update -p
+monero-lightclient` for the lock). CI warns while the pinned revision's
+crates differ from the tree's. The regtest test's node helper
+(`rust-lib/tests/node/`) is a copy of zXMR's.
 
 `flake.nix` adds `tor_module` to this module's dependencies for bundling
 (`configFor`): `monero_node_module` needs it but publishes no config, so

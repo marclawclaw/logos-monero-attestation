@@ -7,7 +7,6 @@
 //! Needs `monerod` and `monero-wallet-rpc` on `PATH`:
 //! `cargo test --no-default-features --test regtest -- --ignored`.
 
-#[path = "../../../crates/zxmr-core/tests/node/mod.rs"]
 mod node;
 
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -15,10 +14,10 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use monero_attestation_module::{
     state_account, view, AccountId, Config, Lez, MoneroAttestation, Network, Node, Result,
 };
+use monero_attestation_types::{applies, record_account, Attestation, AttestationMessage, Checkpoint, PowMode};
+use monero_lightclient::store::Partial;
 use node::Regtest;
 use serde_json::{json, Value};
-use zxmr_attestation_types::{applies, record_account, Attestation, AttestationMessage, Checkpoint, PowMode};
-use zxmr_monero::store::Partial;
 
 const ATTESTATION: AccountId = *b"attestationattestationattestatio";
 const RELAYER: AccountId = [7; 32];
@@ -89,11 +88,11 @@ impl MemoryLez {
         att.changes(&mut changes);
         for (key, _, write) in applies(&claims, changes).map_err(|k| format!("unclaimed {k:02x?}"))? {
             match write {
-                zxmr_attestation_types::Write::Keep => {}
-                zxmr_attestation_types::Write::Put(v) => {
+                monero_attestation_types::Write::Keep => {}
+                monero_attestation_types::Write::Put(v) => {
                     s.records.insert(key, v);
                 }
-                zxmr_attestation_types::Write::Delete => {
+                monero_attestation_types::Write::Delete => {
                     s.records.remove(&key);
                 }
             }

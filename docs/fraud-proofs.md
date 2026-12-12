@@ -76,7 +76,7 @@ to the exact machine its disputes run.
 
 ### Commitments and witnesses
 
-`zxmr_randomx::commit`, `merkle` and `witness`:
+`monero_randomx::commit`, `merkle` and `witness`:
 
 * **Trees.** A leaf is SHA-256's compression function on the line (one
   64-byte block) and a node the compression of its two children, each from
@@ -122,7 +122,7 @@ to the exact machine its disputes run.
   loop end's `OneStep` still carries the 31 KB (40.7 KB in all, measured
   in [economics](#economics)). What the record buys is that the programs
   are checked once, when the cache is claimed.
-* **Provers.** `zxmr_randomx::prover::Run` keeps full memory and its trees,
+* **Provers.** `monero_randomx::prover::Run` keeps full memory and its trees,
   rehashed lazily, and gives the root and witness at any step. Going back
   restores the nearest checkpoint: the hash part takes one every 65,536
   steps (2 MiB each), the cache part (256 MiB) one where the party asks,
@@ -132,7 +132,7 @@ to the exact machine its disputes run.
 ### Measured
 
 The one-step check in the RISC Zero executor
-(`program/cycles`, `cargo run --release -p zxmr-cycles --bin randomx`),
+(zXMR's `program/cycles`, `cargo run --release -p zxmr-cycles --bin randomx`),
 the most over real witnesses of each kind (897 witnesses from one cache and
 one hash), against LEZ v0.4.1's caps: 10,000,000 cycles per transaction
 (`MAX_GAS_EXEC`) and about 1 MB per transaction (a block's storage gas,
@@ -294,7 +294,7 @@ pending.
   root's seed. LEZ has no burn: the burnt share goes to the native balance
   of the program's PDA with seed `"burn"`, which the program never spends
   from and no key controls, as LEZ's `sequencer_stake` slashes into a sink
-  nothing debits (`program/README.md` has the details).
+  nothing debits (zXMR's `program/README.md` has the details).
 
 ## Economics
 
@@ -305,8 +305,8 @@ toward a target of 5M cycles and 500,000 bytes per 10-second block
 (`lez/programs/fee/core/src/market.rs`, testnet's
 `block_create_timeout`). The figures below are fee units at the floor;
 multiply by base fee ÷ 8 for other fee levels. All are measured on a local
-LEZ v0.4.1 sequencer by `zxmr_smoke fraud`, a split of 16, one transaction
-each (the whole table is in `program/README.md`).
+LEZ v0.4.1 sequencer by `zxmr_smoke fraud` (now `attestation_smoke fraud`), a split of 16, one transaction
+each (the whole table is in zXMR's `program/README.md`).
 
 | Message | Cycles | Bytes | Fee at the floor |
 |---|---:|---:|---:|
@@ -430,14 +430,14 @@ The attestation config gains:
 
 ## Stages
 
-1. **RandomX as a step machine** (`crates/zxmr-randomx`): pure Rust,
+1. **RandomX as a step machine** (`crates/monero-randomx`): pure Rust,
    `no_std`, software floats. Gives the same hash as the reference library on
    its test vectors and on mainnet blocks, and exposes the steps through a
    memory trait so they can run with full memory (watchers) or with witnesses
    (the guest). **Done:** RandomX's vectors and two mainnet blocks match; a
    cache is 786,440 steps (1.8 s on the host), a hash 4.24M (4.20M VM
    instructions, 1.0 s).
-2. **Commitments and the one-step check** (`zxmr_randomx::{merkle, commit,
+2. **Commitments and the one-step check** (`monero_randomx::{merkle, commit,
    witness, prover}`, and the `fraud-proof` feature's `StepMachine`): the
    Merkle state, the witness format, the verified step, a prover with
    checkpoints, each kind of step measured in the RISC Zero executor against
@@ -449,7 +449,7 @@ The attestation config gains:
    chunks stay at 256 lines ([measured](#measured)).
 3. **Disputes in the attestation:** pending and final claims, cache claims,
    bisection, deadlines, written against an abstract step machine and tested
-   with a toy one (`zxmr_monero::fraud`, `PowMode::FraudProof`), then wired
+   with a toy one (`monero_lightclient::fraud`, `PowMode::FraudProof`), then wired
    into the attestation guest (`Stake` ... `DropClaim`) on the RandomX step
    machine, with relayer stakes and challenger bonds in LEZ's native token,
    a burn sink, the programs stored with cache claims, and finalization

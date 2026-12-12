@@ -7,16 +7,16 @@
 //! * bytes (`[u8; N]`, `Vec<u8>`: hashes, accounts, keys, blobs) are a hex
 //!   string, map keys included, so that a map keyed by account is keyed by
 //!   its hex;
-//! * a Monero address (`zxmr_monero::keys::Address`) is its base58 string on
+//! * a Monero address (`monero_lightclient::keys::Address`) is its base58 string on
 //!   the network given, as a wallet pays to it.
 //!
 //! Enums are externally tagged, as serde's JSON has them (`"Active"`,
 //! `{ "Paid": { … } }`). An empty `Vec<u8>` stays `[]`: nothing tells it
 //! apart from another empty list.
 
+use monero_lightclient::keys::{Address, Network};
 use serde::ser::{self, Serialize};
 use serde_json::{Map, Value};
-use zxmr_monero::keys::{Address, Network};
 
 /// `value` as JSON, with amounts, bytes and addresses as the module
 /// documentation says. Addresses are encoded for `network`; with none, they
