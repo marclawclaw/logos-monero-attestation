@@ -25,6 +25,16 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.3 (2026-12-12): the module pays the fees of the messages no account
+signs. `FinalizeAll`, `Finalize`, `Timeout`, `Withdraw`, `CloseDispute`
+and `DropClaim` carry no signer, and v0.3.2 left `lez_core` to pick the
+fee payer among the signers, so on a sequencer every one of them was
+refused ("no signing account to pay its fees"): a relayer's claims were
+never finalized and a challenger could not take a timeout. Now the
+configured account pays every transaction's fees (`lez_core`'s
+`payer_account_id_hex`; it co-signs outside the account list). Found on
+zXMR's local devnet, the first run of `autoRelay` and a dispute on a
+sequencer. Module only: the crates and the guest are v0.3.1's.
 v0.3.2 (2026-12-12): a fix to the module's program check. lez_core answers
 nothing for an account while no LEZ wallet is open, and v0.3.1 took that as
 `not_a_program` and kept it, so a check made before the wallet was unlocked
@@ -379,7 +389,7 @@ v0.3.0 and v0.3.1 this machine's build is
 `c70315d89a90f5f1d5d5c6d8db06a08c6c5d32be04fda580ba0d9d4377802a21` (v0.2.0's
 was `12809503…`, v0.1.0's `489d20cd…`). The reproducible build, in risc0's
 Docker image (`RISC0_USE_DOCKER=1`, CI's `guest-docker`), is the one to
-deploy and check against: v0.3.1's (and v0.3.2's, the same guest) is
+deploy and check against: v0.3.1's (and v0.3.2's and v0.3.3's, the same guest) is
 `b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`.
 
 The module (see [module/README.md](module/README.md)):
@@ -400,9 +410,9 @@ Consumers depend on the crates and on the module's crate
 (`monero_attestation_module`) at **one tag**, for example:
 
 ```toml
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.2" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.2" }
-monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.2", default-features = false }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.3" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.3" }
+monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.3.3", default-features = false }
 ```
 
 Cargo treats each git reference as its own source, so the module's crate
@@ -466,7 +476,7 @@ cannot choose it. The reproducible build of this repository at a release
 tag gives it: the guest built in risc0's pinned Docker image
 (`RISC0_USE_DOCKER=1 cargo build --release -p monero-attestation-methods`
 in `program/`, then `target/release/image_id`), which CI's `guest-docker`
-job runs and prints. v0.3.1's and v0.3.2's is
+job runs and prints. v0.3.1's, v0.3.2's and v0.3.3's is
 `b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`. (A build with
 the local risc0 toolchain gives an id that depends on the machine and the
 checkout's path: fine for a devnet, not for checking a deployment.)
@@ -643,6 +653,15 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.2 to v0.3.3
+
+* **No redeploy:** the guest is unchanged, and so are the crates.
+* **Dependencies:** `tag = "v0.3.3"` for all three, or keep the crates at
+  v0.3.1 or v0.3.2; a Basecamp app pins the module at v0.3.3.
+* **The configured account pays the fees** of every transaction the module
+  sends, those no account signs included: it needs a native balance even
+  as a watcher that has not challenged yet (finalizing, timeouts).
 
 ## Moving from v0.3.1 to v0.3.2
 

@@ -190,9 +190,13 @@ impl Node for NodeClient {
 const LEZ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// `lez_core`. `refuse`: why nothing may be sent (the attestation failed
-/// its program check), if so.
+/// its program check), if so. `payer`: the configured account (hex), which
+/// pays every transaction's fees, also of the messages no account signs
+/// (`FinalizeAll`, `Timeout`, `Withdraw`, `CloseDispute`, `DropClaim`):
+/// `lez_core` adds it as a co-signing fee payer, outside the account list.
 struct LezClient {
     refuse: Option<String>,
+    payer: String,
 }
 
 impl Lez for LezClient {
@@ -207,7 +211,7 @@ impl Lez for LezClient {
         if let Some(why) = &self.refuse {
             return Err(format!("refused: {why}"));
         }
-        // The first funded signer pays, with the wallet's default fees. The
+        // The configured account pays, with the wallet's default fees. The
         // wallet simulates the transaction first and refuses one that would
         // revert; it answers `{ success, tx_hash, error, … }` once the
         // sequencer took it.
@@ -219,7 +223,7 @@ impl Lez for LezClient {
                 root,
                 &signers,
                 &message,
-                "",
+                &self.payer,
                 &actor_programs,
                 "",
                 false,
@@ -312,7 +316,12 @@ fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<P
     }
     let mut slot = slot.lock().ok()?;
     let program = config.attestation().ok()?;
-    let c = match program_check::kept_or_new(slot.as_ref(), &LezClient { refuse: None }, &program, config) {
+    let c = match program_check::kept_or_new(
+        slot.as_ref(),
+        &LezClient { refuse: None, payer: String::new() },
+        &program,
+        config,
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("monero_attestation_module: program check: {e}");
@@ -354,7 +363,7 @@ fn refusal(check: &Option<ProgramCheck>, config: &Config) -> Option<String> {
 fn chain_of(config: &Config, check: &Option<ProgramCheck>) -> MoneroAttestation<NodeClient, LezClient> {
     MoneroAttestation {
         node: NodeClient { network: config.network.clone() },
-        lez: LezClient { refuse: refusal(check, config) },
+        lez: LezClient { refuse: refusal(check, config), payer: config.account.clone() },
         config: config.clone(),
     }
 }
