@@ -294,7 +294,8 @@ pending.
   root's seed. LEZ has no burn: the burnt share goes to the native balance
   of the program's PDA with seed `"burn"`, which the program never spends
   from and no key controls, as LEZ's `sequencer_stake` slashes into a sink
-  nothing debits (zXMR's `program/README.md` has the details).
+  nothing debits (zXMR's `program/README.md` [before the move](https://github.com/marclawclaw/zxmr/blob/4e20f9e/program/README.md#fraud-proofs-stakes-bonds-and-disputes)
+  has the details).
 
 ## Economics
 
@@ -306,7 +307,7 @@ toward a target of 5M cycles and 500,000 bytes per 10-second block
 `block_create_timeout`). The figures below are fee units at the floor;
 multiply by base fee ÷ 8 for other fee levels. All are measured on a local
 LEZ v0.4.1 sequencer by `zxmr_smoke fraud` (now `attestation_smoke fraud`), a split of 16, one transaction
-each (the whole table is in zXMR's `program/README.md`).
+each (the whole table is in zXMR's `program/README.md` [before the move](https://github.com/marclawclaw/zxmr/blob/4e20f9e/program/README.md#fraud-proof-messages)).
 
 | Message | Cycles | Bytes | Fee at the floor |
 |---|---:|---:|---:|
