@@ -4,7 +4,7 @@ mod common;
 
 use common::rng;
 use curve25519_dalek::{constants::EIGHT_TORSION, EdwardsPoint, Scalar};
-use zxmr_monero::{
+use monero_evidence::{
     key_image::{key_image, KeyImageProof},
     keys::decode_point,
     Error,
@@ -59,7 +59,7 @@ fn torsioned_key_image_is_refused() {
 /// with a direct one.
 fn by_ring_signature(proof: &KeyImageProof, one_time_key: &[u8; 32], key_image: &[u8; 32]) -> bool {
     use monero_oxide::{ed25519::CompressedPoint, ring_signatures::RingSignature};
-    let ki_ok = zxmr_monero::keys::decode_public_key(key_image).is_ok() && decode_point(one_time_key).is_ok();
+    let ki_ok = monero_evidence::keys::decode_public_key(key_image).is_ok() && decode_point(one_time_key).is_ok();
     let sig = proof.to_bytes();
     let Ok(sig) = RingSignature::read(1, &mut sig.as_slice()) else { return false };
     ki_ok && sig.verify(key_image, &[CompressedPoint::from(*one_time_key)], &CompressedPoint::from(*key_image))

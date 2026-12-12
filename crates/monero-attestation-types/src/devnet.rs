@@ -1,18 +1,18 @@
 //! A synthetic Monero chain for devnets and tests: a checkpoint and the
 //! headers that follow it, as anyone may submit them. The hashes and
 //! timestamps are made up and nothing is mined; the attestation program
-//! accepts them because it does not check proof of work.
+//! accepts them because it does not check proof of work (`devnet` feature).
 
-use monero_oxide::{block::BlockHeader, primitives::keccak256};
-use zxmr_monero::{
+use monero_lightclient::{
     attestation::PowMode,
     chain::{seed_height, CheckpointEntry, HeaderChain, DEFAULT_MAX_FORK_DEPTH},
     difficulty::DIFFICULTY_BLOCKS_COUNT,
     keys::Network,
     merkle, Hash,
 };
+use monero_oxide::{block::BlockHeader, primitives::keccak256};
 
-use crate::{attestation::Checkpoint, Claim};
+use crate::{Checkpoint, Claim};
 
 /// A header as the attestation program takes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,8 +136,8 @@ impl Relay {
     }
 
     /// The inclusion proof of `tx_hash` in `block`, a block this relay built.
-    pub fn prove_in(&self, block: &Hash, tx_hash: &Hash) -> Option<zxmr_monero::block::InclusionProof> {
+    pub fn prove_in(&self, block: &Hash, tx_hash: &Hash) -> Option<monero_lightclient::block::InclusionProof> {
         let (header, leaves) = self.blocks.get(block)?;
-        zxmr_monero::block::InclusionProof::from_leaves(header.clone(), leaves, tx_hash)
+        monero_lightclient::block::InclusionProof::from_leaves(header.clone(), leaves, tx_hash)
     }
 }

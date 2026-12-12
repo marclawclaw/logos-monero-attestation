@@ -1,23 +1,20 @@
-//! Monero evidence checks for the zXMR bridge.
+//! A Monero header-chain light client, and the state attestation a LEZ
+//! program runs it as.
 //!
-//! Everything a LEZ program needs to judge what happened on Monero, without
-//! trusting the party that submits the evidence:
-//!
-//! * [`tx`]: a transaction, given as its pruned bytes and the hash of its
-//!   prunable part, parsed into the fields the bridge reads (key images,
-//!   output keys, encrypted amounts, commitments, fee, transaction public keys).
-//! * [`payment`]: a payment proof. The holder of the transaction secret key `r`
-//!   shows, without revealing it, that an output pays a given address and what
-//!   amount it carries; the proof is bound to a message.
-//! * [`key_image`]: a key image correctness proof, in the format of the signed
-//!   key images that `wallet2` exports (`export_key_images`).
-//! * [`merkle`] and [`block`]: a proof that a transaction is in a block.
 //! * [`chain`]: a header-chain light client that tracks the heaviest chain from
 //!   a trusted checkpoint, checking linkage, difficulty, timestamps and (through
 //!   a [`chain::PowVerifier`]) RandomX proof of work.
 //! * [`attestation`]: the light client as a state attestation, with its
 //!   config and stall history; [`fraud`]: its optimistic headers, settled by
 //!   bisection disputes over a RandomX step machine.
+//! * [`store`]: keyed state that a program loads in part, one record per
+//!   account, and the dry runs that find which records a message needs.
+//! * [`difficulty`]: Monero's difficulty algorithm and proof-of-work target.
+//!
+//! The evidence checks a light client places on its chain (transactions,
+//! inclusion, payment and key image proofs) are `monero-evidence`'s. This
+//! crate re-exports its modules, [`Error`] and [`Hash`](type@Hash), so a program can
+//! depend on this crate alone.
 //!
 //! The crate is `no_std` (with `alloc`) so that it can run inside a RISC Zero
 //! guest. The `randomx` feature adds a host-only RandomX verifier; `sim` adds
@@ -29,29 +26,15 @@
 extern crate alloc;
 
 pub mod attestation;
-pub mod block;
 pub mod chain;
 pub mod difficulty;
-mod error;
 pub mod fraud;
-pub mod key_image;
-pub mod keys;
-pub mod merkle;
-pub mod message;
-pub mod payment;
 #[cfg(feature = "randomx")]
 pub mod randomx;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod store;
-pub mod tx;
 mod util;
 pub mod wide;
 
-pub use error::Error;
-
-/// A 32-byte hash, point or scalar encoding.
-pub type Hash = [u8; 32];
-
-/// One XMR in atomic units (piconero).
-pub const PICONERO_PER_XMR: u64 = 1_000_000_000_000;
+pub use monero_evidence::{block, key_image, keys, merkle, message, payment, tx, Error, Hash, PICONERO_PER_XMR};

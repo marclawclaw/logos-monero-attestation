@@ -1,7 +1,7 @@
 //! Message signatures with a wallet's spend key.
 
+use monero_evidence::{message::MessageSignature, sim::SimWallet, Error};
 use rand::{rngs::StdRng, SeedableRng};
-use zxmr_monero::{message::MessageSignature, sim::SimWallet, Error};
 
 #[test]
 fn a_spend_key_signature_verifies_only_for_its_message_and_address() {

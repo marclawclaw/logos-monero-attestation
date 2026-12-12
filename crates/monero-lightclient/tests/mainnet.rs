@@ -2,15 +2,15 @@
 
 use std::cell::Cell;
 
-use monero_oxide::{block::Block, transaction::Transaction};
-use serde_json::Value;
-use zxmr_monero::{
+use monero_lightclient::{
     block::InclusionProof,
     chain::{seed_height, ChainView, CheckpointEntry, HeaderChain, PowVerifier},
     merkle,
     tx::{parse_extra_keys, TxEvidence},
     Error, Hash,
 };
+use monero_oxide::{block::Block, transaction::Transaction};
+use serde_json::Value;
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/mainnet-3800000.json")).unwrap()
@@ -157,7 +157,7 @@ fn light_client_rejects_bad_pow_and_orphans() {
 #[cfg(feature = "randomx")]
 #[test]
 fn randomx_proof_of_work_is_valid() {
-    use zxmr_monero::{difficulty::check_pow, randomx::RandomX};
+    use monero_lightclient::{difficulty::check_pow, randomx::RandomX};
     let f = fixture();
     let (mut chain, bs) = checkpointed_chain(&f);
     let rx = RandomX::new();
@@ -167,7 +167,7 @@ fn randomx_proof_of_work_is_valid() {
         // A different nonce does not meet the difficulty.
         let mut tweaked = block.header.clone();
         tweaked.nonce ^= 1;
-        let blob = zxmr_monero::block::hash_block(&tweaked.serialize(), &root, count).unwrap().pow_blob;
+        let blob = monero_lightclient::block::hash_block(&tweaked.serialize(), &root, count).unwrap().pow_blob;
         let pow = rx.hash(&h32(&b["seed_hash"]), &blob).unwrap();
         assert!(!check_pow(&pow, header_number(&f, *height, "difficulty")));
     }

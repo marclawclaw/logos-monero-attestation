@@ -1,7 +1,7 @@
 //! A state attestation: its config and hash, its stall history, and header
 //! submission through it.
 
-use zxmr_monero::{
+use monero_lightclient::{
     attestation::{Attestation, AttestationConfig, PowMode, StallHistory, MAX_STALLS},
     chain::{ChainView, FUTURE_TIME_LIMIT, KEEP_HEADERS},
     keys::Network,
@@ -83,7 +83,7 @@ fn headers_advance_the_tip_and_record_stalls() {
     let (header, root, count) = miner.submission(&block);
     let at = miner.chain.tip().timestamp;
     let too_early = (at - FUTURE_TIME_LIMIT - 1) * 1000;
-    assert_eq!(att.submit_header(&header, &root, count, too_early), Err(zxmr_monero::Error::TimestampTooLate));
+    assert_eq!(att.submit_header(&header, &root, count, too_early), Err(monero_lightclient::Error::TimestampTooLate));
     let now = at * 1000 + 5000;
     assert_eq!(att.submit_header(&header, &root, count, now), Ok(block));
     assert_eq!(att.tip_time(), at * 1000);

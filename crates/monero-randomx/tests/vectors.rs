@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use zxmr_randomx::{cache, hash, machine, memory::word, Cache, FullMemory, Memory, Region};
+use monero_randomx::{cache, hash, machine, memory::word, Cache, FullMemory, Memory, Region};
 
 fn test_key_000() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -31,7 +31,7 @@ fn cache_initialization() {
 #[test]
 fn dataset_items() {
     let c = test_key_000();
-    let mut mem = zxmr_randomx::LightMemory::new(&c.memory);
+    let mut mem = monero_randomx::LightMemory::new(&c.memory);
     for (item, want) in [
         (0, 0x680588a85ae222db),
         (10000000, 0x7943a1f6186ffb72),
@@ -94,24 +94,24 @@ fn hash_1f_isub_r_edge_case() {
 
 #[test]
 fn keys_over_60_bytes_are_refused() {
-    assert!(zxmr_randomx::State::cache(&[0; 61]).is_none());
-    assert!(zxmr_randomx::State::cache(&[0; 60]).is_some());
+    assert!(monero_randomx::State::cache(&[0; 61]).is_none());
+    assert!(monero_randomx::State::cache(&[0; 60]).is_some());
 }
 
 #[test]
 fn halted_states_step_to_themselves() {
     let c = test_key_000();
-    let mut state = zxmr_randomx::State::hash(c.programs.clone(), b"This is a test");
-    let mut mem = zxmr_randomx::LightMemory::new(&c.memory);
-    zxmr_randomx::run(&mut state, &mut mem);
+    let mut state = monero_randomx::State::hash(c.programs.clone(), b"This is a test");
+    let mut mem = monero_randomx::LightMemory::new(&c.memory);
+    monero_randomx::run(&mut state, &mut mem);
     let halted = state.clone();
-    zxmr_randomx::step(&mut state, &mut mem);
+    monero_randomx::step(&mut state, &mut mem);
     assert_eq!(state, halted);
     // A full memory works for the hash part too.
     let mut full = FullMemory::new();
     full.cache.copy_from_slice(&c.memory);
-    let mut again = zxmr_randomx::State::hash(c.programs.clone(), b"This is a test");
-    zxmr_randomx::run(&mut again, &mut full);
+    let mut again = monero_randomx::State::hash(c.programs.clone(), b"This is a test");
+    monero_randomx::run(&mut again, &mut full);
     assert_eq!(again.result(), state.result());
     assert_eq!(word(&full.read(Region::Scratchpad, 0), 0), word(&mem.read(Region::Scratchpad, 0), 0));
 }
@@ -120,17 +120,17 @@ fn halted_states_step_to_themselves() {
 fn a_state_survives_borsh_mid_run() {
     use borsh::BorshDeserialize;
     let c = test_key_000();
-    let mut state = zxmr_randomx::State::hash(c.programs.clone(), b"This is a test");
-    let mut mem = zxmr_randomx::LightMemory::new(&c.memory);
+    let mut state = monero_randomx::State::hash(c.programs.clone(), b"This is a test");
+    let mut mem = monero_randomx::LightMemory::new(&c.memory);
     // Stop inside the first program's loop, then go on from a decoded copy.
     for _ in 0..100_000 {
-        zxmr_randomx::step(&mut state, &mut mem);
+        monero_randomx::step(&mut state, &mut mem);
     }
-    assert_eq!(state.phase, zxmr_randomx::Phase::Instruction);
+    assert_eq!(state.phase, monero_randomx::Phase::Instruction);
     let bytes = borsh::to_vec(&state).unwrap();
-    let mut copy = zxmr_randomx::State::try_from_slice(&bytes).unwrap();
+    let mut copy = monero_randomx::State::try_from_slice(&bytes).unwrap();
     assert_eq!(copy, state);
-    zxmr_randomx::run(&mut copy, &mut mem);
+    monero_randomx::run(&mut copy, &mut mem);
     assert_eq!(hex::encode(copy.result().unwrap()), "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f");
 }
 

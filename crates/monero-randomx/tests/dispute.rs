@@ -1,12 +1,11 @@
-//! Real disputes in the attestation (`zxmr_monero::fraud`) on the RandomX
+//! Real disputes in the attestation (`monero_lightclient::fraud`) on the RandomX
 //! step machine: claims of a whole cache part or hash part, bisected to one
 //! step by parties answering from full runs ([`Run`]), and settled by
 //! [`RandomX::step`] on the step's witness. Heavy: run with `--release`.
 
 use std::sync::Arc;
 
-use monero_oxide::{block::BlockHeader, primitives::keccak256};
-use zxmr_monero::{
+use monero_lightclient::{
     attestation::{Attestation, PowMode},
     block::hash_block,
     chain::seed_height,
@@ -18,7 +17,8 @@ use zxmr_monero::{
     sim::SimChain,
     Error, Hash,
 };
-use zxmr_randomx::{
+use monero_oxide::{block::BlockHeader, primitives::keccak256};
+use monero_randomx::{
     cache,
     fraud::RandomX,
     prover::{Run, SealedCache},
@@ -140,7 +140,7 @@ fn play(
 /// steps) down to that step, and the claimant's own witness of it convicts
 /// it.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p zxmr-randomx")]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p monero-randomx")]
 fn a_forged_hash_loses_a_real_dispute() {
     let (mut att, mut now) = attestation(2);
     // A header on the tip, and the true cache of its seed.
@@ -186,7 +186,7 @@ fn a_forged_hash_loses_a_real_dispute() {
 /// time; the true claim of the same seed survives a challenger who lies
 /// about every split.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p zxmr-randomx")]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p monero-randomx")]
 fn a_forged_cache_loses_and_a_true_one_survives() {
     let (mut att, mut now) = attestation(16);
     let key: Hash = [0x5e; 32];
@@ -236,7 +236,7 @@ fn a_forged_cache_loses_and_a_true_one_survives() {
 /// there, wins. (Its `R` is forged, all zero to meet the synthetic
 /// difficulty, but the challenger picks a part in the true middle.)
 #[test]
-#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p zxmr-randomx")]
+#[cfg_attr(debug_assertions, ignore = "slow in debug: cargo test --release -p monero-randomx")]
 fn a_loop_end_reads_the_programs_its_cache_claim_stores() {
     let (mut att, mut now) = attestation(16);
     let tip = *att.chain().tip();
@@ -263,7 +263,7 @@ fn a_loop_end_reads_the_programs_its_cache_claim_stores() {
     let steps = truth.run_to_end();
     // A loop end in the middle of the run.
     truth.seek(2_000_000);
-    while truth.state().kind() != zxmr_randomx::StepKind::LoopEnd {
+    while truth.state().kind() != monero_randomx::StepKind::LoopEnd {
         truth.advance();
     }
     let target = truth.step_index();

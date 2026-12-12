@@ -4,7 +4,7 @@ mod common;
 
 use common::{rng, subaddress, wallet_scan};
 use curve25519_dalek::{constants::EIGHT_TORSION, EdwardsPoint};
-use zxmr_monero::{
+use monero_evidence::{
     key_image::key_image,
     keys::decode_point,
     payment::{message, verify_payment, OutputProof},
@@ -214,7 +214,7 @@ fn timelocks_are_flagged_and_trailing_bytes_rejected() {
 
 #[test]
 fn address_strings() {
-    use zxmr_monero::keys::{Address, Network};
+    use monero_evidence::keys::{Address, Network};
     // Monero's donation address.
     let s = "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A";
     let a = Address::parse(Network::Mainnet, s).unwrap();
