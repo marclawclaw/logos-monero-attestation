@@ -3,7 +3,7 @@
 The design for checking RandomX proofs of work on LEZ without running RandomX
 in a program: an attestation program that accepts headers optimistically and
 settles disputes by narrowing a RandomX run down to one step. This is path 2
-of [the proof-of-work gap](../README.md#the-proof-of-work-gap). Path 1, a
+of [how headers are verified](../README.md#how-headers-are-verified-optimistically-with-fraud-proofs). Path 1, a
 Monero header zone, waits for cross-zone messaging, which was removed from LEZ
 ([logos-execution-zone#1147](https://github.com/logos-blockchain/logos-execution-zone/pull/1147)).
 
