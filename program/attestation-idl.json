@@ -775,6 +775,148 @@
           "docs": "The records used, in key order."
         }
       ]
+    },
+    {
+      "name": "ProveStep",
+      "tag": 20,
+      "docs": "The claimant's last move with the step checked off the root: sent to\nan actor of this program other than the root, normally the caller's\nown private actor in a privacy-preserving transaction, which checks\nthe step (RandomX) and sends the root a `StepVerdict` with the other\nfields, lending the caller's grant.",
+      "fields": [
+        {
+          "name": "caller",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claimant; signs as its actor under the program."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The current LEZ time (milliseconds) when the proof is made: the\nverdict's transaction is valid in `[now, now + MAX_PROVING_SKEW)`."
+        },
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "from",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The dispute's agreed root, which the step starts from."
+        },
+        {
+          "name": "witness",
+          "type": {
+            "vec": "u8"
+          },
+          "docs": "Borsh of a `zxmr_randomx::Witness`."
+        },
+        {
+          "name": "programs",
+          "type": {
+            "option": {
+              "tuple": [
+                {
+                  "defined": "CacheCommit"
+                },
+                {
+                  "vec": "u8"
+                }
+              ]
+            }
+          },
+          "docs": "For a step that reads the cache's programs (a loop end): the cache\nclaim's commitments and the programs, checked against them."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records the root's settlement uses, in key order."
+        }
+      ]
+    },
+    {
+      "name": "StepVerdict",
+      "tag": 21,
+      "docs": "A step checked by an actor of this program (`ProveStep`): settles the\ndispute as `OneStep` would. The root takes it only from an actor of\nits own program, never from the transaction's author.",
+      "fields": [
+        {
+          "name": "caller",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The claimant (its grant lent by the sender)."
+        },
+        {
+          "name": "now",
+          "type": "u64",
+          "docs": "The LEZ time (milliseconds) the proof was made at."
+        },
+        {
+          "name": "dispute",
+          "type": {
+            "tuple": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              },
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
+          },
+          "docs": "The dispute: `(claim id, challenger)`."
+        },
+        {
+          "name": "verdict",
+          "type": {
+            "defined": "StepVerdict"
+          },
+          "docs": "What the step gave."
+        },
+        {
+          "name": "claims",
+          "type": {
+            "vec": {
+              "defined": "Claim"
+            }
+          },
+          "docs": "The records used, in key order."
+        }
+      ]
     }
   ],
   "types": [
@@ -991,6 +1133,51 @@
             }
           },
           "docs": "The parent's claim, if the parent is pending."
+        }
+      ]
+    },
+    {
+      "name": "StepVerdict",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "machine",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The step machine's id that ran the step."
+        },
+        {
+          "name": "from",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The root stepped from."
+        },
+        {
+          "name": "to",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          },
+          "docs": "The root stepped to."
+        },
+        {
+          "name": "cache",
+          "type": {
+            "option": {
+              "defined": "CacheCommit"
+            }
+          },
+          "docs": "The cache commitments the step's programs were checked against, if it\nwas given programs."
         }
       ]
     }

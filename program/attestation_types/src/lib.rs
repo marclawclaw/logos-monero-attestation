@@ -98,7 +98,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use zxmr_monero::attestation::{Attestation, AttestationConfig, AttestationHead, PowMode, StallHistory};
 pub use zxmr_monero::fraud::{
-    CacheCommit, CacheWork, ClaimId, DisputeId, FraudProofParams, HeaderWork, Root as StepRoot, Settlement,
+    CacheCommit, CacheWork, ClaimId, DisputeId, FraudProofParams, HeaderWork, Root as StepRoot, Settlement, StepVerdict,
 };
 use zxmr_monero::{
     chain::{CheckpointEntry, HeaderChain},
@@ -121,6 +121,15 @@ pub const CLOCK_UNITS_PER_SECOND: u64 = 1000;
 /// How long after a message's `now` its transaction stays valid, in
 /// milliseconds: the most a caller can understate the time by.
 pub const MAX_CLOCK_SKEW: u64 = 120_000;
+
+/// How long after its `now` a [`AttestationMessage::StepVerdict`]'s
+/// transaction stays valid, in milliseconds: long enough to prove the step
+/// in a privacy-preserving transaction (minutes on a laptop CPU). A mover can
+/// understate the time by this much, so a response window must be far
+/// longer; and the mover must still land the verdict before anyone times
+/// it out, so it starts proving at least its proving time before the
+/// deadline.
+pub const MAX_PROVING_SKEW: u64 = 3_600_000;
 
 /// The attestation program's messages, borsh-encoded: the tag byte is the
 /// variant index.
@@ -358,6 +367,46 @@ pub enum AttestationMessage {
         /// The records used, in key order.
         claims: Vec<Claim>,
     },
+    /// The claimant's last move with the step checked off the root: sent to
+    /// an actor of this program other than the root, normally the caller's
+    /// own private actor in a privacy-preserving transaction, which checks
+    /// the step ([`StepVerdict::check`], RandomX) and sends the root a
+    /// [`AttestationMessage::StepVerdict`] with the other fields, lending
+    /// the caller's grant. The step's cycles are then the prover's, not
+    /// metered, and the witness never reaches the chain.
+    ProveStep {
+        /// The claimant; signs as its actor under the program.
+        caller: AccountId,
+        /// The current LEZ time (milliseconds) when the proof is made: the
+        /// verdict's transaction is valid until [`MAX_PROVING_SKEW`] after.
+        now: u64,
+        /// The dispute.
+        dispute: DisputeId,
+        /// The dispute's agreed root, which the step starts from.
+        from: StepRoot,
+        /// Borsh of a `zxmr_randomx::Witness`.
+        witness: Vec<u8>,
+        /// For a step that reads the cache's programs (a loop end): the cache
+        /// claim's commitments and the programs, checked against them.
+        programs: Option<(CacheCommit, Vec<u8>)>,
+        /// The records the root's settlement uses, in key order.
+        claims: Vec<Claim>,
+    },
+    /// A step checked by an actor of this program ([`AttestationMessage::ProveStep`]):
+    /// settles the dispute as `OneStep` would. The root takes it only from an
+    /// actor of its own program, never from the transaction's author.
+    StepVerdict {
+        /// The claimant (its grant lent by the sender).
+        caller: AccountId,
+        /// The LEZ time (milliseconds) the proof was made at.
+        now: u64,
+        /// The dispute.
+        dispute: DisputeId,
+        /// What the step gave.
+        verdict: StepVerdict,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
 }
 
 impl AttestationMessage {
@@ -382,7 +431,9 @@ impl AttestationMessage {
             | Timeout { claims, .. }
             | CloseDispute { claims, .. }
             | Finalize { claims, .. }
-            | DropClaim { claims, .. } => Some(claims),
+            | DropClaim { claims, .. }
+            | ProveStep { claims, .. }
+            | StepVerdict { claims, .. } => Some(claims),
         }
     }
 }

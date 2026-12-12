@@ -164,6 +164,51 @@ pub trait StepMachine {
     fn step<'p>(&self, root: &Root, witness: &[u8], programs: &dyn Fn() -> Option<&'p [u8]>) -> Result<Root, Error>;
 }
 
+/// What one step's witness gives, checked away from the attestation: the
+/// root it steps from to the root it steps to, on machine `machine`, and the
+/// cache commitments whose programs the step was given, if any.
+///
+/// The attestation program checks it on an actor other than its root (the
+/// caller's private actor, in a privacy-preserving transaction, where the
+/// check's cycles are proven by the caller rather than metered by the
+/// sequencer) and sends it to its root, which takes a verdict only from an
+/// actor of its own program and settles the dispute with
+/// [`Attestation::one_step_verdict`]. A verdict is a pure function of the
+/// witness: it names no dispute, so the root checks that it steps from the
+/// dispute's agreed root and that its programs are the claim's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
+pub struct StepVerdict {
+    /// The [`StepMachine::id`] that ran the step.
+    pub machine: Hash,
+    /// The root stepped from.
+    pub from: Root,
+    /// The root stepped to.
+    pub to: Root,
+    /// The cache commitments the step's programs were checked against, if it
+    /// was given programs.
+    pub cache: Option<CacheCommit>,
+}
+
+impl StepVerdict {
+    /// Run one step of `machine` from `from` with `witness`, as
+    /// [`Attestation::one_step`] does, giving it `programs` (checked against
+    /// the cache commitments first, as [`Attestation::claim_cache`] checks
+    /// what it stores). `Err` if the programs or the witness are refused.
+    pub fn check(
+        machine: &impl StepMachine,
+        from: &Root,
+        witness: &[u8],
+        programs: Option<(&CacheCommit, &[u8])>,
+    ) -> Result<StepVerdict, Error> {
+        if let Some((cache, p)) = programs {
+            machine.check_programs(cache, p)?;
+        }
+        let stored = || programs.map(|(_, p)| p);
+        let to = machine.step(from, witness, &stored)?;
+        Ok(StepVerdict { machine: machine.id(), from: *from, to, cache: programs.map(|(c, _)| *c) })
+    }
+}
+
 /// The parameters of an attestation in [`PowMode::FraudProof`], fixed with
 /// its config and covered by its hash. Windows are in the attestation's
 /// clock units ([`crate::attestation::AttestationConfig::second`] per
@@ -1079,6 +1124,47 @@ impl Attestation {
         let stored = || cache.and_then(|c| programs.get(&c)).map(Vec::as_slice);
         let next = machine.step(&d.lo_root, witness, &stored)?;
         let winner = if next == d.hi_root { Party::Claimant } else { Party::Challenger };
+        self.resolve(id, winner, now)
+    }
+
+    /// [`Attestation::one_step`] on a step checked elsewhere: the claimant's
+    /// last move (`caller`, at clock time `now`) gives the step's
+    /// [`StepVerdict`] instead of its witness. The verdict must be the
+    /// config's machine's, step from the dispute's agreed root (else
+    /// [`Error::StaleStep`]: the dispute moved since it was checked, or it is
+    /// another dispute's), and if it was given programs, their commitments
+    /// must be the claim's cache claim's. Whoever sends it must have checked
+    /// it ([`StepVerdict::check`]); the attestation program takes it only from
+    /// an actor of its own.
+    pub fn one_step_verdict(
+        &mut self,
+        caller: &AccountId,
+        id: &DisputeId,
+        verdict: &StepVerdict,
+        now: u64,
+    ) -> Result<Settlement, Error> {
+        let p = self.fraud_params()?;
+        if verdict.machine != p.machine {
+            return Err(Error::WrongMachine);
+        }
+        let d = self.move_of(id, caller, Party::Claimant, now)?;
+        if d.hi - d.lo != 1 {
+            return Err(Error::BadMove);
+        }
+        if verdict.from != d.lo_root {
+            return Err(Error::StaleStep);
+        }
+        if let Some(given) = verdict.cache {
+            let cache = match self.fraud.claims.get(&id.0).map(|c| c.work) {
+                Some(Work::Header { cache, .. }) => cache,
+                _ => return Err(Error::BadPrograms),
+            };
+            match self.fraud.claims.get(&cache) {
+                Some(WorkClaim { work: Work::Cache { commit, .. }, .. }) if *commit == given => {}
+                _ => return Err(Error::BadPrograms),
+            }
+        }
+        let winner = if verdict.to == d.hi_root { Party::Claimant } else { Party::Challenger };
         self.resolve(id, winner, now)
     }
 

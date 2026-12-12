@@ -62,6 +62,8 @@ use zxmr_randomx::{
 
 use crate::{deploy, now_ms, Smoke, Wallet, LAG};
 
+pub mod private;
+
 const STAKE: u128 = 1_000_000;
 const BOND: u128 = 50_000;
 const BURN_BPS: u16 = 5_000;
@@ -123,23 +125,33 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     };
     let tokens = zxmr_program_core::TokenPrograms { token: [0; 32], ata: [0; 32] };
     let mut s = Smoke { w, payer, zxmr: att, att, tokens };
-    let (image, immutable) = s.program_header(att).await?;
-    println!("attestation {att} image id {} immutable {immutable}", hex::encode(image));
     let mut rows: Rows = Vec::new();
+    let cp = init(&mut s, params(CHALLENGE_WINDOW, RESPONSE_WINDOW), &mut rows).await?;
+    run_on(s, cp, rows).await
+}
 
-    // The attestation, its tip near the wall clock; an attestation given
-    // already initialized keeps its checkpoint, rebuilt from its tip.
-    let n = DIFFICULTY_BLOCKS_COUNT as u64;
-    let params = FraudProofParams {
+/// The run's attestation config, with these windows.
+fn params(challenge_window: u64, response_window: u64) -> FraudProofParams {
+    FraudProofParams {
         machine: RandomX.id(),
-        challenge_window: CHALLENGE_WINDOW,
-        response_window: RESPONSE_WINDOW,
+        challenge_window,
+        response_window,
         stake: STAKE,
         burn_bps: BURN_BPS,
         withdraw_delay: WITHDRAW_DELAY,
         challenger_bond: BOND,
         split: SPLIT,
-    };
+    }
+}
+
+/// Initialize the attestation in `FraudProof` mode with `params`, its tip
+/// near the wall clock; an attestation already initialized keeps its
+/// checkpoint, rebuilt from its tip (and must have `params`).
+async fn init(s: &mut Smoke, params: FraudProofParams, rows: &mut Rows) -> Result<Checkpoint> {
+    let att = s.att;
+    let (image, immutable) = s.program_header(att).await?;
+    println!("attestation {att} image id {} immutable {immutable}", hex::encode(image));
+    let n = DIFFICULTY_BLOCKS_COUNT as u64;
     let pow = PowMode::FraudProof(params);
     let cp = if s.root_bytes(att).await.unwrap_or_default().is_empty() {
         let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
@@ -161,6 +173,11 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     let head = s.att_root().await?;
     assert_eq!(head.config.pow, pow, "the attestation's config");
     println!("config hash {}", hex::encode(head.config.hash()));
+    Ok(cp)
+}
+
+async fn run_on(mut s: Smoke, cp: Checkpoint, mut rows: Rows) -> Result<()> {
+    let att = s.att;
 
     // Parties, funded from the payer.
     let names = ["H", "L", "W1", "W2", "W3", "W4"];
@@ -192,13 +209,7 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
     // The next block's seed, its cache and the true run of each header.
     let mut relay = Relay::at(&cp);
     let tip = relay.last;
-    let key: Hash = {
-        let height = cp.entries.last().unwrap().height + 1;
-        let sh = seed_height(height);
-        let seeds = cp.seeds.iter().copied();
-        let entries = cp.entries.iter().map(|e| (e.height, e.hash));
-        seeds.chain(entries).find(|(h, _)| *h == sh).map(|(_, k)| k).ok_or(anyhow!("no seed"))?
-    };
+    let key = next_seed(&cp)?;
     let t = std::time::Instant::now();
     let mut cache_run = Run::cache(&key).ok_or(anyhow!("cache"))?;
     cache_run.checkpoint();
@@ -365,6 +376,15 @@ pub async fn run(mut w: Wallet, args: &[String]) -> Result<()> {
         println!("| {what} | {bytes} | {gas} | {ok} |");
     }
     Ok(())
+}
+
+/// The seed key of the block after the checkpoint's tip.
+fn next_seed(cp: &Checkpoint) -> Result<Hash> {
+    let height = cp.entries.last().ok_or(anyhow!("empty checkpoint"))?.height + 1;
+    let sh = seed_height(height);
+    let seeds = cp.seeds.iter().copied();
+    let entries = cp.entries.iter().map(|e| (e.height, e.hash));
+    seeds.chain(entries).find(|(h, _)| *h == sh).map(|(_, k)| k).ok_or(anyhow!("no seed"))
 }
 
 fn blob(h: &Header) -> Result<Vec<u8>> {
@@ -566,52 +586,62 @@ impl Smoke {
         name: &str,
     ) -> Result<Settlement> {
         let t = std::time::Instant::now();
+        self.narrow(id, claimant, challenger, side, rows, name).await?;
+        let d = self.dispute(id).await?;
+        let witness = side.run.witness_at(d.lo);
+        let kind = {
+            side.run.seek(d.lo);
+            side.run.state().kind()
+        };
+        let now = now_ms()? - LAG;
+        if side.checkpoints {
+            // A witness that does not open the agreed root: refused,
+            // and charged only the cycles it ran.
+            let mut bad: zxmr_randomx::Witness = borsh::from_slice(&witness)?;
+            if let zxmr_randomx::Witness::Running(s) = &mut bad {
+                s.state.seed[7] ^= 1;
+            }
+            let bad = borsh::to_vec(&bad)?;
+            let (out, claims) = self.att_dry(|a| a.one_step(claimant.value(), id, &bad, &RandomX, now)).await?;
+            assert_eq!(out, Err(Error::BadWitness));
+            let m = AttestationMessage::OneStep { caller: *claimant.value(), now, dispute: *id, witness: bad, claims };
+            self.fraud_send(
+                &format!("{name}: one-step, bad witness"),
+                &m,
+                Some(claimant),
+                None,
+                &[],
+                false,
+                true,
+                rows,
+            )
+            .await?;
+        }
+        let (out, claims) = self.att_dry(|a| a.one_step(claimant.value(), id, &witness, &RandomX, now)).await?;
+        let paid = out.map_err(|e| anyhow!("one step: {e:?}"))?;
+        let payees: Vec<AccountId> = paid.payouts.iter().map(|p| AccountId::new(p.to)).collect();
+        let m = AttestationMessage::OneStep { caller: *claimant.value(), now, dispute: *id, witness, claims };
+        let what = format!("{name}: one-step at {} ({kind:?})", d.lo);
+        self.fraud_send(&what, &m, Some(claimant), None, &payees, paid.burnt > 0, false, rows).await?;
+        println!("{name}: played in {:.1?}", t.elapsed());
+        Ok(paid)
+    }
+
+    /// Bisect dispute `id` down to one step: the claimant bisects from
+    /// `side`, the challenger picks the part holding `side.target`.
+    async fn narrow(
+        &mut self,
+        id: &DisputeId,
+        claimant: AccountId,
+        challenger: AccountId,
+        side: &mut Side<'_>,
+        rows: &mut Rows,
+        name: &str,
+    ) -> Result<()> {
         loop {
             let d = self.dispute(id).await?;
             if d.hi - d.lo == 1 {
-                let witness = side.run.witness_at(d.lo);
-                let kind = {
-                    side.run.seek(d.lo);
-                    side.run.state().kind()
-                };
-                let now = now_ms()? - LAG;
-                if side.checkpoints {
-                    // A witness that does not open the agreed root: refused,
-                    // and charged only the cycles it ran.
-                    let mut bad: zxmr_randomx::Witness = borsh::from_slice(&witness)?;
-                    if let zxmr_randomx::Witness::Running(s) = &mut bad {
-                        s.state.seed[7] ^= 1;
-                    }
-                    let bad = borsh::to_vec(&bad)?;
-                    let (out, claims) = self.att_dry(|a| a.one_step(claimant.value(), id, &bad, &RandomX, now)).await?;
-                    assert_eq!(out, Err(Error::BadWitness));
-                    let m = AttestationMessage::OneStep {
-                        caller: *claimant.value(),
-                        now,
-                        dispute: *id,
-                        witness: bad,
-                        claims,
-                    };
-                    self.fraud_send(
-                        &format!("{name}: one-step, bad witness"),
-                        &m,
-                        Some(claimant),
-                        None,
-                        &[],
-                        false,
-                        true,
-                        rows,
-                    )
-                    .await?;
-                }
-                let (out, claims) = self.att_dry(|a| a.one_step(claimant.value(), id, &witness, &RandomX, now)).await?;
-                let paid = out.map_err(|e| anyhow!("one step: {e:?}"))?;
-                let payees: Vec<AccountId> = paid.payouts.iter().map(|p| AccountId::new(p.to)).collect();
-                let m = AttestationMessage::OneStep { caller: *claimant.value(), now, dispute: *id, witness, claims };
-                let what = format!("{name}: one-step at {} ({kind:?})", d.lo);
-                self.fraud_send(&what, &m, Some(claimant), None, &payees, paid.burnt > 0, false, rows).await?;
-                println!("{name}: played in {:.1?}", t.elapsed());
-                return Ok(paid);
+                return Ok(());
             }
             self.bisect(id, claimant, side, rows, name).await?;
             let d = self.dispute(id).await?;
