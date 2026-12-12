@@ -10,8 +10,224 @@ Monero bridge, which reads Monero through it. It is useful without zXMR too:
 for example, a LEZ token sale that takes XMR directly
 ([zXMR's docs/xmr-sale.md](https://github.com/marclawclaw/zxmr/blob/master/docs/xmr-sale.md)).
 
-Status: the code is being moved here from zXMR. Until then, see zXMR's
-`crates/zxmr-monero`, `program/attestation_types` and `module/`.
+## Status
+
+**Paused mid-move (2026-12-12).** On `main`: the crates (`b020afd`), the
+module (`ba78e77`), the guest and smoke runner (`964d693`, `11cb50c`). On
+`wip/move` only: this README and `.github/workflows/ci.yml`, which has not
+run yet.
+
+### Next steps
+
+1. Merge `wip/move` into `main`; watch CI. Jobs: fmt, clippy (1.100.0),
+   test (`randomx` feature), no-std, msrv (1.88), program (risc0 via
+   `rzup`, guest build, image id, smoke clippy), module (fmt, clippy,
+   unit, regtest; warns if `crates/` changed since the module's pinned
+   rev), module-nix (`.#lgx-portable`). Likely first-run fixes: the
+   `rzup` install lines, `--locked` on the guest's lock.
+2. Tag `v0.1.0` on `main` once CI is green. No catalogue yet.
+3. Then zXMR's migration (below), by another agent.
+
+### zXMR migration checklist (so far)
+
+* **Dependencies** (pin this repository by `rev` or the `v0.1.0` tag):
+  * root `Cargo.toml`: drop `crates/zxmr-monero` and `crates/zxmr-randomx`
+    from `members`; `zxmr-monero = { path = ... }` becomes
+    `monero-lightclient = { git = ".../logos-monero-attestation", tag = "v0.1.0", default-features = false }`.
+  * `crates/zxmr-core`: `zxmr-monero` → `monero-lightclient` (features `std`,
+    `sim` keep their names; `zxmr-monero/std` → `monero-lightclient/std`).
+  * `program/`: delete `attestation_types`; `zxmr_program_types` depends on
+    `monero-attestation-types` (and `monero-lightclient`);
+    `zxmr_program_core`, `examples`, `smoke`, `cycles/*` switch likewise;
+    `zxmr-randomx` → `monero-randomx` (feature `fraud-proof`).
+  * `program/methods/guest`: drop the `attestation` bin (deploy this
+    repository's guest instead) or keep building it from
+    `monero-attestation-types`; the `[patch.crates-io]` block stays for
+    the zxmr guest; `program/vendor/monero-ed25519` stays while zXMR's
+    guest needs it.
+  * `module/rust-lib`: `zxmr-monero` → `monero-lightclient` by git.
+* **Imports:** `zxmr_monero::` → `monero_lightclient::` everywhere (same
+  module paths, `sim` included); `zxmr_randomx::` → `monero_randomx::`;
+  `zxmr_attestation_types` → `monero_attestation_types`;
+  `zxmr_program_core::devnet` can become a re-export of
+  `monero_attestation_types::devnet` (feature `devnet`).
+* **Deletions in zXMR:** `crates/zxmr-monero`, `crates/zxmr-randomx`,
+  `program/attestation_types`, `program/attestation-idl.json`,
+  `docs/fraud-proofs.md` (link here), `smoke/src/fraud.rs` and
+  `fraud/private.rs` (now `attestation_smoke fraud`/`private-step`),
+  the `[programs.attestation]` of `spel.toml` and the `ATTESTATION`
+  parts of `program/Makefile`; zxmr-core's `tests/node` stays (zxmr-core's
+  regtest uses it).
+* **Behaviour:** config hashes change (`"Monero attestation config v1"`), so
+  markets' `ChainSource.config_hash` and any fixtures that store one must be
+  recomputed; the attestation's image id is this repository's
+  (`489d20cd…` locally).
+* **Module calls:** `zxmr_module` drops its own `evidence`, `checkpoint`,
+  `relay` and `attestation` and calls `monero_attestation_module`'s
+  (`evidence(txid)` gives the borsh hex it decodes); add it to
+  `module/metadata.json` dependencies and `module/flake.nix` inputs (it
+  bundles `tor_module` itself); `module/e2e/logosctl.sh` installs it and
+  takes the checkpoint and relaying from it.
+* **UI:** the Relay tab and the Markets screen's header status read
+  `monero_attestation_module.attestation("")` instead of `zxmr_module`'s.
+* **CI:** zXMR's `test`/`clippy`/`msrv` feature flags
+  (`zxmr-monero/randomx`, `zxmr-monero/sim`) go; the RandomX and light-client
+  tests run here; the `logosctl` job builds or downloads this module's
+  `.lgx`; the `no-std` job builds `-p zxmr-core` only.
+
+### What it is
+
+Status: v0.1.0 is zXMR's attestation code moved here unchanged, apart from
+crate names and the config hash's domain tag (below). zXMR still carries its
+own copy until it switches to this repository. The attestation built and
+tested here checks no proof of work (`PowMode::Unchecked`, devnets only) or
+settles it by fraud-proof disputes (`PowMode::FraudProof`, prototype): see
+[the paths below](#checking-moneros-proof-of-work-fraud-proofs-or-a-zone).
+
+## What's here
+
+| Path | What |
+|---|---|
+| [`crates/monero-evidence`](crates/monero-evidence) | Monero evidence checks: transactions (pruned, with the prunable hash), inclusion proofs (Merkle branch and header), payment proofs (`OutProofV2`/`InProofV2`-like, bound to a message), key image proofs (`export_key_images` format), message signatures, addresses. `no_std`. |
+| [`crates/monero-lightclient`](crates/monero-lightclient) | The header-chain light client (linkage, median timestamps, difficulty, fork bound, pruning), the state attestation it runs as (config, stall history), optimistic headers settled by bisection disputes (`fraud`), and the partial record store (`store`). Re-exports `monero-evidence`. `no_std`; `randomx` adds a host-only RandomX verifier, `sim` synthetic chains and transactions. |
+| [`crates/monero-randomx`](crates/monero-randomx) | RandomX light mode as a deterministic step machine in `no_std` Rust with software floats, with state commitments and one-step witnesses; `fraud-proof` makes it the light client's `StepMachine`. |
+| [`crates/monero-attestation-types`](crates/monero-attestation-types) | The attestation program's messages (`AttestationMessage`), account layout, claims and dry runs, without LEZ; `devnet` adds a synthetic chain. |
+| [`program/methods/guest`](program/methods/guest) | The attestation's LEZ v0.4.1 guest (`attestation.bin`), its own workspace with risc0's accelerated `sha2`, `curve25519-dalek` and `crypto-bigint` patched in, and `monero-ed25519` vendored to build with them. |
+| [`program/smoke`](program/smoke) | Deploys the guest to a sequencer and drives it: `Unchecked` headers and a read, or `FraudProof` stakes, claims and real RandomX disputes, or a private one-step. |
+| [`program/attestation-idl.json`](program/attestation-idl.json) | SPEL IDL of `AttestationMessage`, kept by hand (SPEL is not installed here). |
+| [`module/`](module) | `monero_attestation_module`, the Logos core module: relays headers, reads attestations, builds inclusion evidence. See [module/README.md](module/README.md). |
+| [`docs/fraud-proofs.md`](docs/fraud-proofs.md) | The fraud-proof design, its attacks, stages and measured costs. |
+
+## Build and test
+
+```sh
+cargo test --workspace --features monero-lightclient/randomx   # all tests, RandomX PoW on mainnet blocks
+cargo test --release -p monero-randomx -- --ignored             # the slow step-machine tests
+cargo build -p monero-lightclient -p monero-attestation-types --no-default-features \
+    --target riscv32imac-unknown-none-elf                       # no_std, as the guest builds them
+tools/fetch_fixtures.py 3800000 > crates/monero-lightclient/tests/fixtures/mainnet-3800000.json
+```
+
+The guest builds locally with risc0's toolchain (`rzup`; no Docker), in the
+`program/` workspace, which pins LEZ v0.4.1:
+
+```sh
+cd program
+make guest                            # target/riscv-guest/.../attestation.bin, and target/release/image_id
+make smoke PAYER=<funded account>     # LEE_WALLET_HOME_DIR=<wallet>, against its sequencer
+make fraud PAYER=<funded account>
+```
+
+A local build's image id depends on the machine (CI prints its own). At
+v0.1.0 this machine's build is `489d20cde9bbc38550794f8dd1beb10d7f693df6e804b1a07b054f5c2e363ec1`; zXMR's attestation
+guest has another, since its crates and domain tag differ.
+
+The module (see [module/README.md](module/README.md)):
+
+```sh
+cd module
+nix build github:logos-co/logos-module-builder#rust-sdk-src -o logos-rust-sdk-src
+cargo test --manifest-path rust-lib/Cargo.toml --no-default-features
+cargo test --manifest-path rust-lib/Cargo.toml --no-default-features --test regtest -- --ignored  # monerod on PATH
+nix build .#lgx-portable --accept-flake-config
+```
+
+CI runs all of it except the smoke runs, which need a sequencer.
+
+## The module's calls
+
+`monero_attestation_module` depends on `monero_node_module` and `lez_core`,
+and bundles `tor_module` (which `monero_node_module` needs but does not
+declare). Every call returns `{ "ok": true, "result": … }` or
+`{ "ok": false, "error": … }`, hashes and accounts as hex, `u128`s as decimal
+strings:
+
+| Call | What |
+|---|---|
+| `configure({ network, account, attestation })`, `get_config()` | The node's network, the LEZ account that signs relayed headers, the attestation program to relay to and read. |
+| `height()`, `block(height)` | From the node: its height; a block's hash, header, transaction root and hashes. |
+| `evidence(txid)` | A transaction's pruned form, its inclusion proof, height and node confirmations, all of it as borsh hex, and where the configured attestation places it (`attested`). |
+| `checkpoint(top, max_fork_depth)` | The 735-block checkpoint an attestation's `Initialize` carries, as borsh hex. |
+| `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash. |
+| `place(program, txid)` | Where an attestation places a transaction, as a program reading it would see it. |
+| `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each. |
+
+## Reading the attestation from a program
+
+A program that takes Monero evidence reads the attestation in the same
+transaction, from claims, and the attestation checks them:
+
+1. Off-chain, the client dry-runs the program's message on the attestation's
+   records, fetched from LEZ as the run asks for them
+   (`monero_attestation_types::dry_run`). The records the run read, and the
+   root's bytes, are the claims (`AttestationClaims { root, claims }`).
+2. The message carries them. The program rebuilds a strict read-only view
+   (`AttestationClaims::view()`, an `Attestation` that panics on any record
+   not claimed) and runs on it, through `ChainView`: `verify_inclusion(tx,
+   proof)` gives the block's hash, height, timestamp and confirmations, or
+   `NotInMainChain`/`UnknownBlock`; `block_status`, `network`,
+   `max_fork_depth`, `retention` and `pow` say the rest. `config_hash()` and
+   `stalls()` give the config the program committed to and the stall
+   history its deadlines read.
+3. The program sends the attestation's root actor
+   (`state_account(attestation program)`) an
+   `AttestationMessage::Expect { root, claims }`. The root checks its state
+   equals `root` byte for byte, and each claimed record its value; any
+   difference fails the whole transaction. Nothing is written.
+
+The program must pick the attestation program itself (zXMR fixes it per
+market, with the config hash and network), never take it from the message,
+and should check `pow` (an `Unchecked` attestation is a devnet's). The
+transaction declares the attestation's root and claimed records as accounts.
+zXMR's `program/methods/guest/src/bin/zxmr.rs` (`expect_message`) and its
+`zxmr_program_types` show it whole.
+
+## Known limits
+
+From zXMR's measurements ([docs/gas.md](https://github.com/marclawclaw/zxmr/blob/master/docs/gas.md)):
+
+* **`Expect` needs an exact root match, so private reads go stale.** The
+  root (`AttestationHead`) holds the tip and the stall history, so it changes
+  each time a header joins the main chain: about every two minutes on a live
+  chain. A public message lands seconds after its dry run and is fine. A
+  privacy-preserving transaction is proven over 15 to 26 minutes, so a
+  private message that reads the attestation (zXMR's `ProveDeposit`) nearly
+  always fails at settlement, and is charged. It passed in the measurement
+  only because no relayer was running.
+* **Two fixes, neither built:**
+  1. **Two phases** (recommended there): the private transaction checks the
+     proof and stores the result as an immutable fact record, touching no
+     live state; a public message then uses the fact and reads the
+     attestation as now, landing in seconds.
+  2. **`ExpectAtLeast { config, min_tip_height, main: [(height, hash)],
+     records }`**: valid while the live tip is at least `min_tip_height`
+     and each named block is still on the main chain at its height. An
+     inclusion read stays true as confirmations grow. It cannot serve a read
+     of the clock or the stall history, which deadlines use.
+* **No proof of work in production.** `Unchecked` accepts any heaviest
+  chain; `FraudProof` is a prototype whose watcher is not built
+  ([module/README.md](module/README.md#not-done)).
+* **Image ids are declared, not checked.** LEZ gives a program no way to
+  check another's image id and immutability; a consumer records the
+  attestation's image id as its deployer declared it.
+
+## Changes from zXMR
+
+* Crates: `zxmr-monero` splits into `monero-evidence` and
+  `monero-lightclient`, which re-exports the former, so `zxmr_monero::x`
+  becomes `monero_lightclient::x` (`sim` too). `zxmr-randomx` is
+  `monero-randomx`; `zxmr_attestation_types` is `monero-attestation-types`
+  (`monero_attestation_types`), with zXMR's devnet chain
+  (`zxmr_program_core::devnet`) as its `devnet` module.
+* **`AttestationConfig::hash` changed:** its domain tag is
+  `"Monero attestation config v1"` (was `"zXMR attestation config v1"`).
+  Every config hash differs from zXMR's, so a market's `ChainSource` must
+  record the new one; no test pins a hash. Other tags (`zXMR attestation:
+  header chain v1`, `zXMR work claim v1`, `zXMR output proof v1`, the
+  RandomX machine's) are unchanged.
+* The guest's image id differs from zXMR's attestation guest.
+* `Error` stays one enum, in `monero-evidence`, so the guest's exit codes
+  (`1 +` the error's index) are unchanged.
 
 ## Consumers
 
@@ -140,7 +356,7 @@ It is fast: a header is usable as soon as LEZ applies the zone's message.
 ### Path 2: optimistic headers with fraud proofs
 
 This is the path being built. The design, its attacks and its stages are in
-[docs/fraud-proofs.md](https://github.com/marclawclaw/zxmr/blob/master/docs/fraud-proofs.md).
+[docs/fraud-proofs.md](docs/fraud-proofs.md).
 
 The attestation program stays on LEZ and stays permissionless, but it
 stops checking proof of work itself. It accepts a header on a bond and
@@ -270,7 +486,7 @@ headers are fast in the usual case and still disputable.
 ## Cost on LEZ: path 1 is likely much cheaper
 
 Estimates, not measurements. Path 2's numbers are measured at the floor fee
-([zXMR's docs/fraud-proofs.md](https://github.com/marclawclaw/zxmr/blob/master/docs/fraud-proofs.md)).
+([docs/fraud-proofs.md](docs/fraud-proofs.md)).
 
 * **Path 2 costs about 18.2M per header** (claim 7.9M, finalize 10.3M), or
   about 13.1G a day. Most of it is moving difficulty windows: about 12 KB

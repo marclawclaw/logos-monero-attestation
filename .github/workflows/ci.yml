@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+      # The guest is a workspace of its own whose dependencies need risc0's
+      # patches; rustfmt alone reads it.
+      - run: rustfmt --check --edition 2021 program/methods/guest/src/bin/attestation.rs
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked --features monero-lightclient/sim,monero-lightclient/randomx,monero-attestation-types/devnet -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The randomx feature builds the RandomX C++ library (needs cmake, present
+      # on the runner): proof of work checked on mainnet blocks.
+      - run: cargo test --workspace --locked --features monero-lightclient/randomx,monero-attestation-types/devnet
+
+  no-std:
+    # The libraries must build without std to run in a RISC Zero guest.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imac-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p monero-evidence -p monero-lightclient -p monero-randomx -p monero-attestation-types --locked --no-default-features --target riscv32imac-unknown-none-elf
+
+  msrv:
+    # The libraries build with the RISC Zero guest toolchain (Rust 1.88). Tests
+    # need newer: monero-wallet, a dev-dependency, requires 1.89.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --locked --features monero-lightclient/sim,monero-lightclient/randomx,monero-attestation-types/devnet
+
+  program:
+    # The guest, built locally with risc0's toolchain (no Docker), its image
+    # id, and the smoke runner (it needs a sequencer to run: see the README).
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: program
+      - name: risc0 toolchain
+        run: |
+          curl -fsSL https://risczero.com/install | bash
+          echo "$HOME/.risc0/bin" >> "$GITHUB_PATH"
+          "$HOME/.risc0/bin/rzup" install rust 1.94.1
+          "$HOME/.risc0/bin/rzup" install cpp 2024.1.5
+          "$HOME/.risc0/bin/rzup" install cargo-risczero 3.1.0
+      - run: cargo fmt --manifest-path program/Cargo.toml --all --check
+      - name: Guest
+        working-directory: program
+        env:
+          RUSTFLAGS: ""
+        run: |
+          cargo build --release --locked -p monero-attestation-methods
+          ls -l target/riscv-guest/monero-attestation-methods/monero-attestation-guest/riscv32im-risc0-zkvm-elf/release/attestation.bin
+          echo "image id: $(target/release/image_id)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: cargo clippy --manifest-path program/Cargo.toml --release --locked -p monero-attestation-smoke --all-targets -- -D warnings
+
+  module:
+    # monero_attestation_module's Rust core (module/rust-lib, its own crate),
+    # without the Logos glue: lints and unit tests, then end to end against
+    # regtest monerod with the attestation's accounts in memory.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: module/rust-lib
+      - name: The Logos SDK source the crate's manifest names (module/flake.lock's)
+        run: |
+          rev=$(python3 -c 'import json; print(json.load(open("module/flake.lock"))["nodes"]["logos-rust-sdk"]["locked"]["rev"])')
+          git clone -q https://github.com/logos-co/logos-rust-sdk module/logos-rust-sdk-src
+          git -C module/logos-rust-sdk-src checkout -q "$rev"
+      - name: Are the pinned crates the tree's?
+        run: |
+          rev=$(sed -n 's/^monero-lightclient = { git = "[^"]*", rev = "\([0-9a-f]*\)".*/\1/p' module/rust-lib/Cargo.toml)
+          if git diff --quiet "$rev" HEAD -- crates Cargo.toml; then
+            echo "module/rust-lib pins $rev: crates/ unchanged since"
+          else
+            echo "::warning file=module/rust-lib/Cargo.toml::module/rust-lib pins crates at $rev, and crates/ has changed since: bump the rev"
+          fi
+      - run: cargo fmt --manifest-path module/rust-lib/Cargo.toml --check
+      - run: cargo clippy --manifest-path module/rust-lib/Cargo.toml --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path module/rust-lib/Cargo.toml --no-default-features --locked
+      - run: tools/install-monero.sh "$HOME/monero" && echo "$HOME/monero" >> "$GITHUB_PATH"
+      - run: cargo test --manifest-path module/rust-lib/Cargo.toml --no-default-features --locked --test regtest -- --ignored
+
+  module-nix:
+    # The module as Logos installs it: the portable .lgx (tor_module bundled
+    # through configFor). The package is the job's artifact.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: nix build ./module#lgx-portable --accept-flake-config -L -o module-out && ls -l module-out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: monero_attestation_module-lgx
+          path: module-out/*.lgx
