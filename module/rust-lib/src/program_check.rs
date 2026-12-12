@@ -20,7 +20,7 @@ use crate::{state_on, AccountId, Config, Hash, Lez, Result};
 /// reproducible (risc0 Docker) build of `program/methods/guest` at this
 /// release, as hex of its eight little-endian words. CI's `guest-docker`
 /// job rebuilds it and fails if it differs.
-pub const ATTESTATION_IMAGE_ID: &str = "b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522";
+pub const ATTESTATION_IMAGE_ID: &str = "6685b44033b6ed49b1ed0431765edd3efcad1d03c13f26041f91ce703a5aaf6f";
 
 /// What the check found, as the module reports it (`program_check`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

@@ -32,7 +32,7 @@ actor, which hands it to the root naming the root's seed, and the module has
 `Initialize` could only be sent by a program's own tooling (the LEZ wallet
 CLI's `program` crate, the smoke tests); now an app can, through the module.
 The old form (to the root, with that evidence) still works. The guest
-changes: **a new image id, a redeploy.**
+changes: **a new image id, a redeploy** (`6685b44033b6ed49b1ed0431765edd3efcad1d03c13f26041f91ce703a5aaf6f`).
 v0.3.4 (2026-12-12): the module reads what an attestation holds at each
 height, `headers(program, from, to)`: the main chain's block there if
 final, and the pending header claims there with their relayer and
@@ -405,7 +405,8 @@ v0.3.0 and v0.3.1 this machine's build is
 `c70315d89a90f5f1d5d5c6d8db06a08c6c5d32be04fda580ba0d9d4377802a21` (v0.2.0's
 was `12809503…`, v0.1.0's `489d20cd…`). The reproducible build, in risc0's
 Docker image (`RISC0_USE_DOCKER=1`, CI's `guest-docker`), is the one to
-deploy and check against: v0.3.1's (and v0.3.2's to v0.3.4's, the same guest) is
+deploy and check against: v0.3.5's is
+`6685b44033b6ed49b1ed0431765edd3efcad1d03c13f26041f91ce703a5aaf6f`; v0.3.1's (and v0.3.2's to v0.3.4's, the same guest) was
 `b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`.
 
 The module (see [module/README.md](module/README.md)):
@@ -494,8 +495,9 @@ cannot choose it. The reproducible build of this repository at a release
 tag gives it: the guest built in risc0's pinned Docker image
 (`RISC0_USE_DOCKER=1 cargo build --release -p monero-attestation-methods`
 in `program/`, then `target/release/image_id`), which CI's `guest-docker`
-job runs and prints. v0.3.1's to v0.3.4's is
-`b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`. (A build with
+job runs and prints. v0.3.5's is
+`6685b44033b6ed49b1ed0431765edd3efcad1d03c13f26041f91ce703a5aaf6f` (v0.3.1's to v0.3.4's was
+`b5a028dbcd06a5feca682b22816842570761a1967602e724773ca927b84f0522`). (A build with
 the local risc0 toolchain gives an id that depends on the machine and the
 checkout's path: fine for a devnet, not for checking a deployment.)
 
@@ -675,8 +677,8 @@ Where it came from:
 ## Moving from v0.3.4 to v0.3.5
 
 * **Redeploy:** the guest has one arm more (an `Initialize` that is not
-  at the root is handed on to it), so its image id changes: see the
-  reproducible id below. A deployed v0.3.1 to v0.3.4 attestation keeps
+  at the root is handed on to it), so its image id changes to
+  `6685b44033b6ed49b1ed0431765edd3efcad1d03c13f26041f91ce703a5aaf6f` (the reproducible id, below). A deployed v0.3.1 to v0.3.4 attestation keeps
   working with the crates and the module, but its `Initialize` is
   still the root's form: it cannot be sent through `lez_core`.
 * **Dependencies:** `tag = "v0.3.5"` for all three, or keep the crates at
