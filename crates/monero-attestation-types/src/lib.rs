@@ -39,6 +39,25 @@
 //! record claimed absent, which has no account yet, is admitted. Any false
 //! claim fails the transaction. Nothing is written.
 //!
+//! `Expect` reads the root exactly, so it holds only while no header joins
+//! the chain: a transaction proven over minutes (a privacy-preserving one)
+//! goes stale. A read that stays true as the chain grows, such as a
+//! transaction's inclusion and a lower bound on its confirmations, can use
+//! [`AttestationMessage::ExpectAtLeast`] instead: the config's hash, a
+//! least tip height and main-chain blocks by height, checked live, and the
+//! records' claims as `Expect` checks them ([`at_least_checks`]).
+//!
+//! # Relaying
+//!
+//! A relayer may claim several headers in one message
+//! ([`AttestationMessage::ClaimHeaders`]), and anyone may finalize several
+//! claims in one ([`AttestationMessage::FinalizeAll`]). Its stake record
+//! ([`Stake`], at [`stake_key`]) counts the header claims it made and those
+//! that added their block, and names the account it relays for, which it
+//! sets with [`AttestationMessage::SetActsFor`]. Each header a finalizing
+//! adds emits an event ([`HEADER_FINALIZED`], data the borsh of a
+//! [`HeaderFinalized`]) naming the relayer and that account.
+//!
 //! # Fraud proofs
 //!
 //! In [`PowMode::FraudProof`] headers are not submitted but claimed by
@@ -101,13 +120,15 @@ pub mod devnet;
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use monero_lightclient::attestation::{Attestation, AttestationConfig, AttestationHead, PowMode, StallHistory};
 pub use monero_lightclient::fraud::{
-    CacheCommit, CacheWork, ClaimId, DisputeId, FraudProofParams, HeaderWork, Root as StepRoot, Settlement, StepVerdict,
+    CacheCommit, CacheWork, ClaimId, ClaimedHeader, DisputeId, Finalized, FraudProofParams, HeaderFinalized,
+    HeaderWork, Root as StepRoot, Settlement, Stake, StakeStatus, StepVerdict,
 };
 use monero_lightclient::{
-    chain::{CheckpointEntry, HeaderChain},
+    chain::{tags as chain_tags, CheckpointEntry, HeaderChain},
+    fraud::tags as fraud_tags,
     keys::Network,
-    store::{StoredChange, StoredKey},
-    Hash,
+    store::{StoredChange, StoredKey, Table},
+    Error, Hash,
 };
 
 /// A LEZ account id: the 32 bytes of `lee_core::account::AccountId`, which
@@ -410,6 +431,60 @@ pub enum AttestationMessage {
         /// The records used, in key order.
         claims: Vec<Claim>,
     },
+    /// Name (`relayer`, staked, signing) the account it relays for, or
+    /// none: kept in its stake record for other programs to read. Refused
+    /// if it has no stake, or was slashed.
+    SetActsFor {
+        /// The relayer.
+        relayer: AccountId,
+        /// The account, opaque to the attestation.
+        acts_for: Option<AccountId>,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Claim several headers (`claimant`, staked, signing), each as
+    /// `ClaimHeader` would, in turn: a header may name an earlier one's
+    /// claim as its parent (its id is `claim_id` of the claimant, the work
+    /// and the steps, known beforehand). Refused whole if empty or if any
+    /// is.
+    ClaimHeaders {
+        /// The claimant.
+        claimant: AccountId,
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The headers, parents first.
+        headers: Vec<ClaimedHeader>,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// Finalize several claims (anyone), each as `Finalize` would, in turn.
+    /// Refused whole if empty or if any is.
+    FinalizeAll {
+        /// The current LEZ time (milliseconds).
+        now: u64,
+        /// The claims, parents first.
+        ids: Vec<ClaimId>,
+        /// The records used, in key order.
+        claims: Vec<Claim>,
+    },
+    /// From anyone, to the root: as `Expect`, for a read that stays true as
+    /// the chain grows, checked against the live root: its config hash is
+    /// `config`, its tip at least `min_tip_height` high (else refused,
+    /// `TipTooLow`), each of `main` a block on its main chain at that height
+    /// (the main index's record holds it), and each record holds its claim.
+    /// Change nothing. Only what these fix may be read: never the clock, the
+    /// stall history or the tip's hash. See [`at_least_checks`].
+    ExpectAtLeast {
+        /// The attestation's config hash.
+        config: Hash,
+        /// The lowest tip height the read holds at: the tip of the root it
+        /// was made on.
+        min_tip_height: u64,
+        /// Main-chain blocks the read relies on, as `(height, hash)`.
+        main: Vec<(u64, Hash)>,
+        /// Records, in strictly increasing key order.
+        claims: Vec<Claim>,
+    },
 }
 
 impl AttestationMessage {
@@ -436,8 +511,107 @@ impl AttestationMessage {
             | Finalize { claims, .. }
             | DropClaim { claims, .. }
             | ProveStep { claims, .. }
-            | StepVerdict { claims, .. } => Some(claims),
+            | StepVerdict { claims, .. }
+            | SetActsFor { claims, .. }
+            | ClaimHeaders { claims, .. }
+            | FinalizeAll { claims, .. }
+            | ExpectAtLeast { claims, .. } => Some(claims),
         }
+    }
+}
+
+/// The selector of the event a finalizing emits for each header it adds to
+/// the chain: the first 8 bytes of `SHA-256("monero_attestation::HeaderFinalized")`.
+/// Its data is the borsh of a [`HeaderFinalized`].
+pub const HEADER_FINALIZED: [u8; 8] = [0x14, 0xc2, 0x9f, 0x28, 0x10, 0x6a, 0xad, 0xcb];
+
+/// The stored key of the relayer `relayer`'s stake record ([`Stake`]).
+pub fn stake_key(relayer: &AccountId) -> StoredKey {
+    Table::<AccountId, Stake>::stored_key(fraud_tags::STAKE, relayer)
+}
+
+/// The stored key of the main index's record at `height`, which holds the
+/// main-chain block's hash there.
+pub fn main_key(height: u64) -> StoredKey {
+    Table::<u64, Hash>::stored_key(chain_tags::MAIN, &height)
+}
+
+/// Why an [`AttestationMessage::ExpectAtLeast`] does not hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AtLeast {
+    /// The attestation's config is another: a malformed read.
+    WrongConfig,
+    /// The claims are out of key order, or a named block's height has a
+    /// claim saying otherwise: a malformed read.
+    BadClaims,
+    /// The read no longer holds, or not yet: the tip is too low
+    /// ([`Error::TipTooLow`]), or a named block's height is past the tip or
+    /// below the main index ([`Error::NotInMainChain`]).
+    Refused(Error),
+}
+
+/// What an [`AttestationMessage::ExpectAtLeast`] checks, given the live
+/// root `head`: the config hash and the tip height here, and the records'
+/// checks to send, the claims with a check of the main index at each named
+/// height merged in, in key order.
+pub fn at_least_checks(
+    head: &AttestationHead,
+    config: &Hash,
+    min_tip_height: u64,
+    main: &[(u64, Hash)],
+    claims: &[Claim],
+) -> Result<Vec<Claim>, AtLeast> {
+    if head.config.hash() != *config {
+        return Err(AtLeast::WrongConfig);
+    }
+    let tip = head.chain.tip.height;
+    if tip < min_tip_height {
+        return Err(AtLeast::Refused(Error::TipTooLow));
+    }
+    if claims.windows(2).any(|w| w[0].key >= w[1].key) {
+        return Err(AtLeast::BadClaims);
+    }
+    let mut checks: BTreeMap<StoredKey, Option<Vec<u8>>> =
+        claims.iter().map(|c| (c.key.clone(), c.value.clone())).collect();
+    for (height, hash) in main {
+        if *height > tip || *height < head.chain.base {
+            return Err(AtLeast::Refused(Error::NotInMainChain));
+        }
+        let value = Some(borsh::to_vec(hash).expect("encodes"));
+        match checks.insert(main_key(*height), value.clone()) {
+            Some(v) if v != value => return Err(AtLeast::BadClaims),
+            _ => {}
+        }
+    }
+    Ok(checks.into_iter().map(|(key, value)| Claim { key, value }).collect())
+}
+
+/// The [`AttestationMessage::ExpectAtLeast`] of a read made on `claims`
+/// (an attestation's state as a dry run saw it) that relies on the main-chain
+/// blocks `main`: the config hash and tip height of its root.
+pub fn expect_at_least(claims: &AttestationClaims, main: Vec<(u64, Hash)>) -> Result<AttestationMessage, &'static str> {
+    let head: AttestationHead = borsh::from_slice(&claims.root).map_err(|_| "attestation root encoding")?;
+    Ok(AttestationMessage::ExpectAtLeast {
+        config: head.config.hash(),
+        min_tip_height: head.chain.tip.height,
+        main,
+        claims: claims.claims.clone(),
+    })
+}
+
+impl AttestationMessage {
+    /// The records whose accounts the message's transaction declares: its
+    /// claims' and, for an `ExpectAtLeast`, the main index's at each named
+    /// height, in key order. (`Initialize` declares the new state's
+    /// records, [`Attestation::records`].)
+    pub fn declared_records(&self) -> Vec<StoredKey> {
+        let mut keys: Vec<StoredKey> = self.claims().unwrap_or_default().iter().map(|c| c.key.clone()).collect();
+        if let AttestationMessage::ExpectAtLeast { main, .. } = self {
+            keys.extend(main.iter().map(|(h, _)| main_key(*h)));
+            keys.sort();
+            keys.dedup();
+        }
+        keys
     }
 }
 

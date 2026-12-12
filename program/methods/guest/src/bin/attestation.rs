@@ -3,12 +3,16 @@
 //! their source of Monero chain state. Its root actor holds the tip, the published config and the stall
 //! history; each light-client record is an actor of its own. See
 //! `monero_attestation_types` for the messages, the state, the native-token
-//! vault and burn sink, and how another program reads it (`Expect`).
+//! vault and burn sink, and how another program reads it (`Expect`, or
+//! `ExpectAtLeast` for a read that must outlive the next header).
 //!
 //! The proof-of-work mode is chosen at `Initialize` and published in the
 //! config every market commits to. `Unchecked` (a devnet's) takes headers
-//! by `Submit`; `FraudProof` takes them as claims of staked relayers,
-//! disputed on the RandomX step machine.
+//! by `Submit`; `FraudProof` takes them as claims of staked relayers
+//! (`ClaimHeader`, or several in one `ClaimHeaders`), disputed on the
+//! RandomX step machine. Each header a `Finalize` or `FinalizeAll` adds to
+//! the chain emits a `HEADER_FINALIZED` event naming its relayer and the
+//! account the relayer says it relays for (`SetActsFor`).
 //!
 //! A message the attestation refuses halts the guest with a non-zero exit
 //! code (`1 +` the `monero_lightclient::Error`'s index), so the transaction fails,
@@ -18,12 +22,12 @@
 use lee_core::{
     account::{AccountId, Actor},
     native_token::{self, custody_transfer},
-    program::{PdaSeed, ReceiveInput, Response, SyncMessage},
+    program::{PdaSeed, ProgramEvent, ReceiveInput, Response, SyncMessage},
 };
 use monero_attestation_types::{
-    applies, burn_account, record_account, record_seed, state_seed, Attestation, AttestationHead, AttestationMessage,
-    CacheCommit, Checkpoint, Claim, DisputeId, PowMode, Settlement, StepRoot, StepVerdict, Write, MAX_CLOCK_SKEW,
-    MAX_PROVING_SKEW,
+    applies, at_least_checks, burn_account, record_account, record_seed, state_seed, AtLeast, Attestation,
+    AttestationHead, AttestationMessage, CacheCommit, Checkpoint, Claim, DisputeId, Finalized, PowMode, Settlement,
+    StepRoot, StepVerdict, Write, HEADER_FINALIZED, MAX_CLOCK_SKEW, MAX_PROVING_SKEW,
 };
 use monero_lightclient::{fraud::StepMachine, store::Partial, Error};
 use monero_randomx::fraud::RandomX;
@@ -84,6 +88,20 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
                     "attestation: claims must be in strictly increasing key order"
                 );
                 response = response.send(check_message(program, c.clone()));
+            }
+            response
+        }
+        M::ExpectAtLeast { config, min_tip_height, main, claims } => {
+            assert!(!input.pre_state.is_empty(), "attestation: not initialized");
+            let head: AttestationHead = borsh::from_slice(&input.pre_state).expect("attestation: root encoding");
+            let checks = match at_least_checks(&head, &config, min_tip_height, &main, &claims) {
+                Ok(checks) => checks,
+                Err(AtLeast::Refused(e)) => refuse(e),
+                Err(e) => panic!("attestation: {e:?}"),
+            };
+            let mut response = Response::keep_state();
+            for c in checks {
+                response = response.send(check_message(program, c));
             }
             response
         }
@@ -180,8 +198,25 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
         }
         M::Finalize { now, claim, claims } => {
             let mut att = root.load(&claims);
-            ok(att.finalize(&claim, now));
+            let done = ok(att.finalize(&claim, now));
+            within(announce(root.finish(&att, claims), &[done]), now)
+        }
+        M::FinalizeAll { now, ids, claims } => {
+            let mut att = root.load(&claims);
+            let done = ok(att.finalize_all(&ids, now));
+            within(announce(root.finish(&att, claims), &done), now)
+        }
+        M::ClaimHeaders { claimant, now, headers, claims } => {
+            root.signer(claimant);
+            let mut att = root.load(&claims);
+            ok(att.claim_headers(&claimant, &headers, now));
             within(root.finish(&att, claims), now)
+        }
+        M::SetActsFor { relayer, acts_for, claims } => {
+            root.signer(relayer);
+            let mut att = root.load(&claims);
+            ok(att.set_acts_for(&relayer, acts_for));
+            root.finish(&att, claims)
         }
         M::DropClaim { claim, claims } => {
             let mut att = root.load(&claims);
@@ -213,6 +248,17 @@ fn prove_step(
     let party = Actor::new(AccountId::new(caller), root.program_account_id);
     let message = AttestationMessage::StepVerdict { caller, now, dispute, verdict, claims };
     Response::keep_state().send(SyncMessage::new(root, &message).with_grants([party]))
+}
+
+/// An event for each header a finalizing added to the chain.
+fn announce(mut response: Response, done: &[Finalized]) -> Response {
+    for f in done {
+        if let Finalized::Header(h) = f {
+            let data = borsh::to_vec(h).expect("encodes");
+            response = response.event(ProgramEvent { selector: HEADER_FINALIZED, data });
+        }
+    }
+    response
 }
 
 /// Halt with the refusal `e`: exit code `1 +` its index, so the transaction
