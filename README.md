@@ -12,6 +12,8 @@ for example, a LEZ token sale that takes XMR directly
 
 ## Status
 
+v0.1.1 (2026-12-12): the module's crate names the crates by its own release
+tag, so a consumer can depend on both at one tag ([Releasing](#releasing)).
 v0.1.0 (2026-12-12): zXMR's attestation code, moved here. The crates, the
 guest, the smoke runner and the module build and pass CI here; the smoke
 runs need a sequencer and have not been run from this repository.
@@ -129,6 +131,39 @@ nix build .#lgx-portable --accept-flake-config
 ```
 
 CI runs all of it except the smoke runs, which need a sequencer.
+
+## Releasing
+
+Consumers depend on the crates and on the module's crate
+(`monero_attestation_module`) at **one tag**, for example:
+
+```toml
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
+monero_attestation_module = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1", default-features = false }
+```
+
+Cargo treats each git reference as its own source, so the module's crate
+must name the crates by that same tag: otherwise a consumer gets two copies
+of `monero-attestation-types`, and `cargo vendor` refuses. The module cannot
+depend on them by path, because logos-module-builder copies only
+`module/rust-lib/` into its build. So a release goes in this order:
+
+1. **Crates.** Commit and push the changes to `crates/` (and the guest), and
+   let CI pass. Call that commit `C`.
+2. **The module's pin.** In a following commit, point
+   `module/rust-lib/Cargo.toml` at the coming tag (`tag = "vX.Y.Z"`) and its
+   `Cargo.lock` at `C`: the lock's source lines read
+   `git+https://github.com/marclawclaw/logos-monero-attestation?tag=vX.Y.Z#C`.
+   Cargo fetches the locked commit, so this builds and passes CI before the
+   tag exists. CI checks that `crates/` has not changed since `C`.
+3. **The tag.** Tag that second commit `vX.Y.Z` once CI is green, and push the
+   tag. At the tag, the module names the crates by the tag itself, so a
+   consumer pinning `vX.Y.Z` for both gets one source.
+
+To write the lock in step 2, pin `rev = "C"` first, run `cargo update -p
+monero-lightclient -p monero-attestation-types`, then replace `?rev=C#C`
+with `?tag=vX.Y.Z#C` in the lock and `rev` with `tag` in the manifest.
 
 ## The module's calls
 

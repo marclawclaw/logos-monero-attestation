@@ -124,12 +124,16 @@ jobs:
           git clone -q https://github.com/logos-co/logos-rust-sdk module/logos-rust-sdk-src
           git -C module/logos-rust-sdk-src checkout -q "$rev"
       - name: Are the pinned crates the tree's?
+        # The module pins this repository's crates by the release tag it is
+        # tagged with, and its Cargo.lock by an earlier commit of the same
+        # crates (README, "Releasing"): crates/ must not differ from it.
         run: |
-          rev=$(sed -n 's/^monero-lightclient = { git = "[^"]*", rev = "\([0-9a-f]*\)".*/\1/p' module/rust-lib/Cargo.toml)
-          if git diff --quiet "$rev" HEAD -- crates Cargo.toml; then
-            echo "module/rust-lib pins $rev: crates/ unchanged since"
+          sha=$(sed -n 's|^source = "git+https://github.com/marclawclaw/logos-monero-attestation?tag=[^#]*#\([0-9a-f]*\)"|\1|p' module/rust-lib/Cargo.lock | sort -u)
+          test "$(echo "$sha" | wc -l)" = 1 || { echo "::error::module/rust-lib/Cargo.lock: expected one locked commit of this repository, got: $sha"; exit 1; }
+          if git diff --quiet "$sha" HEAD -- crates; then
+            echo "module/rust-lib locks crates at $sha: unchanged since"
           else
-            echo "::warning file=module/rust-lib/Cargo.toml::module/rust-lib pins crates at $rev, and crates/ has changed since: bump the rev"
+            echo "::warning file=module/rust-lib/Cargo.lock::module/rust-lib locks crates at $sha, and crates/ has changed since: release them and bump the module's pin (README, Releasing)"
           fi
       - run: cargo fmt --manifest-path module/rust-lib/Cargo.toml --check
       - run: cargo clippy --manifest-path module/rust-lib/Cargo.toml --no-default-features --all-targets --locked -- -D warnings

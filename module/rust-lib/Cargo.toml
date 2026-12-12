@@ -14,12 +14,13 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 # The light client and the attestation program's types: this repository's
-# crates, pinned by revision. logos-module-builder copies only rust-lib/ into
-# its build, so a path dependency on ../../crates would not resolve in the Nix
-# build. CI warns when crates/ has changed since this revision: bump it (and
-# Cargo.lock) after changing them.
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "b020afd0e53efa4892fca6fed4a2fb7b9cb65a27" }
-monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "b020afd0e53efa4892fca6fed4a2fb7b9cb65a27" }
+# crates, by the release tag this crate is tagged with (Cargo.lock locks it
+# to the commit that released them), so that a consumer pinning the crates
+# and this crate at one tag sees one source. logos-module-builder copies only
+# rust-lib/ into its build, so a path dependency would not resolve there.
+# Release order: README, "Releasing".
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
+monero-attestation-types = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1" }
 monero-oxide = { version = "0.1", features = ["std"] }
 monero-base58 = "0.1"
 borsh = "1.5"
@@ -34,4 +35,4 @@ default = ["logos_module"]
 logos_module = ["dep:logos-rust-sdk"]
 
 [dev-dependencies]
-monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", rev = "b020afd0e53efa4892fca6fed4a2fb7b9cb65a27", features = ["sim"] }
+monero-lightclient = { git = "https://github.com/marclawclaw/logos-monero-attestation", tag = "v0.1.1", features = ["sim"] }
