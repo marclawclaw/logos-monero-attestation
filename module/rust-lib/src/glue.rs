@@ -107,6 +107,16 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// which must be staked there: `{ actsFor }`.
     fn set_acts_for(&mut self, acts_for: String) -> String;
 
+    /// What attestation `program` (hex, or empty for the configured one)
+    /// holds at each height from `from` to `to` (at most 32): `[{ height,
+    /// block: { hash, timestamp } | null (its main-chain block, if final),
+    /// claims: [{ claim, hash, timestamp, relayer, ours, claimedAt,
+    /// windowEndsAt, disputes }] }]`, the pending header claims there (a
+    /// `FraudProof` attestation's; `ours`: the configured account's).
+    /// Timestamps are the headers' (seconds); `claimedAt` and
+    /// `windowEndsAt` the attestation's clock. Who relayed a final block is
+    /// not kept: its claim record goes when it is finalized.
+    fn headers(&mut self, program: String, from: u64, to: u64) -> String;
     /// Stake the configured account on the configured `FraudProof`
     /// attestation: its stake moves from the account's native balance into
     /// the program's vault. `{ amount }`.
@@ -627,6 +637,16 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
 
     fn withdraw(&mut self) -> String {
         reply(self.chain().withdraw().map(|a| json!({ "amount": a.to_string() })))
+    }
+
+    fn headers(&mut self, program: String, from: u64, to: u64) -> String {
+        let run = || {
+            let program = self.program(&program)?;
+            let me = self.config.account_id().ok();
+            let found = self.chain().headers(&program, from, to)?;
+            Ok(Value::Array(found.iter().map(|h| h.to_json(me.as_ref())).collect()))
+        };
+        reply(run())
     }
 
     fn suspicious_headers(&mut self, program: String) -> String {

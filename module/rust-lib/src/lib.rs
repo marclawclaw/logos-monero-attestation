@@ -39,7 +39,10 @@
 use std::collections::BTreeSet;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use monero_attestation_types::{dry_run, record_account, stake_key, AttestationMessage};
+use monero_attestation_types::{
+    claim_key, claims_at_key, dry_run, main_key, pending_key, record_account, stake_key, AttestationMessage, ClaimId,
+    ClaimState, PendingBlock, Work, WorkClaim,
+};
 pub use monero_attestation_types::{state_account, AccountId, AttestationHead, Checkpoint, Stake, StakeStatus};
 pub use monero_lightclient::{
     block::InclusionProof,
@@ -52,6 +55,10 @@ use monero_lightclient::{
     chain::{seed_height, CheckpointEntry},
     difficulty::DIFFICULTY_BLOCKS_COUNT,
     merkle,
+};
+use monero_lightclient::{
+    chain::{tags as chain_tags, HeaderEntry},
+    store::{StoredKey, Table},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -126,6 +133,69 @@ pub trait Lez {
     fn now_ms(&self) -> Result<u64> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
         Ok(u64::try_from(now.as_millis()).map_err(|e| e.to_string())?.saturating_sub(CLOCK_MARGIN_MS))
+    }
+}
+
+/// The stored key of the attestation's header entry of block `hash`.
+fn entry_key(hash: &Hash) -> StoredKey {
+    Table::<Hash, HeaderEntry>::stored_key(chain_tags::ENTRY, hash)
+}
+
+/// The most heights one [`MoneroAttestation::headers`] reads.
+pub const MAX_HEADER_HEIGHTS: u64 = 32;
+
+/// What an attestation holds at a height ([`MoneroAttestation::headers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttestedHeight {
+    pub height: u64,
+    /// Its main chain's block there, if final.
+    pub block: Option<FinalBlock>,
+    /// The pending header claims there.
+    pub claims: Vec<PendingHeader>,
+}
+
+/// A main-chain block: its hash and its header's timestamp (seconds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalBlock {
+    pub hash: Hash,
+    pub timestamp: u64,
+}
+
+/// A pending header claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingHeader {
+    pub claim: ClaimId,
+    /// The claimed block's hash, and its header's timestamp (seconds).
+    pub hash: Hash,
+    pub timestamp: u64,
+    /// The staked relayer who claimed it.
+    pub relayer: AccountId,
+    /// When its window started (the attestation's clock), if counting.
+    pub claimed_at: Option<u64>,
+    /// When its window ends if no dispute pauses it; `None` while paused.
+    pub window_ends_at: Option<u64>,
+    /// Disputes open on it.
+    pub disputes: u32,
+}
+
+impl AttestedHeight {
+    /// As the module's `headers` returns it; `ours` marks the claims of
+    /// `me`, the configured account.
+    pub fn to_json(&self, me: Option<&AccountId>) -> Value {
+        serde_json::json!({
+            "height": self.height,
+            "block": self.block.map(|b| serde_json::json!({ "hash": hex::encode(b.hash), "timestamp": b.timestamp })),
+            "claims": self.claims.iter().map(|c| serde_json::json!({
+                "claim": hex::encode(c.claim),
+                "hash": hex::encode(c.hash),
+                "timestamp": c.timestamp,
+                "relayer": hex::encode(c.relayer),
+                "ours": me == Some(&c.relayer),
+                "claimedAt": c.claimed_at,
+                "windowEndsAt": c.window_ends_at,
+                "disputes": c.disputes,
+            })).collect::<Vec<_>>(),
+        })
     }
 }
 
@@ -394,6 +464,76 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             Some(bytes) => borsh::from_slice(&bytes).map(Some).map_err(|e| format!("stake record: {e}")),
             None => Ok(None),
         }
+    }
+
+    /// What the attestation program `attestation` holds at each height from
+    /// `from` to `to` (at most [`MAX_HEADER_HEIGHTS`]): its main chain's
+    /// block there if final, and the pending header claims there (a
+    /// `FraudProof` attestation's), each with its relayer and window. A
+    /// final block's claim record goes when it is finalized, so who relayed
+    /// it is not kept; an `Unchecked` attestation records no relayer at all.
+    pub fn headers(&self, attestation: &AccountId, from: u64, to: u64) -> Result<Vec<AttestedHeight>> {
+        if to < from || to - from >= MAX_HEADER_HEIGHTS {
+            return Err(format!("heights {from} to {to}: give 1 to {MAX_HEADER_HEIGHTS}, lowest first"));
+        }
+        let head = self.head(attestation)?;
+        let tip = head.chain.tip;
+        let fraud = match head.config.pow {
+            monero_attestation_types::PowMode::FraudProof(p) => Some(p),
+            monero_attestation_types::PowMode::Unchecked => None,
+        };
+        let now = if fraud.is_some() { self.lez.now_ms()? } else { 0 };
+        let mut out = Vec::new();
+        for height in from..=to {
+            let block = if height == tip.height {
+                Some(FinalBlock { hash: tip.hash, timestamp: tip.timestamp })
+            } else if height < tip.height {
+                match self.decoded::<Hash>(attestation, &main_key(height), "main")? {
+                    Some(hash) => {
+                        let entry: Option<HeaderEntry> =
+                            self.decoded(attestation, &entry_key(&hash), "header entry")?;
+                        Some(FinalBlock { hash, timestamp: entry.map_or(0, |e| e.timestamp) })
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let mut claims = Vec::new();
+            if let Some(p) = fraud {
+                let ids: Vec<ClaimId> =
+                    self.decoded(attestation, &claims_at_key(height), "claims at a height")?.unwrap_or_default();
+                for id in ids {
+                    let Some(w) = self.decoded::<WorkClaim>(attestation, &claim_key(&id), "claim")? else { continue };
+                    let Work::Header { block: hash, .. } = w.work else { continue };
+                    if w.state != ClaimState::Pending {
+                        continue;
+                    }
+                    let pending: Option<PendingBlock> =
+                        self.decoded(attestation, &pending_key(&hash), "pending block")?;
+                    claims.push(PendingHeader {
+                        claim: id,
+                        hash,
+                        timestamp: pending.map_or(0, |b| b.entry.timestamp),
+                        relayer: w.claimant,
+                        claimed_at: w.clock.running_since.map(|s| s.saturating_sub(w.clock.elapsed)),
+                        window_ends_at: w
+                            .clock
+                            .running_since
+                            .map(|_| now.saturating_add(p.challenge_window.saturating_sub(w.clock.elapsed_at(now)))),
+                        disputes: w.open,
+                    });
+                }
+            }
+            out.push(AttestedHeight { height, block, claims });
+        }
+        Ok(out)
+    }
+
+    fn decoded<T: BorshDeserialize>(&self, attestation: &AccountId, key: &[u8], what: &str) -> Result<Option<T>> {
+        self.record_of(attestation, key)?
+            .map(|b| borsh::from_slice(&b).map_err(|e| format!("{what} record: {e}")))
+            .transpose()
     }
 
     /// Name the account the configured account relays for on the
