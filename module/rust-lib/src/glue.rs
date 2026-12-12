@@ -13,6 +13,11 @@
 //! ([`crate::duties`]) every [`TICK`]: relaying (`autoRelay`), watching
 //! (`autoWatch`), and the disputes the configured account is party to. It
 //! never challenges: a person does, through `challenge`.
+//!
+//! Before anything is sent to the configured attestation, the module checks
+//! the program deployed there ([`crate::program_check`]), once per
+//! attestation and settings; until it passes, every send is refused with
+//! the reason, which `program_check` reports.
 
 // `Mutex` comes from the generated scaffold (`std::sync::Mutex`).
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -21,6 +26,7 @@ use serde_json::{json, Value};
 
 use crate::{
     duties::{Duties, DutyEvent},
+    program_check::{self, ProgramCheck},
     view, Config, Evidence, Lez, MoneroAttestation, Node, Result,
 };
 
@@ -37,11 +43,22 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// finalize and defend on a `FraudProof` attestation, submit on an
     /// `Unchecked` one); `autoWatch`: check every pending claim and announce
     /// forged ones (`fraud_detected`), never challenging on its own;
-    /// `batch`: headers per `ClaimHeaders`, 0 for 8). An account the module
-    /// signs with on its own is a hot wallet: it holds the stake at risk.
+    /// `batch`: headers per `ClaimHeaders`, 0 for 8; `expectedImageId`: the
+    /// attestation's image id in hex, for a devnet's own build, empty for
+    /// the reviewed build the module ships with; `allowMutable`: accept a
+    /// mutable attestation, for a devnet). An account the module signs with
+    /// on its own is a hot wallet: it holds the stake at risk. The result is
+    /// the attestation's `program_check`, or null if none is configured.
     fn configure(&mut self, config_json: String) -> String;
     /// The stored config.
     fn get_config(&mut self) -> String;
+    /// Whether the configured attestation is the program this module sends
+    /// to: `{ program, ok, code (ok|not_a_program|wrong_image_id|mutable|
+    /// unreadable), reason, imageId, expected, expectedFrom
+    /// (shipped|override), immutable, allowMutable }`, or null if none is
+    /// configured. Checked once per attestation and settings (again while
+    /// LEZ cannot be read); until it is `ok` the module sends nothing to it.
+    fn program_check(&mut self) -> String;
 
     /// The node's height: its number of blocks.
     fn height(&mut self) -> String;
@@ -65,7 +82,7 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// An attestation program's root (`program` in hex, or empty for the
     /// configured one): its tip (`chain`), its published config and its
     /// stall history, with `program` and `configHash`, the hash a program
-    /// reading it commits to.
+    /// reading it commits to, and, for the configured one, `programCheck`.
     fn attestation(&mut self, program: String) -> String;
     /// Where attestation `program` (hex, or empty for the configured one)
     /// places transaction `txid`: `{ blockHash, height, timestamp,
@@ -172,8 +189,11 @@ impl Node for NodeClient {
 /// see it in a block.
 const LEZ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// `lez_core`.
-struct LezClient;
+/// `lez_core`. `refuse`: why nothing may be sent (the attestation failed
+/// its program check), if so.
+struct LezClient {
+    refuse: Option<String>,
+}
 
 impl Lez for LezClient {
     fn send(
@@ -184,6 +204,9 @@ impl Lez for LezClient {
         message: Vec<u8>,
         actor_programs: Vec<String>,
     ) -> Result<Value> {
+        if let Some(why) = &self.refuse {
+            return Err(format!("refused: {why}"));
+        }
         // The first funded signer pays, with the wallet's default fees. The
         // wallet simulates the transaction first and refuses one that would
         // revert; it answers `{ success, tx_hash, error, … }` once the
@@ -272,11 +295,66 @@ struct MoneroAttestationModuleImpl {
     shared: Arc<Mutex<Config>>,
     /// The duties' memory, saved under the persistence path.
     duties: Arc<Mutex<Duties>>,
+    /// The configured attestation's program check, shared with the worker.
+    check: Arc<Mutex<Option<ProgramCheck>>>,
     worker: bool,
 }
 
-fn chain_of(config: &Config) -> MoneroAttestation<NodeClient, LezClient> {
-    MoneroAttestation { node: NodeClient { network: config.network.clone() }, lez: LezClient, config: config.clone() }
+/// The program check of `config`'s attestation: the one in `slot` if it is
+/// for the same attestation and settings and settled, else a new one, kept.
+/// None if no attestation is configured.
+fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<ProgramCheck> {
+    if config.attestation.is_empty() {
+        return None;
+    }
+    let mut slot = slot.lock().ok()?;
+    if let Some(c) = slot.as_ref().filter(|c| c.is_for(config) && c.settled()) {
+        return Some(c.clone());
+    }
+    let program = config.attestation().ok()?;
+    let c = match program_check::check(&LezClient { refuse: None }, &program, config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("monero_attestation_module: program check: {e}");
+            return None;
+        }
+    };
+    if c.settled() && slot.as_ref() != Some(&c) {
+        if c.ok {
+            eprintln!(
+                "monero_attestation_module: attestation {} verified: image id {} ({}), immutable {}{}",
+                c.program,
+                c.expected,
+                c.expected_from,
+                c.immutable.unwrap_or(false),
+                if c.allow_mutable { " (allowMutable: a devnet)" } else { "" }
+            );
+        } else {
+            eprintln!("monero_attestation_module: attestation refused: {}", c.reason);
+        }
+    }
+    *slot = Some(c.clone());
+    Some(c)
+}
+
+/// What sends must say: why they are refused, if they are.
+fn refusal(check: &Option<ProgramCheck>, config: &Config) -> Option<String> {
+    if config.attestation.is_empty() {
+        return None;
+    }
+    match check {
+        Some(c) if c.ok => None,
+        Some(c) => Some(c.reason.clone()),
+        None => Some("the attestation program is not checked yet".into()),
+    }
+}
+
+fn chain_of(config: &Config, check: &Option<ProgramCheck>) -> MoneroAttestation<NodeClient, LezClient> {
+    MoneroAttestation {
+        node: NodeClient { network: config.network.clone() },
+        lez: LezClient { refuse: refusal(check, config) },
+        config: config.clone(),
+    }
 }
 
 /// Announce what the duties did.
@@ -291,7 +369,11 @@ fn emit(events: &[DutyEvent]) {
 
 /// One pass of the duties, if there is anything to do: relaying or
 /// watching on, or a dispute open.
-fn tick_once(config: &Config, duties: &Mutex<Duties>) -> Result<(Vec<DutyEvent>, Vec<String>)> {
+fn tick_once(
+    config: &Config,
+    duties: &Mutex<Duties>,
+    check: &Mutex<Option<ProgramCheck>>,
+) -> Result<(Vec<DutyEvent>, Vec<String>)> {
     if config.attestation.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -301,12 +383,13 @@ fn tick_once(config: &Config, duties: &Mutex<Duties>) -> Result<(Vec<DutyEvent>,
     if !(config.auto_relay || config.auto_watch || open || owns) {
         return Ok((Vec::new(), Vec::new()));
     }
-    Ok(chain_of(config).tick(&mut d))
+    let check = ensure_check(config, check);
+    Ok(chain_of(config, &check).tick(&mut d))
 }
 
 impl MoneroAttestationModuleImpl {
     fn chain(&self) -> MoneroAttestation<NodeClient, LezClient> {
-        chain_of(&self.config)
+        chain_of(&self.config, &ensure_check(&self.config, &self.check))
     }
 
     /// `f` on the duties.
@@ -366,6 +449,9 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         *self.shared.lock().expect("not poisoned") = self.config.clone();
         // Disputes survive a restart: the duties are saved on every move.
         *self.duties.lock().expect("not poisoned") = Duties::load(Some(base.join("duties.json")));
+        // The attestation's program check, once LEZ answers (again on each
+        // call until it does).
+        ensure_check(&self.config, &self.check);
         if self.config.auto_relay || self.config.auto_watch {
             eprintln!(
                 "monero_attestation_module: account {} signs on its own (autoRelay {}, autoWatch {}): a hot wallet",
@@ -374,14 +460,14 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         }
         if !self.worker {
             self.worker = true;
-            let (shared, duties) = (Arc::clone(&self.shared), Arc::clone(&self.duties));
+            let (shared, duties, check) = (Arc::clone(&self.shared), Arc::clone(&self.duties), Arc::clone(&self.check));
             std::thread::spawn(move || loop {
                 std::thread::sleep(TICK);
                 let config = match shared.lock() {
                     Ok(c) => c.clone(),
                     Err(_) => return,
                 };
-                match tick_once(&config, &duties) {
+                match tick_once(&config, &duties, &check) {
                     Ok((events, errors)) => {
                         emit(&events);
                         for e in errors {
@@ -411,11 +497,15 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             *shared = config.clone();
         }
         self.config = config;
-        ok(Value::Null)
+        reply(json_of(&ensure_check(&self.config, &self.check)))
     }
 
     fn get_config(&mut self) -> String {
         reply(serde_json::to_value(&self.config).map_err(|e| e.to_string()))
+    }
+
+    fn program_check(&mut self) -> String {
+        reply(json_of(&ensure_check(&self.config, &self.check)))
     }
 
     fn height(&mut self) -> String {
@@ -457,11 +547,15 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
 
     fn attestation(&mut self, program: String) -> String {
         let run = || {
+            let configured = program.is_empty();
             let program = self.program(&program)?;
             let head = self.chain().head(&program)?;
             let mut v = json_of(&head)?;
             v["program"] = Value::String(hex::encode(program));
             v["configHash"] = Value::String(hex::encode(head.config.hash()));
+            if configured {
+                v["programCheck"] = json_of(&ensure_check(&self.config, &self.check))?;
+            }
             Ok(v)
         };
         reply(run())

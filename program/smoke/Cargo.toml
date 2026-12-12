@@ -11,7 +11,7 @@ name = "attestation_smoke"
 path = "src/main.rs"
 
 [dependencies]
-monero-attestation-types = { path = "../../crates/monero-attestation-types", features = ["devnet"] }
+monero-attestation-types = { path = "../../crates/monero-attestation-types", features = ["devnet", "loader"] }
 monero-lightclient = { path = "../../crates/monero-lightclient" }
 monero-randomx = { path = "../../crates/monero-randomx", features = ["fraud-proof"] }
 # The module's duties (relaying, watching, disputes), driven in process by

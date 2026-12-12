@@ -72,8 +72,8 @@ jobs:
         run: |
           cargo build --release --locked -p monero-attestation-methods
           id=$(target/release/image_id)
-          shipped=$(sed -n 's/^pub const ATTESTATION_IMAGE_ID: &str = "\([0-9a-f]*\)";/\1/p' ../module/rust-lib/src/program_check.rs)
           echo "reproducible image id: $id" | tee -a "$GITHUB_STEP_SUMMARY"
+          shipped=$(sed -n 's/^pub const ATTESTATION_IMAGE_ID: &str = "\([0-9a-f]*\)";/\1/p' ../module/rust-lib/src/program_check.rs)
           echo "monero_attestation_module ships: $shipped" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$id" = "$shipped" ] || { echo "::error::module/rust-lib/src/program_check.rs ATTESTATION_IMAGE_ID is not this build's"; exit 1; }
 
