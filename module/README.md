@@ -54,7 +54,12 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   where it places the transaction (`{ blockHash, height, timestamp,
   confirmations }`) or null and `attestedError`;
   `checkpoint(top, max_fork_depth)`: the tip and the borsh an attestation
-  program's `Initialize` carries.
+  program's `Initialize` carries; `initialize(checkpoint, pow)` sends it, as the
+  configured account (anyone may): `checkpoint` that borsh as hex, or empty for
+  the node's last block with a fork bound of 100, `pow` `unchecked` (a
+  devnet's) or a `PowMode` as JSON; the message goes to the account's own
+  actor, which hands it to the root, because `lez_core` cannot attach the
+  root PDA's evidence. Returns the checkpoint's tip `{ height, hash }`.
 * Attestations: `attestation(program)` (hex, or empty for the configured
   one): its root (the tip and fork bound, `chain`; its published `config`;
   its `stalls` history), with `program` and `configHash`, the hash a program

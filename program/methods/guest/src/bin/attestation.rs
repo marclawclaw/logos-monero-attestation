@@ -43,6 +43,15 @@ fn handle_message(input: &ReceiveInput, message: AttestationMessage) -> Response
             return record(input, root_actor, &key, expect, Some(write))
         }
         AttestationMessage::Check { key, value } => return record(input, root_actor, &key, value, None),
+        AttestationMessage::Initialize { .. } if input.receiver != root_actor => {
+            // Sent to a signer's own actor, which the transaction admits, the
+            // message goes on to the root by naming its seed: the root, with
+            // no account yet, is admitted by that, as each record is, so a
+            // sender that cannot attach the root PDA's evidence (the Logos
+            // core module's generic send) initializes the attestation.
+            return Response::keep_state()
+                .send(SyncMessage::new(root_actor, &message).with_pda_seeds([PdaSeed::new(state_seed())]));
+        }
         AttestationMessage::AdmitBurnSink => {
             assert_eq!(input.from, Some(root_actor), "attestation: the burn sink takes messages from the root alone");
             assert!(input.is_authorized(), "attestation: the root must name the burn sink's seed");

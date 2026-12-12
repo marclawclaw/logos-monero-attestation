@@ -27,8 +27,9 @@ use serde_json::{json, Value};
 use crate::{
     duties::{Duties, DutyEvent},
     program_check::{self, ProgramCheck},
-    view, Config, Evidence, Lez, MoneroAttestation, Node, Result,
+    view, Checkpoint, Config, Evidence, Lez, MoneroAttestation, Node, Result,
 };
+use monero_attestation_types::PowMode;
 
 /// How often the worker runs the duties.
 const TICK: Duration = Duration::from_secs(20);
@@ -78,6 +79,14 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// blocks: its tip, and its borsh (hex), as the attestation program's
     /// `Initialize` carries it.
     fn checkpoint(&mut self, top: u64, max_fork_depth: u64) -> String;
+    /// Start the configured attestation program, once, as the configured
+    /// account (anyone may): from `checkpoint` (borsh, hex, as `checkpoint`
+    /// gives it), or, if empty, from the node's tip (the last block, with
+    /// 100 blocks' fork bound), with proofs of work checked as `pow` says:
+    /// `unchecked` (a devnet's: nothing proves the headers) or a JSON
+    /// `PowMode` (`{ "FraudProof": { … } }`). Refused until the program
+    /// passes its check. `{ height, hash }`: the checkpoint's tip.
+    fn initialize(&mut self, checkpoint: String, pow: String) -> String;
 
     /// An attestation program's root (`program` in hex, or empty for the
     /// configured one): its tip (`chain`), its published config and its
@@ -570,6 +579,30 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
                 "maxForkDepth": cp.max_fork_depth,
                 "borsh": hex::encode(borsh::to_vec(&cp).map_err(|e| e.to_string())?),
             }))
+        };
+        reply(run())
+    }
+
+    fn initialize(&mut self, checkpoint: String, pow: String) -> String {
+        let run = || -> Result<Value> {
+            let pow: PowMode = if pow.trim().eq_ignore_ascii_case("unchecked") {
+                PowMode::Unchecked
+            } else {
+                serde_json::from_str(&pow).map_err(|e| format!("pow: {e} (unchecked, or a PowMode as JSON)"))?
+            };
+            let chain = self.chain();
+            let cp = match Some(checkpoint.trim()).filter(|c| !c.is_empty()) {
+                Some(hex_cp) => hex::decode(hex_cp.trim()).map_err(|e| format!("checkpoint: {e}"))?,
+                // The node's last block: its height counts the blocks.
+                None => {
+                    let top = chain.height()?.checked_sub(1).ok_or("the node has no blocks")?;
+                    borsh::to_vec(&chain.checkpoint(top, 100)?).map_err(|e| e.to_string())?
+                }
+            };
+            let tip: Checkpoint = borsh::from_slice(&cp).map_err(|e| format!("checkpoint: {e}"))?;
+            let tip = tip.entries.last().ok_or("an empty checkpoint")?;
+            chain.initialize(&cp, pow)?;
+            Ok(json!({ "height": tip.height, "hash": hex::encode(tip.hash) }))
         };
         reply(run())
     }

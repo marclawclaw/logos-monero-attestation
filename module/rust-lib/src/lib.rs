@@ -41,7 +41,7 @@ use std::collections::BTreeSet;
 use borsh::{BorshDeserialize, BorshSerialize};
 use monero_attestation_types::{
     claim_key, claims_at_key, dry_run, main_key, pending_key, record_account, stake_key, AttestationMessage, ClaimId,
-    ClaimState, PendingBlock, Work, WorkClaim,
+    ClaimState, PendingBlock, PowMode, Work, WorkClaim,
 };
 pub use monero_attestation_types::{state_account, AccountId, AttestationHead, Checkpoint, Stake, StakeStatus};
 pub use monero_lightclient::{
@@ -416,6 +416,32 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             dry_run(&head, |key| self.record_of(attestation, key), |a| a.verify_inclusion(tx_hash, inclusion))
                 .map_err(|e| format!("dry run: {e:?}"))?;
         placed.map_err(|e| format!("the attestation does not place it: {e:?}"))
+    }
+
+    /// Start the configured attestation program, once, from `checkpoint`
+    /// (borsh of a [`Checkpoint`], as [`Self::checkpoint`] gives it) with
+    /// proofs of work checked as `pow` says. Anyone may; the configured
+    /// account sends it. Its own actor takes the message and hands it to the
+    /// attestation's root by naming the root's seed, which admits the root:
+    /// `lez_core`'s generic send cannot attach the root PDA's evidence the
+    /// program would otherwise need. The records the checkpoint starts with
+    /// are declared with it.
+    pub fn initialize(&self, checkpoint: &[u8], pow: PowMode) -> Result<()> {
+        let attestation = self.config.attestation()?;
+        let caller = self.config.account_id()?;
+        let root = state_account(&attestation);
+        if self.actor_state(&root, &attestation)?.is_some() {
+            return Err(format!("the attestation {} is initialized already", hex::encode(attestation)));
+        }
+        let now = self.lez.now_ms()?;
+        let cp: Checkpoint = borsh::from_slice(checkpoint).map_err(|e| format!("checkpoint: {e}"))?;
+        let started = cp.start(pow, now).map_err(|e| format!("refused: {e:?}"))?;
+        let mut actors = vec![(caller, attestation, true), (root, attestation, false)];
+        actors.extend(
+            started.records().into_iter().map(|(key, _)| (record_account(&attestation, &key), attestation, false)),
+        );
+        self.send(actors, &AttestationMessage::Initialize { checkpoint: checkpoint.to_vec(), now, pow })?;
+        Ok(())
     }
 
     /// Submit the block header at `height` to the configured attestation
