@@ -29,7 +29,10 @@ v0.3.4 (2026-12-12): the module reads what an attestation holds at each
 height, `headers(program, from, to)`: the main chain's block there if
 final, and the pending header claims there with their relayer and
 challenge window, for an app that shows Monero's chain beside the attested
-one (zXMR's Relay page). Module only: the crates and the guest are v0.3.1's.
+one (zXMR's Relay page); and pushes the headers it lacks up to a height
+then stops, `push_headers(to_height)`: a relayer's "push missing headers"
+by hand, beside `autoRelay`. Module only: the crates and the guest are
+v0.3.1's.
 v0.3.3 (2026-12-12): the module pays the fees of the messages no account
 signs. `FinalizeAll`, `Finalize`, `Timeout`, `Withdraw`, `CloseDispute`
 and `DropClaim` carry no signer, and v0.3.2 left `lez_core` to pick the
@@ -463,6 +466,7 @@ strings:
 | `checkpoint(top, max_fork_depth)` | The 735-block checkpoint an attestation's `Initialize` carries, as borsh hex. |
 | `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash; for the configured one, `programCheck`. |
 | `place(program, txid)` | Where an attestation places a transaction, as a program reading it would see it. |
+| `push_headers(to_height)` | Push the headers the attestation lacks up to `to_height` (capped at the node's tip), then stop: `ClaimHeaders` in the config's batches on a `FraudProof` attestation (staked first; the duties finalize them), `Submit` on an `Unchecked` one. Refused while `autoRelay` is on. `{ from, to }`, the heights pushed, `[from, to)`. |
 | `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each. |
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
 | `set_acts_for(acts_for)` | Name the account the configured account relays for (hex, or empty for none), in its stake record on the configured attestation. |
@@ -665,7 +669,8 @@ Where it came from:
 * **No redeploy:** the guest is unchanged, and so are the crates.
 * **Dependencies:** `tag = "v0.3.4"` for all three, or keep the crates at
   v0.3.1 to v0.3.3; a Basecamp app pins the module at v0.3.4.
-* **A new call,** `headers(program, from, to)`: nothing else changes.
+* **New calls,** `headers(program, from, to)` and `push_headers(to_height)`:
+  nothing else changes.
 
 ## Moving from v0.3.2 to v0.3.3
 
