@@ -24,10 +24,13 @@ Every method returns `{ "ok": true, "result": … }` or `{ "ok": false, "error":
 Values are serde's JSON of the Rust types with `u128`s as decimal strings and
 bytes (hashes, accounts, headers) as hex (`src/view.rs`).
 
-* Config: `configure({ network, account, attestation })` (network
-  `mainnet`|`stagenet`|`testnet`|`regtest`; `account`, the LEZ account that
-  signs relayed headers, and `attestation`, the program `relay` feeds and
-  `attestation("")` reads, in hex; either may be empty), `get_config`.
+* Config: `configure({ network, account, attestation, autoRelay,
+  autoWatch, batch })` (network `mainnet`|`stagenet`|`testnet`|`regtest`;
+  `account`, the LEZ account that signs relayed headers, claims and dispute
+  moves, and `attestation`, the program `relay` feeds and `attestation("")`
+  reads, in hex; either may be empty; `autoRelay` and `autoWatch`, off by
+  default: below; `batch`, headers per `ClaimHeaders`, 0 for 8, at most
+  16), `get_config`.
 * From the node: `height()`; `block(height)` (`{ height, hash, header,
   txRoot, txHashes }`, the miner transaction first); `evidence(txid)`: the
   pruned transaction (`tx`), its place in its block (`inclusion`: header,
@@ -63,6 +66,47 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   relaying (zXMR's markets and vaults) lists its relayers on its own
   records, and counts a relayer only when both name each other.
 
+* Fraud-proof duties (a `FraudProof` attestation's; `src/duties.rs`,
+  design in [docs/fraud-proofs.md](../docs/fraud-proofs.md#watching-and-disputes-in-the-module)):
+  * `stake()`, `unstake()`, `withdraw()`: the configured account's stake
+    on the configured attestation (`{ amount }` for stake and withdraw).
+  * With `autoRelay`, a worker (every 20 s) claims the node's next headers
+    in one `ClaimHeaders` (claiming the seed's cache first), finalizes
+    them with `FinalizeAll` once their windows have run, and **defends**
+    them: it bisects with its own RandomX run, sends the one-step witness,
+    and claims the bond of a challenger past its deadline. On an
+    `Unchecked` attestation it submits headers instead.
+  * With `autoWatch`, the worker checks every pending claim against
+    RandomX and the node and emits `fraud_detected` (an entry of
+    `suspicious_headers`) once per false claim. It never challenges.
+  * `suspicious_headers(program)` (hex, or empty): `[{ program, claimHash,
+    kind, height, blockHash, relayer, reason, challengeable,
+    challengeClaim, windowEndsAt, challengeBond, challengers }]`. `reason`
+    is `invalid_pow` or `invalid_cache` (challengeable), `forged_cache`
+    (challenge `challengeClaim`, its cache claim) or `not_on_main_chain`
+    (a valid proof of work off the node's chain: not challengeable, no
+    fraud proof can show it; the attestation's heaviest-chain rule and
+    fork bound handle it).
+  * `challenge(program, claim)`: **a person's call, never the module's
+    own.** It posts the challenger's bond from the configured account and
+    is refused unless the module finds the claim false. From then on the
+    module plays every round of the dispute itself, until it is won, lost
+    or closed: the person agreed to the dispute by starting it. **A round
+    missed forfeits the bond**: if the module is stopped, or cannot reach
+    LEZ, past a move's deadline (the attestation's response window), the
+    claimant wins by timeout. Returns the dispute's status.
+  * `dispute_status(program, claim)`, `disputes()`: `{ program, claim,
+    challenger, role (challenger|claimant), outcome
+    (open|won|lost|closed), rounds, roundsLeft, height, blockHash, reason,
+    lo, hi, turn (ours|theirs), deadline, bond, note }`. A
+    `dispute_changed` event carries it on every move.
+  * `tick()`: run the duties now; `{ events, errors }`.
+  * Disputes survive a restart: the duties save `duties.json` in the
+    instance's persistence directory on every move.
+  * An account the module signs with on its own (`autoRelay`, or any
+    dispute) is a **hot wallet**: the stake, and a bond, are at risk if it
+    misbehaves or stops.
+
 A header is sent as a `Submit` to the attestation's root: a dry run of
 `Attestation::submit_header` on the records fetched from LEZ gives the claims
 it carries, and the transaction declares the root, the account (signing) and
@@ -85,16 +129,13 @@ Planned, as zXMR moves to this module (its own `evidence`, `checkpoint`,
 
 ## Not done
 
-* **A watcher.** With fraud proofs ([stage 4](../docs/fraud-proofs.md)), a
-  watcher compares the attestation's headers with its node's chain and
-  challenges a false one within the challenge window. It belongs here: the
-  module already reads the node and the attestation's records
-  (`MoneroAttestation::record`). It is not built, and the devnet attestation
-  this module talks to checks no proof of work and takes no challenges.
-* **Relaying to a `FraudProof` attestation.** `relay` sends `Submit`s,
-  which only an `Unchecked` attestation takes. Staking, `ClaimHeaders` and
-  `FinalizeAll` are sent by `attestation_smoke` (`program/smoke`), not yet
-  by this module.
+* **A run against a sequencer.** The duties are tested in process
+  (`tests/duties.rs`, and `attestation_smoke duties` on LEZ's state
+  machine with the real guest), not yet through `lez_core` against a
+  local sequencer.
+* **A private one-step.** The module sends the one-step publicly
+  (`OneStep`); proving it privately (`ProveStep`, cheaper at high fees)
+  is `attestation_smoke private-step`'s.
 * No catalogue has the module yet: CI builds the `.lgx`.
 
 ## Build and test

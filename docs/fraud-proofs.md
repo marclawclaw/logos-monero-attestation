@@ -406,6 +406,84 @@ about 2 seconds of CPU per run, plus its fees and bond.
 at the floor (measured), once per seed epoch (2048 blocks, about 2.8 days):
 about 0.03% of relaying the epoch's headers.
 
+## Watching and disputes in the module
+
+The design's off-chain half: `monero_attestation_module` does a relayer's
+and a watcher's work (`src/duties.rs`; its calls and events are in
+[module/README.md](../module/README.md)). The verification is safe when, for
+every claim's challenge window, at least one honest watcher is online,
+holds a bond's worth of LEZ's native token to challenge with, and LEZ does
+not censor its moves for a whole response window. A worker runs the
+module's duties every 20 s:
+
+* **Relaying** (`autoRelay`): stake once (`stake`, a person's call: it
+  moves the stake out of the account), then claim the node's next headers
+  in one `ClaimHeaders` (8 by default, at most 16), claiming the seed's
+  cache first; finalize them (`FinalizeAll`) once their windows have run;
+  and defend every dispute on them: bisect with its own run's roots, send
+  the one-step witness, and claim a challenger's bond by `Timeout`. The
+  account signs on its own, so it is a hot wallet: it holds the stake at
+  risk.
+* **Detection** (`autoWatch`): every pending claim within the fork bound
+  below the attestation's tip and above it, and every cache claim, is
+  checked once against the module's own RandomX run (the pure-Rust step
+  machine, so detection needs no C++ library) and the node's chain. The
+  program keeps two index records for this (claims by height, and each
+  claim's open challengers), as LEZ gives no way to list accounts. A false
+  claim gets a reason and a `fraud_detected` event, once:
+  * `invalid_pow`: the header's RandomX hash (or its step count) is not
+    the true one. Challengeable.
+  * `invalid_cache`: a cache claim whose commitments are not the seed's.
+    Challengeable.
+  * `forged_cache`: a header that names a forged cache claim. Challenge
+    the cache claim: its rejection drops the header claim with it.
+  * `not_on_main_chain`: the hash is true but the block is not the node's
+    at that height, an orphan or a private fork. **No fraud proof can
+    show this**, so it is not challengeable: a dispute would lose the bond.
+    The attestation's fork choice handles it: a valid fork block can become
+    final, but only on a fork, and joins the main chain only if its chain
+    is heavier; `max_fork_depth` bounds how deep a reorganization may
+    reach. A deeper private chain with real work is the trust assumption's
+    limit, as for any light client.
+* **Challenging is a person's decision.** The module never challenges on
+  its own. A person (the app's Relay page) calls `challenge(program,
+  claim)`, which posts the challenger's bond and is refused unless the
+  module finds the claim false (`invalid_pow` or `invalid_cache`). From
+  then on the module plays every round itself: the person agreed to the
+  dispute by starting it. A round missed (the module stopped, or could not
+  reach LEZ, past a deadline of the response window) **forfeits the
+  bond**. When the claim closes through another dispute first, the module
+  takes the bond back (`CloseDispute`).
+* **Restarts.** The duties' state (own pending claims, cache claims,
+  disputes, claims announced) is saved on every move, under the module's
+  persistence path; the disputes resume from it and from the program's
+  records. A run is rebuilt from the claim (seconds for a hash; the cache
+  part takes about 2 s and 256 MiB).
+
+### Disputes measured in process
+
+`attestation_smoke duties` (LEZ v0.4.1's state machine, split 16, the
+v0.3.0 guest): every message of a dispute, against the caps of 10M cycles
+and 1 MB per transaction. Fee units at the floor: 8 × (cycles + bytes).
+
+| Message | Records | Cycles | Bytes | Fee at the floor |
+|---|---:|---:|---:|---:|
+| `Challenge` a header claim | 7 | 0.28M | 2.3 KB | 2.27M |
+| `Bisect`, 15 roots / 3 roots | 2 | 0.12M / 0.10M | 1.8 / 1.4 KB | 0.95M / 0.85M |
+| `Choose` | 2 | 0.13M / 0.11M | 1.8 / 1.4 KB | 1.02M / 0.87M |
+| `OneStep`, hash chunk convicting (slash, payout, burn) | 8 | 2.17M | 22.8 KB | 17.57M |
+| `OneStep`, an early step (1000) proving the claim (bond to the claimant) | 3 | 0.26M | 4.8 KB | 2.08M |
+| `Timeout` (claimant missed: slash, payout, burn) | 9 | 0.34M | 2.5 KB | 2.70M |
+| `CloseDispute` (bond back) | 3 | 0.12M | 1.1 KB | 0.95M |
+| `DropClaim` (a slashed relayer's child claim) | 6 | 0.22M | 1.8 KB | 1.77M |
+
+The costliest one-step of any kind is the hash chunk, 2.49M cycles with
+the attestation's records (loop end: 41.7 KB), both on a sequencer at
+v0.1 ([economics](#economics)): a quarter of the cycle cap and 4% of a
+transaction. The burn now also admits the sink (`AdmitBurnSink`, one more
+guest run, about 30k cycles), as LEZ v0.4.1 lets a transfer credit a new
+account only when it is admitted in the same transaction.
+
 ## What the bridge sees
 
 The bridge does not change. The attestation shows markets only **final**
@@ -473,6 +551,21 @@ The attestation config gains:
    dropped; disputes steered to true steps go to the claimant; the true
    header finalizes and its relayer withdraws. Every message is measured
    ([economics](#economics)).
-4. **The watcher:** in the core module, it follows Monero, checks pending
-   claims, challenges and answers disputes. Then a smoke run on a local
-   sequencer with a forged header that is caught.
+4. **The watcher and relaying in the module** (`monero_attestation_module`,
+   `src/duties.rs`): it claims the node's headers in batches, finalizes
+   them and defends them; it checks every pending claim against RandomX and
+   the node and announces the false ones; once a **person** challenges one,
+   it plays the dispute to the end ([Watching](#watching-and-disputes-in-the-module)).
+   **Done (v0.3.0):** in process on LEZ v0.4.1's state machine
+   (`attestation_smoke duties`, run by CI), with two module instances and
+   real RandomX: a relayer claims and finalizes two batches and wins its
+   bond back from a wrongful challenger by defending on its own; a forged
+   header is found (`invalid_pow`), its forged child with a valid proof of
+   work is reported as `not_on_main_chain` and not challengeable, the
+   watcher refuses to challenge a true claim, and once challenged plays 6
+   rounds (its state reloaded from disk midway) until the forger's own
+   witness convicts it: slashed, half burnt, half to the watcher; a second
+   forger that never answers loses by `Timeout`. Every message stays under
+   LEZ's caps ([measured](#disputes-measured-in-process)). Not yet run on a
+   sequencer: the module's `lez_core` path (`send_generic_public_transaction`)
+   is the same one its `Unchecked` relaying uses.
