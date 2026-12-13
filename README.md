@@ -25,6 +25,15 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.7 (2026-12-13): the module sends no transaction for a dispute unless
+the user agrees. Until now its duties defended the account's claims and
+played the disputes it had started, every 20 seconds, with no setting.
+Now that is `autoDefend`, off by default (`set_auto_defend(enabled)`, or
+`configure`): with it off the duties only read the disputes, and `awaiting()`
+lists what each awaits (the move, its deadline, the account that would
+sign) for a person to answer with `respond(program, claim, challenger)`, one
+transaction. With it on, the duties answer as before. `autoRelay` no longer
+defends. The guest and the crates are v0.3.5's and v0.3.4's: no redeploy.
 v0.3.6 (2026-12-12): the module no longer locks up when a call comes in
 while its duties are sending. The duties' worker holds them for a whole
 pass, and a pass waits on `lez_core`, whose answers reach the module
@@ -479,7 +488,7 @@ strings:
 
 | Call | What |
 |---|---|
-| `configure({ network, account, attestation, autoRelay, autoWatch, batch, expectedImageId, allowMutable })`, `get_config()` | The node's network, the LEZ account that signs relayed headers, the attestation program to relay to and read; whether to relay and to watch on its own, and the headers per claim; for a devnet's own build, its image id and whether a mutable program is accepted ([How to verify the attestation program on LEZ](#how-to-verify-the-attestation-program-on-lez)). `configure` returns the program check. |
+| `configure({ network, account, attestation, autoRelay, autoDefend, autoWatch, batch, expectedImageId, allowMutable })`, `get_config()` | The node's network, the LEZ account that signs relayed headers, the attestation program to relay to and read; whether to relay, to answer disputes and to watch on its own, and the headers per claim; for a devnet's own build, its image id and whether a mutable program is accepted ([How to verify the attestation program on LEZ](#how-to-verify-the-attestation-program-on-lez)). `configure` returns the program check. |
 | `program_check()` | Whether the configured attestation is the reviewed build and immutable: `ok`, `code`, `reason`, `imageId`, `expected`, `expectedFrom`, `immutable`, `allowMutable`. Until it is `ok` the module sends nothing to it. |
 | `height()`, `block(height)` | From the node: its height; a block's hash, header, transaction root and hashes. |
 | `evidence(txid)` | A transaction's pruned form, its inclusion proof, height and node confirmations, all of it as borsh hex, and where the configured attestation places it (`attested`). |
@@ -493,8 +502,11 @@ strings:
 | `stake()`, `unstake()`, `withdraw()` | The configured account's stake on the configured `FraudProof` attestation. |
 | `headers(program, from, to)` | What an attestation holds at each height from `from` to `to` (at most 32): `block` (its main-chain block's hash and timestamp, if final) and `claims` (the pending header claims there: `claim`, `hash`, `timestamp`, `relayer`, `ours`, `claimedAt`, `windowEndsAt`, `disputes`). A final block's claim record goes when it is finalized, so who relayed it is not kept. |
 | `suspicious_headers(program)` | The pending claims the module finds false: `claimHash`, `height`, `relayer`, `reason` (`invalid_pow`, `invalid_cache`, `forged_cache`, `not_on_main_chain`), `challengeable`, `windowEndsAt`, `challengeBond`, `challengers`. |
-| `challenge(program, claim)` | A person's call: post the bond and start a dispute, which the module then plays to the end. Refused unless the module finds the claim false. |
-| `dispute_status(program, claim)`, `disputes()` | The configured account's disputes: role, outcome, rounds, range, whose turn, deadline, bond. |
+| `set_auto_defend(enabled)` | Switch `autoDefend` alone and save it. |
+| `challenge(program, claim)` | A person's call: post the bond and start a dispute, which the module then plays to the end if `autoDefend` is on (else a person answers each move). Refused unless the module finds the claim false. |
+| `dispute_status(program, claim)`, `disputes()` | The configured account's disputes: role, outcome, rounds, range, whose turn, deadline, bond, `move` (the move it awaits from the account, if any). |
+| `awaiting()` | The open disputes that await a move from the account: the dispute, `move`, `deadline`, `now`, `timeLeft`, `account`. |
+| `respond(program, claim, challenger)` | A person's call: make the next move in a dispute as the configured account, one transaction. `{ move, dispute }`. |
 | `tick()` | Run the duties now (a worker runs them every 20 s). Events: `fraud_detected`, `dispute_changed`. |
 
 ## How to verify the attestation program on LEZ
@@ -684,6 +696,21 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.6 to v0.3.7
+
+* **No redeploy:** the guest is v0.3.5's, and the crates are unchanged.
+* **Dependencies:** a Basecamp app pins the module at v0.3.7.
+* **Behaviour change: `autoDefend`, off by default.** v0.3.6 and before
+  defended the account's claims and played its challenges on every pass,
+  whatever the config. A module upgraded to v0.3.7 does so only with
+  `autoDefend` on: **a relayer that wants its claims defended, and a
+  challenger that wants its challenge played to the end, must switch it on**
+  (`set_auto_defend(true)`), or answer each move itself. A move missed past
+  its deadline forfeits the stake or the bond.
+* **New calls:** `set_auto_defend(enabled)`, `awaiting()` and
+  `respond(program, claim, challenger)`; `dispute_status` and `disputes`
+  gain `move`. `respond` answers `busy: …` while the duties' pass runs.
 
 ## Moving from v0.3.5 to v0.3.6
 

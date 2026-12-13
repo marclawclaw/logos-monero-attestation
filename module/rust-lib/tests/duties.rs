@@ -363,6 +363,7 @@ fn the_duties_find_a_forged_header_and_play_the_disputes() {
             attestation: hex::encode(ATT),
             auto_relay: relay,
             auto_watch: watch,
+            auto_defend: true,
             batch: 2,
             ..Config::default()
         },
@@ -592,6 +593,7 @@ fn duties_survive_a_restart() {
         block: Some((7, [6; 32])),
         reason: Some("invalid_pow".into()),
         note: "chose [0, 10]".into(),
+        due: None,
     });
     d.save().unwrap();
     assert_eq!(Duties::load(Some(path)).state, d.state);
@@ -652,4 +654,155 @@ fn push_headers_claims_up_to_a_height_then_stops() {
     assert_eq!(rm.push_headers(&mut d, tip.height + 100).unwrap(), (tip.height + 4, tip.height + 7));
     let hs = rm.headers(&ATT, tip.height + 1, tip.height + 6).unwrap();
     assert!(hs.iter().all(|h| h.claims.len() == 1 && h.claims[0].relayer == r), "{hs:?}");
+}
+
+/// The moves of a dispute among the messages run.
+fn dispute_moves(lez: &FraudLez) -> Vec<String> {
+    let moves = ["Bisect", "OneStep", "Choose", "Timeout", "CloseDispute"];
+    lez.s.borrow().log.iter().filter(|l| moves.contains(&l.as_str())).cloned().collect()
+}
+
+#[test]
+fn disputes_are_answered_on_their_own_only_with_auto_defend() {
+    assert!(!Config::default().auto_defend, "off by default");
+    let c: Config = serde_json::from_str(r#"{ "network": "mainnet" }"#).unwrap();
+    assert!(!c.auto_defend);
+    let c: Config = serde_json::from_str(r#"{ "autoDefend": true }"#).unwrap();
+    assert!(c.auto_defend);
+    assert_eq!(serde_json::to_value(&c).unwrap()["autoDefend"], json!(true));
+
+    let (r, x) = ([0x61; 32], [0x64; 32]);
+    let mut cp: Checkpoint = devnet::checkpoint();
+    for (i, e) in cp.entries.iter_mut().enumerate() {
+        e.cumulative_difficulty = i as u128 + 1;
+    }
+    let tip = *cp.entries.last().unwrap();
+    let clock = Rc::new(Cell::new(tip.timestamp * 1000 + 1000));
+    let att = cp.start(PowMode::FraudProof(params()), clock.get()).unwrap();
+    let store = Store {
+        root: borsh::to_vec(&att.head()).unwrap(),
+        records: att.records().into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+        balances: [r, x].iter().map(|a| (*a, 10 * STAKE)).collect(),
+        log: Vec::new(),
+    };
+    let lez = FraudLez { s: Rc::new(RefCell::new(store)), clock: clock.clone() };
+    let relay = Rc::new(RefCell::new(Relay::at(&cp)));
+    let node = DevNode {
+        relay: relay.clone(),
+        seeds: cp.seeds.iter().copied().chain(cp.entries.iter().map(|e| (e.height, e.hash))).collect(),
+    };
+    let module = |who: AccountId, relay: bool, defend: bool| MoneroAttestation {
+        node: node.clone(),
+        lez: lez.clone(),
+        config: Config {
+            network: "mainnet".into(),
+            account: hex::encode(who),
+            attestation: hex::encode(ATT),
+            auto_relay: relay,
+            auto_defend: defend,
+            batch: 2,
+            ..Config::default()
+        },
+    };
+    // The relayer relays on its own but answers no dispute on its own.
+    let (rm, rm_auto) = (module(r, true, false), module(r, true, true));
+    let (xm, xm_auto) = (module(x, false, false), module(x, false, true));
+    let mut rd = Duties::load(None);
+    let mut xd = Duties::load(None);
+    rm.stake().unwrap();
+    for _ in 0..3 {
+        relay.borrow_mut().next(&[]);
+    }
+    clock.set(clock.get() + 3 * devnet::BLOCK_TIME * 1000);
+    tick(&rm, &mut rd);
+    let first = rd.state.own.iter().find(|c| c.block.is_some_and(|b| b.0 == tip.height + 1)).unwrap();
+    let (first, first_block) = (first.id, first.block);
+    assert!(rm.awaiting(&rd).unwrap().as_array().unwrap().is_empty());
+
+    // A challenger (by hand) challenges the relayer's true first claim.
+    let now = clock.get();
+    let (out, claims) = lez.dry(|a| a.challenge(&x, &first, &RandomX, now));
+    out.unwrap();
+    lez.by_hand(Some(x), true, None, AttestationMessage::Challenge { challenger: x, now, claim: first, claims });
+    assert!(dispute_moves(&lez).is_empty());
+
+    // Without auto_defend the duties read the dispute and send nothing,
+    // pass after pass; what awaits is listed, with its deadline.
+    for _ in 0..3 {
+        clock.set(clock.get() + 1000);
+        let events = tick(&rm, &mut rd);
+        assert!(events.len() <= 2, "{events:?}");
+        assert_eq!(rd.state.disputes.len(), 1);
+        assert!(dispute_moves(&lez).is_empty(), "{:?}", dispute_moves(&lez));
+    }
+    let due = rm.awaiting(&rd).unwrap();
+    let due = due.as_array().unwrap();
+    assert_eq!(due.len(), 1, "{due:?}");
+    let d = &due[0];
+    assert_eq!(
+        (d["move"].as_str(), d["role"].as_str(), d["turn"].as_str()),
+        (Some("bisect"), Some("claimant"), Some("ours"))
+    );
+    assert_eq!(d["claim"], json!(hex::encode(first)));
+    assert_eq!(d["account"], json!(hex::encode(r)));
+    assert_eq!(d["height"], json!(first_block.map(|b| b.0)));
+    let (deadline, now_ms, left) =
+        (d["deadline"].as_u64().unwrap(), d["now"].as_u64().unwrap(), d["timeLeft"].as_u64().unwrap());
+    assert_eq!(left, deadline - now_ms);
+    assert!(left > 0 && left <= RESPONSE, "{left}");
+    assert_eq!(rm.dispute_status(&rd, &ATT, &first).unwrap()["move"], json!("bisect"));
+
+    // A person answers: exactly one move, then nothing awaits.
+    assert!(rm.respond(&mut rd, &ATT, &[9; 32], None).is_err(), "no such dispute");
+    let (kind, event) = rm.respond(&mut rd, &ATT, &first, None).unwrap();
+    assert_eq!(kind, duties::MoveKind::Bisect);
+    let DutyEvent::DisputeChanged(v) = event else { panic!() };
+    assert_eq!(v["rounds"], json!(1));
+    assert_eq!(dispute_moves(&lez), vec!["Bisect"]);
+    assert!(rm.awaiting(&rd).unwrap().as_array().unwrap().is_empty());
+    let nothing = rm.respond(&mut rd, &ATT, &first, None).unwrap_err();
+    assert!(nothing.contains("no move is due"), "{nothing}");
+    assert_eq!(dispute_moves(&lez), vec!["Bisect"], "a refused response sends nothing");
+    clock.set(clock.get() + 1000);
+    tick(&rm, &mut rd);
+    assert_eq!(dispute_moves(&lez), vec!["Bisect"]);
+
+    // The challenger's side: x's module started the dispute (its entry, as
+    // `challenge` makes it) and, without auto_defend, does not choose.
+    xd.state.disputes.push(duties::DisputeEntry {
+        program: ATT,
+        claim: first,
+        challenger: x,
+        role: Role::Challenger,
+        outcome: Outcome::Open,
+        rounds: 0,
+        last: None,
+        block: first_block,
+        reason: Some("invalid_pow".into()),
+        note: "challenged: the bond is posted".into(),
+        due: None,
+    });
+    for _ in 0..2 {
+        clock.set(clock.get() + 1000);
+        tick(&xm, &mut xd);
+    }
+    assert_eq!(dispute_moves(&lez), vec!["Bisect"], "no choice without auto_defend");
+    let due = xm.awaiting(&xd).unwrap();
+    assert_eq!(due.as_array().unwrap().len(), 1, "{due}");
+    assert_eq!((due[0]["move"].as_str(), due[0]["role"].as_str()), (Some("choose"), Some("challenger")));
+    assert_eq!(due[0]["account"], json!(hex::encode(x)));
+    let (kind, _) = xm.respond(&mut xd, &ATT, &first, None).unwrap();
+    assert_eq!(kind, duties::MoveKind::Choose);
+    assert_eq!(dispute_moves(&lez), vec!["Bisect", "Choose"]);
+    assert!(xm.awaiting(&xd).unwrap().as_array().unwrap().is_empty());
+
+    // With auto_defend the duties answer as before: the relayer bisects
+    // again, the challenger chooses, each pass.
+    clock.set(clock.get() + 1000);
+    tick(&rm_auto, &mut rd);
+    assert_eq!(dispute_moves(&lez), vec!["Bisect", "Choose", "Bisect"]);
+    clock.set(clock.get() + 1000);
+    tick(&xm_auto, &mut xd);
+    assert_eq!(dispute_moves(&lez), vec!["Bisect", "Choose", "Bisect", "Choose"]);
+    assert!(rm_auto.awaiting(&rd).unwrap().as_array().unwrap().is_empty());
 }
