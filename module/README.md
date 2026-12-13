@@ -25,13 +25,15 @@ Values are serde's JSON of the Rust types with `u128`s as decimal strings and
 bytes (hashes, accounts, headers) as hex (`src/view.rs`).
 
 * Config: `configure({ network, account, attestation, autoRelay,
-  autoWatch, batch })` (network `mainnet`|`stagenet`|`testnet`|`regtest`;
+  autoDefend, autoWatch, batch })` (network `mainnet`|`stagenet`|`testnet`|`regtest`;
   `account`, the LEZ account that signs relayed headers, claims and dispute
   moves, and `attestation`, the program `relay` feeds and `attestation("")`
-  reads, in hex; either may be empty; `autoRelay` and `autoWatch`, off by
-  default: below; `batch`, headers per `ClaimHeaders`, 0 for 8, at most
+  reads, in hex; either may be empty; `autoRelay`, `autoDefend` and
+  `autoWatch`, off by default: below; `batch`, headers per `ClaimHeaders`, 0 for 8, at most
   16; `expectedImageId` and `allowMutable`, for a devnet's own build:
-  below), `get_config`. `configure` returns the program check.
+  below), `get_config`. `configure` returns the program check. `set_auto_defend(enabled)`
+  switches `autoDefend` alone and saves it (`{ autoDefend }`): `configure`
+  replaces the whole config, and a missing flag reads as off.
 * The program check: `program_check()`, also `programCheck` in
   `attestation("")`. Once the attestation is known (startup,
   `configure`), the module reads its header from LEZ's program loader and
@@ -107,10 +109,20 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
     on the configured attestation (`{ amount }` for stake and withdraw).
   * With `autoRelay`, a worker (every 20 s) claims the node's next headers
     in one `ClaimHeaders` (claiming the seed's cache first), finalizes
-    them with `FinalizeAll` once their windows have run, and **defends**
-    them: it bisects with its own RandomX run, sends the one-step witness,
-    and claims the bond of a challenger past its deadline. On an
-    `Unchecked` attestation it submits headers instead.
+    them with `FinalizeAll` once their windows have run. On an `Unchecked`
+    attestation it submits headers instead.
+  * With `autoDefend` (**off by default**), the worker also answers
+    disputes: it **defends** the account's claims (bisects with its own
+    RandomX run, sends the one-step witness, claims the bond of a
+    challenger past its deadline) and plays the disputes the account
+    started (chooses, claims the win of a claimant past its deadline,
+    takes the bond back when the claim closed first). Each move is a LEZ
+    transaction from the account. **Without it, no transaction for a
+    dispute is sent unless a person calls `respond`**: the worker only
+    reads the disputes (a challenge of the account's claim is recorded and
+    announced as `dispute_changed`) and notes the move each awaits. A
+    claim defended too late, or a dispute left past its deadline,
+    forfeits the stake or the bond.
   * With `autoWatch`, the worker checks every pending claim against
     RandomX and the node and emits `fraud_detected` (an entry of
     `suspicious_headers`) once per false claim. It never challenges.
@@ -125,27 +137,48 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   * `challenge(program, claim)`: **a person's call, never the module's
     own.** It posts the challenger's bond from the configured account and
     is refused unless the module finds the claim false. From then on the
-    module plays every round of the dispute itself, until it is won, lost
-    or closed: the person agreed to the dispute by starting it. **A round
-    missed forfeits the bond**: if the module is stopped, or cannot reach
-    LEZ, past a move's deadline (the attestation's response window), the
-    claimant wins by timeout. Returns the dispute's status.
+    module plays every round of the dispute itself if `autoDefend` is on,
+    until it is won, lost or closed; with it off, the person answers each
+    move (`awaiting`, `respond`). **A round missed forfeits the bond**: if
+    the module is stopped, or cannot reach LEZ, or `autoDefend` is off and
+    the person does not respond, past a move's deadline (the attestation's
+    response window), the claimant wins by timeout. Returns the dispute's
+    status.
   * `dispute_status(program, claim)`, `disputes()`: `{ program, claim,
     challenger, role (challenger|claimant), outcome
     (open|won|lost|closed), rounds, roundsLeft, height, blockHash, reason,
-    lo, hi, turn (ours|theirs), deadline, bond, note }`. A
-    `dispute_changed` event carries it on every move.
+    lo, hi, turn (ours|theirs), deadline, bond, note, move }`. `move` is
+    the move the dispute awaits from the account, as the last pass
+    found it: `bisect`, `one_step` (as claimant), `choose` (as
+    challenger), `claim_bond` (a challenger past its deadline), `claim_win`
+    (a claimant past its deadline), `close` (the claim closed first), or
+    null. A `dispute_changed` event carries it on every move.
+  * `awaiting()`: the open disputes that await a move from the account,
+    as the last pass (every 20 s, or `tick`) left them: each as
+    `dispute_status`, with `move`, `deadline` (until when the move can be
+    made without forfeiting: the attestation's clock, ms; null for a
+    claim on the other party's missed deadline), `now`, `timeLeft` (ms)
+    and `account` (the one that would sign). Its claims under challenge,
+    and the challenges it started, whose turn is the account's. Empty
+    with `autoDefend` on.
+  * `respond(program, claim, challenger)`: **a person's call**: make the
+    next move in the dispute on `claim` as the configured account, one
+    transaction. `challenger` (hex) names the dispute if the claim has
+    several, else empty. `{ move, dispute }`; refused if no move is due
+    (e.g. it is the other party's turn). Works with `autoDefend` on or
+    off.
   * `tick()`: run the duties now; `{ events, errors }`.
   * Disputes survive a restart: the duties save `duties.json` in the
     instance's persistence directory on every move.
   * While the module's own pass of the duties runs (it waits for each
-    transaction's block), `challenge`, `push_headers` and `tick` answer
-    `busy: …` at once: try again a few seconds later. `dispute_status` and
-    `disputes` answer meanwhile from the state the last pass left. (A call
+    transaction's block), `challenge`, `push_headers`, `respond` and `tick`
+    answer `busy: …` at once: try again a few seconds later.
+    `dispute_status`, `disputes` and `awaiting` answer meanwhile from the
+    state the last pass left. (A call
     waiting for the pass would wait for good: the pass's `lez_core` answers
     come through the module's main thread, the one the call holds.)
-  * An account the module signs with on its own (`autoRelay`, or any
-    dispute) is a **hot wallet**: the stake, and a bond, are at risk if it
+  * An account the module signs with on its own (`autoRelay` or
+    `autoDefend`) is a **hot wallet**: the stake, and a bond, are at risk if it
     misbehaves or stops.
 
 A header is sent as a `Submit` to the attestation's root: a dry run of

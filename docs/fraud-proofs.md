@@ -423,11 +423,18 @@ module's duties every 20 s:
 * **Relaying** (`autoRelay`): stake once (`stake`, a person's call: it
   moves the stake out of the account), then claim the node's next headers
   in one `ClaimHeaders` (8 by default, at most 16), claiming the seed's
-  cache first; finalize them (`FinalizeAll`) once their windows have run;
-  and defend every dispute on them: bisect with its own run's roots, send
-  the one-step witness, and claim a challenger's bond by `Timeout`. The
-  account signs on its own, so it is a hot wallet: it holds the stake at
-  risk.
+  cache first; finalize them (`FinalizeAll`) once their windows have run.
+  The account signs on its own, so it is a hot wallet: it holds the stake
+  at risk.
+* **Answering disputes** (`autoDefend`, off by default): defend every
+  dispute on the account's claims (bisect with its own run's roots, send
+  the one-step witness, claim a challenger's bond by `Timeout`) and play
+  the ones the account started. Each move is a transaction the account
+  signs on its own, so with it on the account is a hot wallet. With it off
+  the module sends no transaction for a dispute: it reads them, lists what
+  awaits (`awaiting`), and a person makes each move (`respond`). A move
+  missed past its deadline forfeits the stake (a claim) or the bond (a
+  challenge).
 * **Detection** (`autoWatch`): every pending claim within the fork bound
   below the attestation's tip and above it, and every cache claim, is
   checked once against the module's own RandomX run (the pure-Rust step
@@ -453,10 +460,11 @@ module's duties every 20 s:
   its own. A person (the app's Relay page) calls `challenge(program,
   claim)`, which posts the challenger's bond and is refused unless the
   module finds the claim false (`invalid_pow` or `invalid_cache`). From
-  then on the module plays every round itself: the person agreed to the
+  then on the module plays every round itself if `autoDefend` is on (else
+  the person answers each move, `respond`): the person agreed to the
   dispute by starting it. A round missed (the module stopped, or could not
-  reach LEZ, past a deadline of the response window) **forfeits the
-  bond**. When the claim closes through another dispute first, the module
+  reach LEZ, or `autoDefend` is off and no one responded, past a deadline
+  of the response window) **forfeits the bond**. When the claim closes through another dispute first, the module
   takes the bond back (`CloseDispute`).
 * **Restarts.** The duties' state (own pending claims, cache claims,
   disputes, claims announced) is saved on every move, under the module's

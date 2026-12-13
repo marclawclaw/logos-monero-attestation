@@ -11,8 +11,11 @@
 //!
 //! On a `FraudProof` attestation a worker thread runs the duties
 //! ([`crate::duties`]) every [`TICK`]: relaying (`autoRelay`), watching
-//! (`autoWatch`), and the disputes the configured account is party to. It
-//! never challenges: a person does, through `challenge`.
+//! (`autoWatch`), and the disputes the configured account is party to:
+//! answered on its own only with `autoDefend` (off by default), else read,
+//! for a person to answer (`awaiting`, `respond`). It never challenges: a
+//! person does, through `challenge`. No transaction for a dispute is sent
+//! without `autoDefend` or a person's call.
 //!
 //! Before anything is sent to the configured attestation, the module checks
 //! the program deployed there ([`crate::program_check`]), once per
@@ -36,13 +39,16 @@ const TICK: Duration = Duration::from_secs(20);
 
 pub trait MoneroAttestationModule: Send + 'static {
     /// Store the module's config: `{ network, account, attestation,
-    /// autoRelay, autoWatch, batch }` (network
+    /// autoRelay, autoDefend, autoWatch, batch }` (network
     /// `mainnet`|`stagenet`|`testnet`|`regtest`; `account`, the LEZ account
     /// that signs relayed headers, claims and dispute moves, and
     /// `attestation`, the program `relay` feeds and `attestation("")` reads,
     /// in hex, each may be empty; `autoRelay`: relay on its own (claim,
-    /// finalize and defend on a `FraudProof` attestation, submit on an
-    /// `Unchecked` one); `autoWatch`: check every pending claim and announce
+    /// finalize on a `FraudProof` attestation, submit on an `Unchecked`
+    /// one); `autoDefend`: answer disputes on its own, defending the
+    /// account's claims and playing the disputes it started, one
+    /// transaction a move (off: the module only reads them, and a person
+    /// answers: `awaiting`, `respond`); `autoWatch`: check every pending claim and announce
     /// forged ones (`fraud_detected`), never challenging on its own;
     /// `batch`: headers per `ClaimHeaders`, 0 for 8; `expectedImageId`: the
     /// attestation's image id in hex, for a devnet's own build, empty for
@@ -53,6 +59,9 @@ pub trait MoneroAttestationModule: Send + 'static {
     fn configure(&mut self, config_json: String) -> String;
     /// The stored config.
     fn get_config(&mut self) -> String;
+    /// Switch `autoDefend` (and nothing else of the config) and save it:
+    /// whether the module answers disputes on its own. `{ autoDefend }`.
+    fn set_auto_defend(&mut self, enabled: bool) -> String;
     /// Whether the configured attestation is the program this module sends
     /// to: `{ program, ok, code (ok|not_a_program|wrong_image_id|mutable|
     /// unreadable), reason, imageId, expected, expectedFrom
@@ -157,20 +166,42 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// Challenge `claim` (hex) on the configured attestation (`program`,
     /// hex, or empty), as the configured account: posts the challenger's
     /// bond, refused unless the module finds the claim false. A person
-    /// calls this, never the module on its own: from then on the module
-    /// plays every round of the dispute itself, and a round missed (the
-    /// module stopped past a deadline) forfeits the bond. The dispute's
-    /// status, as `dispute_status` gives it.
+    /// calls this, never the module on its own. From then on the module
+    /// plays every round of the dispute itself if `autoDefend` is on; if
+    /// not, the person answers each (`awaiting`, `respond`). A round
+    /// missed (the module stopped, or `autoDefend` off, past a deadline)
+    /// forfeits the bond. The dispute's status, as `dispute_status` gives
+    /// it.
     fn challenge(&mut self, program: String, claim: String) -> String;
     /// The configured account's dispute on `claim` (hex) on attestation
     /// `program` (hex, or empty): `{ program, claim, challenger, role
     /// (challenger|claimant), outcome (open|won|lost|closed), rounds,
     /// roundsLeft, height, blockHash, reason, lo, hi, turn (ours|theirs),
-    /// deadline, bond, note }`.
+    /// deadline, bond, note, move }`; `move` is the move it awaits from
+    /// the account (`bisect`, `one_step`, `choose`, `claim_bond`,
+    /// `claim_win`, `close`), or null.
     fn dispute_status(&mut self, program: String, claim: String) -> String;
     /// Every dispute the configured account is or was party to, as
     /// `dispute_status` gives each.
     fn disputes(&mut self) -> String;
+    /// The open disputes that await a move from the configured account,
+    /// as the last pass of the duties left them (every 20 s; `tick` runs
+    /// one): `[{ ...dispute_status, move, deadline, now, timeLeft,
+    /// account }]`. The account's claims under challenge, and the
+    /// challenges it started, whose turn is the account's; `deadline` is
+    /// until when the move can be made without forfeiting (the
+    /// attestation's clock, ms; null for a claim on the other party's
+    /// missed deadline), `timeLeft` ms from `now`, `account` the one that
+    /// would sign. Empty with `autoDefend` on: the module answers them.
+    fn awaiting(&mut self) -> String;
+    /// Make the next move in the dispute on `claim` (hex) on the configured
+    /// attestation `program` (hex, or empty), as the configured account:
+    /// one transaction, `{ move, dispute }` (`dispute`: its status). The
+    /// call of a person who answers disputes themselves; with `autoDefend`
+    /// off nothing else sends a move. `challenger` (hex) names the dispute
+    /// if the claim has several, else empty. Refused if no move is due.
+    /// Answers `busy: ...` while the duties' pass runs: try again.
+    fn respond(&mut self, program: String, claim: String, challenger: String) -> String;
     /// Run the duties once now (the worker runs them every 20 s): `{ events,
     /// errors }`.
     fn tick(&mut self) -> String;
@@ -478,6 +509,20 @@ impl MoneroAttestationModuleImpl {
         }
     }
 
+    /// Check, save and use `config`.
+    fn store_config(&mut self, config: Config) -> Result<()> {
+        config.check()?;
+        if let Some(path) = &self.path {
+            std::fs::write(path, serde_json::to_string_pretty(&config).expect("serializable"))
+                .map_err(|e| format!("cannot save the config: {e}"))?;
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            *shared = config.clone();
+        }
+        self.config = config;
+        Ok(())
+    }
+
     /// The claim `claim` (hex) on `program` (hex, or the configured).
     fn claim_of(&self, program: &str, claim: &str) -> Result<(crate::AccountId, crate::AccountId)> {
         Ok((self.program(program)?, crate::hash(claim).map_err(|e| format!("claim: {e}"))?))
@@ -534,10 +579,10 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         // The attestation's program check, once LEZ answers (again on each
         // call until it does).
         ensure_check(&self.config, &self.check);
-        if self.config.auto_relay || self.config.auto_watch {
+        if self.config.auto_relay || self.config.auto_watch || self.config.auto_defend {
             eprintln!(
-                "monero_attestation_module: account {} signs on its own (autoRelay {}, autoWatch {}): a hot wallet",
-                self.config.account, self.config.auto_relay, self.config.auto_watch
+                "monero_attestation_module: account {} signs on its own (autoRelay {}, autoDefend {}, autoWatch {}): a hot wallet",
+                self.config.account, self.config.auto_relay, self.config.auto_defend, self.config.auto_watch
             );
         }
         if !self.worker {
@@ -568,19 +613,15 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             Ok(c) => c,
             Err(e) => return err(format!("bad config: {e}")),
         };
-        if let Err(e) = config.check() {
+        if let Err(e) = self.store_config(config) {
             return err(e);
         }
-        if let Some(path) = &self.path {
-            if let Err(e) = std::fs::write(path, serde_json::to_string_pretty(&config).expect("serializable")) {
-                return err(format!("cannot save the config: {e}"));
-            }
-        }
-        if let Ok(mut shared) = self.shared.lock() {
-            *shared = config.clone();
-        }
-        self.config = config;
         reply(json_of(&ensure_check(&self.config, &self.check)))
+    }
+
+    fn set_auto_defend(&mut self, enabled: bool) -> String {
+        let config = Config { auto_defend: enabled, ..self.config.clone() };
+        reply(self.store_config(config).map(|()| json!({ "autoDefend": enabled })))
     }
 
     fn get_config(&mut self) -> String {
@@ -784,6 +825,27 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
                 let ids: Vec<_> = d.state.disputes.iter().map(|e| (e.claim, e.challenger)).collect();
                 ids.iter().map(|id| chain.dispute_json(d, id)).collect::<Result<Vec<_>>>().map(Value::Array)
             })
+        };
+        reply(run())
+    }
+
+    fn awaiting(&mut self) -> String {
+        let chain = self.chain();
+        reply(self.read_duties(|d| chain.awaiting(d)))
+    }
+
+    fn respond(&mut self, program: String, claim: String, challenger: String) -> String {
+        let run = || {
+            let (program, claim) = self.claim_of(&program, &claim)?;
+            let challenger = Some(challenger.trim())
+                .filter(|c| !c.is_empty())
+                .map(|c| crate::hash(c).map_err(|e| format!("challenger: {e}")))
+                .transpose()?;
+            let chain = self.chain();
+            let (kind, event) = self.with_duties(|d| chain.respond(d, &program, &claim, challenger.as_ref()))?;
+            emit(std::slice::from_ref(&event));
+            let DutyEvent::DisputeChanged(status) = event else { return Err("unexpected event".into()) };
+            Ok(json!({ "move": kind, "dispute": status }))
         };
         reply(run())
     }

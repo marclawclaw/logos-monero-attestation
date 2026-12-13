@@ -328,6 +328,8 @@ pub(crate) fn run(elf: &[u8]) -> Result<Vec<Row>> {
                 attestation: hex::encode(att.value()),
                 auto_relay: relay,
                 auto_watch: watch,
+                // The smoke answers disputes on its own, as before autoDefend.
+                auto_defend: true,
                 batch: 4,
                 // The guest built here, not the reviewed (Docker) build the
                 // module ships with: a devnet's own build.

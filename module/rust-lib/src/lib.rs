@@ -216,10 +216,15 @@ pub struct Config {
     /// hex; empty if none.
     pub attestation: String,
     /// Relay on its own, as the configured account: on a `FraudProof`
-    /// attestation, claim the node's headers in batches, finalize them and
-    /// defend them when challenged ([`duties`]); on an `Unchecked` one,
-    /// submit them. Off by default.
+    /// attestation, claim the node's headers in batches and finalize them
+    /// ([`duties`]); on an `Unchecked` one, submit them. Off by default.
     pub auto_relay: bool,
+    /// Answer disputes on its own, as the configured account: defend its
+    /// claims when challenged and play the disputes it started, sending
+    /// each move ([`duties`]). Off by default: no transaction for a dispute
+    /// is sent without a person's call (`respond`); the module still reads
+    /// what awaits an answer (`awaiting`).
+    pub auto_defend: bool,
     /// Check the configured attestation's pending claims against the node
     /// and RandomX on its own, announcing each forged one
     /// (`fraud_detected`). It never challenges on its own: a person does

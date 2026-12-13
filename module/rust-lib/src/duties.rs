@@ -210,6 +210,46 @@ pub enum Outcome {
     Closed,
 }
 
+/// A move in a dispute: one LEZ transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveKind {
+    /// As claimant: bisect the disputed range from its own run.
+    Bisect,
+    /// As claimant: give the last step's witness.
+    OneStep,
+    /// As challenger: choose the part where the claimant's roots first
+    /// leave its own run.
+    Choose,
+    /// As claimant: claim the bond of a challenger past its deadline.
+    ClaimBond,
+    /// As challenger: claim the win of a claimant past its deadline.
+    ClaimWin,
+    /// As challenger: close a dispute whose claim closed first, to take the
+    /// bond back.
+    Close,
+}
+
+/// A move the configured account owes in a dispute, found by a pass that
+/// does not send ([`MoneroAttestation::refresh`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Due {
+    /// What the move is.
+    pub kind: MoveKind,
+    /// Until when it can be made without forfeiting (the attestation's
+    /// clock, ms); none for a claim on the other party's missed deadline.
+    pub deadline: Option<u64>,
+}
+
+/// What one look at a dispute did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The entry changed.
+    pub changed: bool,
+    /// The move sent, if one was.
+    pub sent: Option<MoveKind>,
+}
+
 /// A dispute the configured account is party to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisputeEntry {
@@ -234,6 +274,10 @@ pub struct DisputeEntry {
     pub reason: Option<String>,
     /// The last thing done, for the person watching.
     pub note: String,
+    /// The move it awaits from the configured account, as the last pass
+    /// that did not send found it. Not saved: the next pass finds it again.
+    #[serde(skip)]
+    pub due: Option<Due>,
 }
 
 impl DisputeEntry {
@@ -753,6 +797,13 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// configured attestation: bisect from its own run, give the last step's
     /// witness, and claim the bond of a challenger past its deadline.
     pub fn defend(&self, duties: &mut Duties) -> Result<Vec<DutyEvent>> {
+        self.defend_pass(duties, true)
+    }
+
+    /// [`MoneroAttestation::defend`], sending (`act`) or only reading: a
+    /// dispute's state is kept, and the move it awaits ([`Due`]) noted,
+    /// without a transaction.
+    fn defend_pass(&self, duties: &mut Duties, act: bool) -> Result<Vec<DutyEvent>> {
         let program = self.config.attestation()?;
         let me = self.config.account_id()?;
         let mut events = Vec::new();
@@ -778,6 +829,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                         block: c.block,
                         reason: None,
                         note: "challenged".into(),
+                        due: None,
                     });
                     events.push(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?));
                 }
@@ -792,7 +844,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             .map(DisputeEntry::id)
             .collect();
         for id in open {
-            if self.defend_one(duties, &program, &id)? {
+            if self.defend_one(duties, &program, &id, act)?.changed {
                 duties.save()?;
                 events.push(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?));
             }
@@ -801,20 +853,32 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     }
 
     /// One move in dispute `id` on a claim of the configured account's, if
-    /// one is due. Whether anything changed.
-    fn defend_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId) -> Result<bool> {
+    /// one is due: sent if `act`, else only noted in the entry's `due`.
+    fn defend_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId, act: bool) -> Result<Step> {
+        let before = duties.entry(id).and_then(|e| e.due.take());
+        let step = self.defend_move(duties, program, id, act)?;
+        let after = duties.entry(id).and_then(|e| e.due);
+        Ok(Step { changed: step.changed || before != after, ..step })
+    }
+
+    fn defend_move(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId, act: bool) -> Result<Step> {
         let me = self.config.account_id()?;
         let d: Option<Dispute> = self.rec(program, &dispute_key(id), "dispute")?;
-        let Some(d) = d else { return self.settled(duties, program, id) };
+        let Some(d) = d else { return Ok(Step { changed: self.settled(duties, program, id)?, sent: None }) };
         let changed = duties.entry(id).expect("known").last.as_ref() != Some(&d);
         duties.entry(id).expect("known").last = Some(d.clone());
         let (head, p) = self.fraud_head(program)?;
         let now = self.lez.now_ms()?;
         match d.turn {
             Party::Claimant if now <= d.deadline => {
+                let kind = if d.hi - d.lo >= 2 { MoveKind::Bisect } else { MoveKind::OneStep };
+                if !act {
+                    duties.entry(id).expect("known").due = Some(Due { kind, deadline: Some(d.deadline) });
+                    return Ok(Step { changed, sent: None });
+                }
                 let claim: WorkClaim = self.rec(program, &claim_key(&id.0), "claim")?.ok_or("the claim is gone")?;
                 let run = self.true_run(duties, program, &claim, &id.0)?;
-                if d.hi - d.lo >= 2 {
+                if kind == MoveKind::Bisect {
                     let parts = d.parts(p.split);
                     let points = d.points(parts);
                     let roots: Vec<Hash> = points[1..parts as usize].iter().map(|&s| run.root_at(s)).collect();
@@ -833,18 +897,22 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                     self.send_fraud(program, &m, true, false, Some(&paid))?;
                     self.settled(duties, program, id)?;
                 }
-                Ok(true)
+                Ok(Step { changed: true, sent: Some(kind) })
             }
             Party::Challenger if now > d.deadline => {
+                if !act {
+                    duties.entry(id).expect("known").due = Some(Due { kind: MoveKind::ClaimBond, deadline: None });
+                    return Ok(Step { changed, sent: None });
+                }
                 let (out, claims) = self.dry(program, &head, |a| a.timeout(id, now))?;
                 let paid = out.map_err(|e| format!("timeout refused: {e:?}"))?;
                 let m = AttestationMessage::Timeout { now, dispute: *id, claims };
                 self.send_fraud(program, &m, false, false, Some(&paid))?;
                 self.settled(duties, program, id)?;
                 duties.entry(id).expect("known").note = "won: the challenger missed its deadline".into();
-                Ok(true)
+                Ok(Step { changed: true, sent: Some(MoveKind::ClaimBond) })
             }
-            _ => Ok(changed),
+            _ => Ok(Step { changed, sent: None }),
         }
     }
 
@@ -921,6 +989,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             block,
             reason: Some(serde_json::to_value(reason).map_err(|e| e.to_string())?.as_str().unwrap_or("").into()),
             note: "challenged: the bond is posted".into(),
+            due: None,
         });
         duties.save()?;
         Ok(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?))
@@ -931,6 +1000,11 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// first leave its own run, claim the win when the claimant misses a
     /// deadline, and take the bond back when the claim closed first.
     pub fn play(&self, duties: &mut Duties) -> Result<Vec<DutyEvent>> {
+        self.play_pass(duties, true)
+    }
+
+    /// [`MoneroAttestation::play`], sending (`act`) or only reading.
+    fn play_pass(&self, duties: &mut Duties, act: bool) -> Result<Vec<DutyEvent>> {
         let program = self.config.attestation()?;
         let open: Vec<DisputeId> = duties
             .state
@@ -941,7 +1015,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             .collect();
         let mut events = Vec::new();
         for id in open {
-            if self.play_one(duties, &program, &id)? {
+            if self.play_one(duties, &program, &id, act)?.changed {
                 duties.save()?;
                 events.push(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?));
             }
@@ -949,10 +1023,19 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         Ok(events)
     }
 
-    fn play_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId) -> Result<bool> {
+    /// One move in dispute `id` the configured account started, if one is
+    /// due: sent if `act`, else only noted in the entry's `due`.
+    fn play_one(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId, act: bool) -> Result<Step> {
+        let before = duties.entry(id).and_then(|e| e.due.take());
+        let step = self.play_move(duties, program, id, act)?;
+        let after = duties.entry(id).and_then(|e| e.due);
+        Ok(Step { changed: step.changed || before != after, ..step })
+    }
+
+    fn play_move(&self, duties: &mut Duties, program: &AccountId, id: &DisputeId, act: bool) -> Result<Step> {
         let me = self.config.account_id()?;
         let d: Option<Dispute> = self.rec(program, &dispute_key(id), "dispute")?;
-        let Some(d) = d else { return self.settled(duties, program, id) };
+        let Some(d) = d else { return Ok(Step { changed: self.settled(duties, program, id)?, sent: None }) };
         let changed = duties.entry(id).expect("known").last.as_ref() != Some(&d);
         duties.entry(id).expect("known").last = Some(d.clone());
         let (head, p) = self.fraud_head(program)?;
@@ -960,6 +1043,10 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         let claim: Option<WorkClaim> = self.rec(program, &claim_key(&id.0), "claim")?;
         let Some(claim) = claim.filter(|c| c.state == ClaimState::Pending) else {
             // Closed by another dispute or a drop: the bond comes back.
+            if !act {
+                duties.entry(id).expect("known").due = Some(Due { kind: MoveKind::Close, deadline: None });
+                return Ok(Step { changed, sent: None });
+            }
             let (out, claims) = self.dry(program, &head, |a| a.close_dispute(id))?;
             let paid = out.map_err(|e| format!("closing refused: {e:?}"))?;
             let m = AttestationMessage::CloseDispute { dispute: *id, claims };
@@ -969,10 +1056,15 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             e.last = None;
             e.note = "the claim closed first: the bond came back".into();
             duties.runs.remove(&id.0);
-            return Ok(true);
+            return Ok(Step { changed: true, sent: Some(MoveKind::Close) });
         };
         match d.turn {
             Party::Challenger if now <= d.deadline => {
+                if !act {
+                    duties.entry(id).expect("known").due =
+                        Some(Due { kind: MoveKind::Choose, deadline: Some(d.deadline) });
+                    return Ok(Step { changed, sent: None });
+                }
                 let parts = d.parts(p.split);
                 let points = d.points(parts);
                 let run = self.true_run(duties, program, &claim, &id.0)?;
@@ -993,26 +1085,110 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                 let e = duties.entry(id).expect("known");
                 e.rounds += 1;
                 e.note = format!("chose [{lo}, {hi}]");
-                Ok(true)
+                Ok(Step { changed: true, sent: Some(MoveKind::Choose) })
             }
             Party::Claimant if now > d.deadline => {
+                if !act {
+                    duties.entry(id).expect("known").due = Some(Due { kind: MoveKind::ClaimWin, deadline: None });
+                    return Ok(Step { changed, sent: None });
+                }
                 let (out, claims) = self.dry(program, &head, |a| a.timeout(id, now))?;
                 let paid = out.map_err(|e| format!("timeout refused: {e:?}"))?;
                 let m = AttestationMessage::Timeout { now, dispute: *id, claims };
                 self.send_fraud(program, &m, false, false, Some(&paid))?;
                 self.settled(duties, program, id)?;
                 duties.entry(id).expect("known").note = "won: the claimant missed its deadline".into();
-                Ok(true)
+                Ok(Step { changed: true, sent: Some(MoveKind::ClaimWin) })
             }
             Party::Challenger => {
                 let e = duties.entry(id).expect("known");
                 let note = "missed the deadline: the claimant can claim the bond";
                 let missed = e.note != note;
                 e.note = note.into();
-                Ok(changed || missed)
+                Ok(Step { changed: changed || missed, sent: None })
             }
-            Party::Claimant => Ok(changed),
+            Party::Claimant => Ok(Step { changed, sent: None }),
         }
+    }
+
+    /// Read every dispute the configured account is party to on the
+    /// configured attestation, sending nothing: new challenges of its
+    /// claims are recorded, each dispute's state is kept, and the move each
+    /// awaits is noted ([`Due`], in `awaiting`). What a pass without
+    /// `auto_defend` does instead of [`MoneroAttestation::defend`] and
+    /// [`MoneroAttestation::play`].
+    pub fn refresh(&self, duties: &mut Duties) -> Result<Vec<DutyEvent>> {
+        let mut events = self.defend_pass(duties, false)?;
+        events.extend(self.play_pass(duties, false)?);
+        Ok(events)
+    }
+
+    /// Make the next move in the dispute on `claim` (on the configured
+    /// attestation `program`), as the configured account: one transaction.
+    /// `challenger` names the dispute if the claim has several (empty: the
+    /// only open one). A person's call: nothing else sends a dispute's
+    /// moves unless `auto_defend` is on. Refused if no move is due.
+    pub fn respond(
+        &self,
+        duties: &mut Duties,
+        program: &AccountId,
+        claim: &ClaimId,
+        challenger: Option<&AccountId>,
+    ) -> Result<(MoveKind, DutyEvent)> {
+        if *program != self.config.attestation()? {
+            return Err("only the configured attestation's disputes can be answered".into());
+        }
+        let open: Vec<(DisputeId, Role)> = duties
+            .state
+            .disputes
+            .iter()
+            .filter(|d| {
+                &d.program == program
+                    && &d.claim == claim
+                    && d.outcome == Outcome::Open
+                    && challenger.is_none_or(|c| &d.challenger == c)
+            })
+            .map(|d| (d.id(), d.role))
+            .collect();
+        let (id, role) = match open.as_slice() {
+            [] => return Err("no open dispute of this module's on that claim".into()),
+            [one] => *one,
+            _ => return Err("the claim has several disputes: name the challenger".into()),
+        };
+        let step = match role {
+            Role::Claimant => self.defend_one(duties, program, &id, true)?,
+            Role::Challenger => self.play_one(duties, program, &id, true)?,
+        };
+        if step.changed {
+            duties.save()?;
+        }
+        let Some(kind) = step.sent else {
+            let e = duties.entry(&id).expect("known");
+            return Err(format!("no move is due in this dispute now ({})", e.note));
+        };
+        Ok((kind, DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?)))
+    }
+
+    /// The open disputes that await a move from the configured account, as
+    /// the last pass left them: each as `dispute_status` gives it, with
+    /// `move` (`bisect`, `one_step`, `choose`, `claim_bond`, `claim_win` or
+    /// `close`), `deadline` (until when the move can be made without
+    /// forfeiting; null for a claim on the other party's missed deadline),
+    /// `now` and `timeLeft` (ms, on the attestation's clock) and `account`,
+    /// the account that would sign.
+    pub fn awaiting(&self, duties: &Duties) -> Result<Value> {
+        let now = self.lez.now_ms().ok();
+        let mut out = Vec::new();
+        for e in &duties.state.disputes {
+            let Some(due) = e.due.filter(|_| e.outcome == Outcome::Open) else { continue };
+            let mut v = self.dispute_json(duties, &e.id())?;
+            v["deadline"] = json!(due.deadline);
+            v["now"] = json!(now);
+            v["timeLeft"] = json!(due.deadline.zip(now).map(|(d, n)| d.saturating_sub(n)));
+            v["account"] = json!(self.config.account);
+            out.push(v);
+        }
+        Ok(Value::Array(out))
     }
 
     /// What detection makes of `claim` (pending on `program`), computed
@@ -1175,6 +1351,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             "deadline": last.map(|d| d.deadline),
             "bond": last.map(|d| d.bond.to_string()).or_else(|| p.map(|p| p.challenger_bond.to_string())),
             "note": e.note,
+            "move": e.due.map(|d| d.kind),
         }))
     }
 
@@ -1194,8 +1371,10 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
 
     /// One pass of the duties on the configured attestation: relay and
     /// finalize (if `auto_relay`), defend the account's claims and play the
-    /// disputes it started (always), and watch (if `auto_watch`). Errors of
-    /// one duty do not stop the others; they come back as text.
+    /// disputes it started (if `auto_defend`; else only read them,
+    /// [`MoneroAttestation::refresh`]: no dispute's move is sent), and watch
+    /// (if `auto_watch`). Errors of one duty do not stop the others; they
+    /// come back as text.
     pub fn tick(&self, duties: &mut Duties) -> (Vec<DutyEvent>, Vec<String>) {
         let mut events = Vec::new();
         let mut errors = Vec::new();
@@ -1220,8 +1399,12 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             Err(e) => errors.push(format!("{what}: {e}")),
         };
         if !self.config.account.is_empty() {
-            push(self.defend(duties), "defend");
-            push(self.play(duties), "play");
+            if self.config.auto_defend {
+                push(self.defend(duties), "defend");
+                push(self.play(duties), "play");
+            } else {
+                push(self.refresh(duties), "disputes");
+            }
         }
         if self.config.auto_relay {
             push(self.finalize_claims(duties).map(|_| Vec::new()), "finalize");
