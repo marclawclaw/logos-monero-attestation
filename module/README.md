@@ -67,18 +67,38 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   its `stalls` history), with `program` and `configHash`, the hash a program
   reading it commits to; `place(program, txid)`: where it places a
   transaction, as a program reading it would see it.
-* Pushing by hand: `push_headers(to_height)` pushes the headers the
+* Pushing by hand: `push_headers(to_height)` starts pushing the headers the
   configured attestation lacks up to `to_height` (capped at the node's
   tip), as the configured account, then stops: `ClaimHeaders` in the
   config's batches on a `FraudProof` attestation (the account staked
   first, `stake`; the duties finalize them once their windows run),
-  `Submit` on an `Unchecked` one. Refused while `autoRelay` is on.
-  `{ from, to }`: the heights pushed, `[from, to)`.
+  `Submit` on an `Unchecked` one. Refused while `autoRelay` is on. **It is
+  a job** ([below](#concurrency-and-long-calls)): the push runs on a thread
+  of its own and the call answers at once with `{ job, total, status }`
+  (`total`: the headers to push, null if the plan is still being read). If
+  the push cannot start (not staked, the attestation not checked) that is
+  the call's error; while one runs, a second answers `{ ok: false, error:
+  "a push is running", status }`.
+  `push_status()` is its progress, a read from memory: `{ job, state (idle|
+  planning|running|done|failed|cancelled), running, cancelling, total, sent,
+  remaining, transactions, failed, lastError, startedAt, finishedAt,
+  elapsedMs, rate, etaMs, heightsDone: { from, to }, dutiesRunning }`.
+  `total`, `sent` and `remaining` count headers; `transactions` the header
+  transactions sent (a `ClaimHeaders` batch is one); `failed` the
+  transactions that failed (the push stops at the first, its error is
+  `lastError`); `rate` headers a second; `etaMs` the time left at that rate;
+  `heightsDone` the heights pushed so far, `[from, to)`; times are
+  wall-clock ms. After the push ends it is the last push's, until the next.
+  `push_cancel()` stops it after the transaction in flight (`{ cancelled,
+  status }`); what was sent stays sent, and the next `push_headers` goes on
+  from it.
 * Relaying: `relay(max_blocks)` submits the headers the configured
   attestation has not seen, up to `max_blocks` (`{ from, to }`, the heights
   sent; anyone may); `submit_header(height)` sends one (`{ hash }`). Each
   header is one transaction, signed by the configured account, which waits
-  for its block before the next.
+  for its block before the next. `relay` answers when the last is in its
+  block: for more than a few headers use `push_headers`. Both are refused
+  while a push runs.
 * Heights: `headers(program, from, to)` (`program` hex, or empty for the
   configured one; at most 32 heights, lowest first): `[{ height, block,
   claims }]`. `block` is the main chain's block there if final (`{ hash,
@@ -171,12 +191,12 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   * Disputes survive a restart: the duties save `duties.json` in the
     instance's persistence directory on every move.
   * While the module's own pass of the duties runs (it waits for each
-    transaction's block), `challenge`, `push_headers`, `respond` and `tick`
-    answer `busy: …` at once: try again a few seconds later.
-    `dispute_status`, `disputes` and `awaiting` answer meanwhile from the
-    state the last pass left. (A call
-    waiting for the pass would wait for good: the pass's `lez_core` answers
-    come through the module's main thread, the one the call holds.)
+    transaction's block), `challenge`, `respond` and `tick` answer `busy: …`
+    at once: try again a few seconds later. `dispute_status`, `disputes` and
+    `awaiting` answer meanwhile from the state the last pass left. (A push
+    does not hold the duties: it works on a copy and merges what it claimed
+    back between two transactions, so `challenge` and `respond` work during
+    a push.)
   * An account the module signs with on its own (`autoRelay` or
     `autoDefend`) is a **hot wallet**: the stake, and a bond, are at risk if it
     misbehaves or stops.
@@ -187,6 +207,71 @@ it carries, and the transaction declares the root, the account (signing) and
 each claimed record, all under the attestation program. The message is dated
 five seconds back, as the program accepts it in blocks stamped within two
 minutes after its time.
+
+## Concurrency and long calls
+
+**v0.3.8: a call never holds up another.** Until v0.3.7 the module was a
+Logos `concurrency: "single"` module (the default): the host runs all of
+such a module's calls on its one event loop, one at a time, so a call that
+waits holds every other call. `push_headers` of 1,836 headers, a LEZ
+transaction each (about a second, as the wallet simulates, sends and waits
+for the block), held the module for half an hour: `headers` and every other
+call timed out at 30 s, and `push_headers` itself at 600 s. (It also is why
+v0.3.6's duties could lock the module up: a call on the event loop waited
+for a worker that waited for the event loop.) The module is now
+`"concurrency": "multi"` in `metadata.json`: every call runs on a thread of
+its own, the methods take `&self`, and the module's shared state is behind
+mutexes that are held to copy or to replace something small, **never across
+a call to monerod or to LEZ**:
+
+* `config`: copied by each call; replaced by `configure`.
+* `duties` (the duties' memory): held by the worker for a pass, and by
+  `challenge`, `respond` and `tick` with `try_lock`, so these answer `busy:
+  …` instead of waiting. The reads (`dispute_status`, `disputes`,
+  `awaiting`) never wait for it: they read `seen`, a copy of the state as
+  the last pass or call left it.
+* the push job's status: held for a few numbers; `push_status` reads
+  nothing else.
+* the program check: held to copy or store it, not while LEZ answers.
+* the send lane: one transaction at a time is sent by the module (send,
+  block, receipt), whoever sends it (the push job, the duties, `stake`,
+  `respond`, …), because the wallet takes the signer's nonce at the send and
+  the next transaction is built on what the last wrote. Reads do not take
+  it.
+
+**The calls, and how each behaves**
+
+| Call | Behaviour |
+|---|---|
+| `push_headers(to_height)` | A job: starts a thread and answers at once (it waits up to 3 s for the plan, so a push that cannot start says why). `push_status()` reads it, `push_cancel()` stops it after the transaction in flight. One at a time. |
+| `push_status()`, `push_cancel()` | Memory only: instant. |
+| `headers`, `attestation`, `relayer`, `place`, `evidence`, `suspicious_headers`, `program_check`, `height`, `block`, `checkpoint`, `get_config` | Reads: answer during a push or a pass of the duties (`lez_core`'s limit below). |
+| `dispute_status`, `disputes`, `awaiting` | Reads of the duties' last state: instant, also while the worker holds the duties. |
+| `stake`, `unstake`, `withdraw`, `set_acts_for`, `initialize`, `submit_header` | One transaction (about a block's time, up to 180 s if the sequencer stalls), on the caller's own thread: they hold up no other call. They wait their turn for the send lane. `submit_header` is refused while a push runs. |
+| `relay(max_blocks)` | One transaction a header, on the caller's thread; for more than a few use `push_headers`. Refused while a push runs. |
+| `challenge`, `respond` | One transaction (or a few), on the caller's thread; `busy: …` at once if the duties' pass holds the duties; fine during a push. |
+| `tick()` | A pass of the duties, on the caller's thread; `busy: …` while the worker's pass runs. |
+| `configure`, `set_auto_defend` | Write the config file: instant (the program check it returns is a few reads). `configure` with `autoRelay` on is refused while a push runs. |
+
+**The duties' worker** is a thread of its own, and no call waits for it: the
+calls that need the duties answer `busy: …`, the others read their last
+state. It sends through the same lane, and (like the push) steps aside for
+reads.
+
+**`lez_core`'s limit.** `lez_core` is itself a `"single"` module, and its
+wallet is behind one mutex that a `send` holds while it simulates, sends and
+the module waits for the block (`poll_transaction_status`): every read of an
+account (`get_account_public`) behind a send waits for it. There is no other
+read path: the module has no sequencer endpoint of its own, `lez_core`'s
+wallet owns it. So a read that arrives during a push waits for **the one
+transaction in flight** (about a second), not for the push: the push (and the
+duties) step aside, waiting up to 3 s before each send while a read is in
+flight, so a read costs at most one transaction's wait plus its own. A
+`headers` of 32 heights is a few dozen reads of `lez_core` and finishes in
+about the time of one transaction when nothing else reads. `push_status`
+touches `lez_core` not at all, so it answers at once. A sequencer that
+stalls (a transaction waits up to 180 s for its block) stalls those reads
+too: that is `lez_core`'s, and the module cannot read around it.
 
 ## Used by
 

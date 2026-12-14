@@ -25,6 +25,19 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.8 (2026-12-14): a call never holds up the module's other calls.
+`push_headers` of 1,836 headers (a transaction each, about one a second)
+kept the module busy for half an hour: every other call, `headers` among
+them, timed out after 30 s while it ran. The module ran as a Logos
+`concurrency: "single"` module, the default, whose calls all run on one
+event loop, one at a time. It is now `"multi"`: each call has a thread of
+its own, and what the calls share is held only for a read or a write of
+memory, never across a call to monerod or to LEZ. And a call that takes
+long is a job: `push_headers(to_height)` starts the push on its own thread
+and answers at once; `push_status()` reads its progress (`total`, `sent`,
+`rate`, `lastError`, …); `push_cancel()` stops it after the transaction in
+flight. One push runs at a time. The guest and the crates are v0.3.5's and
+v0.3.4's: no redeploy. See [the module's README](module/README.md#concurrency-and-long-calls).
 v0.3.7 (2026-12-13): the module sends no transaction for a dispute unless
 the user agrees. Until now its duties defended the account's claims and
 played the disputes it had started, every 20 seconds, with no setting.
@@ -495,8 +508,10 @@ strings:
 | `checkpoint(top, max_fork_depth)` | The 735-block checkpoint an attestation's `Initialize` carries, as borsh hex. |
 | `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash; for the configured one, `programCheck`. |
 | `place(program, txid)` | Where an attestation places a transaction, as a program reading it would see it. |
-| `push_headers(to_height)` | Push the headers the attestation lacks up to `to_height` (capped at the node's tip), then stop: `ClaimHeaders` in the config's batches on a `FraudProof` attestation (staked first; the duties finalize them), `Submit` on an `Unchecked` one. Refused while `autoRelay` is on. `{ from, to }`, the heights pushed, `[from, to)`. |
-| `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each. |
+| `push_headers(to_height)` | Start pushing the headers the attestation lacks up to `to_height` (capped at the node's tip): `ClaimHeaders` in the config's batches on a `FraudProof` attestation (staked first; the duties finalize them), `Submit` on an `Unchecked` one. **A job**: it runs on its own thread and the call answers at once with `{ job, total, status }`. Refused while `autoRelay` is on; while a push runs, `{ ok: false, error: "a push is running", status }`. |
+| `push_status()` | The push job's progress, from memory: `{ job, state (idle, planning, running, done, failed, cancelled), running, cancelling, total, sent, remaining, transactions, failed, lastError, startedAt, finishedAt, elapsedMs, rate, etaMs, heightsDone: { from, to }, dutiesRunning }`. Answers while the push sends. |
+| `push_cancel()` | Stop the running push after the transaction in flight: `{ cancelled, status }`. What was sent stays sent. |
+| `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each; `relay` answers when the last is in its block (for more than a few, use `push_headers`). Refused while a push runs. |
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
 | `set_acts_for(acts_for)` | Name the account the configured account relays for (hex, or empty for none), in its stake record on the configured attestation. |
 | `stake()`, `unstake()`, `withdraw()` | The configured account's stake on the configured `FraudProof` attestation. |
@@ -696,6 +711,30 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.7 to v0.3.8
+
+* **No redeploy:** the guest is v0.3.5's, and the crates are unchanged.
+* **Dependencies:** a Basecamp app pins the module at v0.3.8.
+* **`push_headers` now returns at once.** It used to answer when the last
+  header was in its block, minutes or half an hour later, and every other
+  call waited meanwhile. Now it starts a job and answers `{ job, total,
+  status }` (`total`: the headers it will push, null if the plan is still
+  being read); **poll `push_status()`** (every couple of seconds is plenty)
+  for `running`, `sent` of `total`, `rate`, `etaMs` and `lastError`, and
+  `push_cancel()` stops it. A push that cannot start (the account is not
+  staked, the attestation is not checked, `autoRelay` is on) is still the
+  call's error, within a few seconds. A second push while one runs answers
+  `{ ok: false, error: "a push is running", status }`. The old `{ from,
+  to }` is the status's `heightsDone` once `state` is `done`.
+* **Calls no longer wait for each other.** Reads (`headers`, `attestation`,
+  `relayer`, `awaiting`, …) answer while a push or the duties send; they
+  wait only for the one transaction `lez_core` is sending at that moment.
+  `challenge` and `respond` work during a push.
+* **New refusals while a push runs:** `relay`, `submit_header` (the same
+  headers) and turning `autoRelay` on answer "a push is running".
+* **`busy: …`** is now only for `challenge`, `respond` and `tick` while the
+  duties' own pass runs; `push_headers` no longer says it.
 
 ## Moving from v0.3.6 to v0.3.7
 
