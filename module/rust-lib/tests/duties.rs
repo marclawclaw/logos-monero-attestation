@@ -656,6 +656,80 @@ fn push_headers_claims_up_to_a_height_then_stops() {
     assert!(hs.iter().all(|h| h.claims.len() == 1 && h.claims[0].relayer == r), "{hs:?}");
 }
 
+#[test]
+fn a_push_job_claims_on_a_copy_and_merges_its_claims_into_the_duties() {
+    use monero_attestation_module::jobs::{run_push, PushJobs};
+    use std::sync::Mutex;
+
+    let r = [0x61; 32];
+    let mut cp: Checkpoint = devnet::checkpoint();
+    for (i, e) in cp.entries.iter_mut().enumerate() {
+        e.cumulative_difficulty = i as u128 + 1;
+    }
+    let tip = *cp.entries.last().unwrap();
+    let clock = Rc::new(Cell::new(tip.timestamp * 1000 + 1000));
+    let att = cp.start(PowMode::FraudProof(params()), clock.get()).unwrap();
+    let store = Store {
+        root: borsh::to_vec(&att.head()).unwrap(),
+        records: att.records().into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+        balances: [(r, 10 * STAKE)].into_iter().collect(),
+        log: Vec::new(),
+    };
+    let lez = FraudLez { s: Rc::new(RefCell::new(store)), clock: clock.clone() };
+    let relay = Rc::new(RefCell::new(Relay::at(&cp)));
+    let node = DevNode {
+        relay: relay.clone(),
+        seeds: cp.seeds.iter().copied().chain(cp.entries.iter().map(|e| (e.height, e.hash))).collect(),
+    };
+    let rm = MoneroAttestation {
+        node,
+        lez: lez.clone(),
+        config: Config {
+            network: "mainnet".into(),
+            account: hex::encode(r),
+            attestation: hex::encode(ATT),
+            batch: 2,
+            ..Config::default()
+        },
+    };
+    for _ in 0..6 {
+        relay.borrow_mut().next(&[]);
+    }
+    clock.set(clock.get() + 6 * devnet::BLOCK_TIME * 1000);
+    let (jobs, shared, seen) = (PushJobs::default(), Mutex::new(Duties::load(None)), Mutex::default());
+
+    // Not staked: the job fails before its plan, with the reason.
+    let job = jobs.start().unwrap();
+    run_push(&jobs, job, &rm, &shared, &seen, tip.height + 3);
+    let s = jobs.status();
+    assert_eq!(s["state"], "failed");
+    assert!(s["lastError"].as_str().unwrap().contains("not staked"), "{s}");
+
+    rm.stake().unwrap();
+    let job = jobs.start().unwrap();
+    run_push(&jobs, job, &rm, &shared, &seen, tip.height + 3);
+    // Three heights in batches of two: two transactions, three headers.
+    let s = jobs.status();
+    assert_eq!((s["state"].clone(), s["total"].clone(), s["sent"].clone()), ("done".into(), 3.into(), 3.into()));
+    assert_eq!((s["transactions"].clone(), s["failed"].clone()), (2.into(), 0.into()));
+    assert_eq!(s["heightsDone"], json!({ "from": tip.height + 1, "to": tip.height + 4 }));
+    // The job worked on a copy: what it claimed is in the duties, and in what
+    // the calls read while the duties are held.
+    let mut claimed: Vec<u64> = shared.lock().unwrap().state.own.iter().filter_map(|c| c.block.map(|b| b.0)).collect();
+    claimed.sort();
+    assert_eq!(claimed, vec![tip.height + 1, tip.height + 2, tip.height + 3]);
+    assert_eq!(*seen.lock().unwrap(), shared.lock().unwrap().state);
+    let caches = shared.lock().unwrap().state.caches.len();
+    assert!(caches >= 1, "its cache claim is kept");
+    // A second push goes on from them, claiming nothing twice.
+    let job = jobs.start().unwrap();
+    run_push(&jobs, job, &rm, &shared, &seen, tip.height + 5);
+    let s = jobs.status();
+    assert_eq!((s["state"].clone(), s["sent"].clone()), ("done".into(), 2.into()));
+    assert_eq!(shared.lock().unwrap().state.own.iter().filter(|c| c.block.is_some()).count(), 5);
+    assert_eq!(shared.lock().unwrap().state.caches.len(), caches);
+}
+
 /// The moves of a dispute among the messages run.
 fn dispute_moves(lez: &FraudLez) -> Vec<String> {
     let moves = ["Bisect", "OneStep", "Choose", "Timeout", "CloseDispute"];

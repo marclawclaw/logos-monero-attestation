@@ -1,9 +1,10 @@
 {
   "name": "monero_attestation_module",
   "display_name": "Monero attestation",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "type": "core",
   "interface": "cdylib",
+  "concurrency": "multi",
   "category": "wallet",
   "description": "Monero on LEZ: relays block headers to a state attestation program (a Monero light client), reads its tip, config and stall history, and builds a Monero transaction's inclusion evidence (block, Merkle path, confirmations) from the node module, for any program that reads the attestation.",
   "author": "marclawclaw",

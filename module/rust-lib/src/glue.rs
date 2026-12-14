@@ -9,6 +9,16 @@
 //! The adapters below implement [`Node`] and [`Lez`] with the generated
 //! clients of `monero_node_module` and `lez_core`.
 //!
+//! **Concurrency: `"multi"`** (metadata.json). Every call runs on a thread of
+//! its own, so a call that waits (on monerod, on LEZ) holds up no other.
+//! Until v0.3.7 the module was `"single"`, the default: all its calls ran one
+//! after another on the module's event loop, so `push_headers`, a call of
+//! some thousand transactions, kept `headers` and every other call waiting
+//! until it ended. What is shared between the calls is held only for a read
+//! or a write of memory, never across a call to the node or to LEZ; what is
+//! long is a job on a thread of its own ([`crate::jobs`]): `push_headers`
+//! starts one and answers, `push_status` reads it, `push_cancel` stops it.
+//!
 //! On a `FraudProof` attestation a worker thread runs the duties
 //! ([`crate::duties`]) every [`TICK`]: relaying (`autoRelay`), watching
 //! (`autoWatch`), and the disputes the configured account is party to:
@@ -23,12 +33,20 @@
 //! the reason, which `program_check` reports.
 
 // `Mutex` comes from the generated scaffold (`std::sync::Mutex`).
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use serde_json::{json, Value};
 
 use crate::{
     duties::{Duties, DutyEvent, DutyState},
+    jobs::{self, Planned, PushJobs, ReadGate},
     program_check::{self, ProgramCheck},
     view, Checkpoint, Config, Evidence, Lez, MoneroAttestation, Node, Result,
 };
@@ -37,7 +55,7 @@ use monero_attestation_types::PowMode;
 /// How often the worker runs the duties.
 const TICK: Duration = Duration::from_secs(20);
 
-pub trait MoneroAttestationModule: Send + 'static {
+pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// Store the module's config: `{ network, account, attestation,
     /// autoRelay, autoDefend, autoWatch, batch }` (network
     /// `mainnet`|`stagenet`|`testnet`|`regtest`; `account`, the LEZ account
@@ -56,25 +74,25 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// mutable attestation, for a devnet). An account the module signs with
     /// on its own is a hot wallet: it holds the stake at risk. The result is
     /// the attestation's `program_check`, or null if none is configured.
-    fn configure(&mut self, config_json: String) -> String;
+    fn configure(&self, config_json: String) -> String;
     /// The stored config.
-    fn get_config(&mut self) -> String;
+    fn get_config(&self) -> String;
     /// Switch `autoDefend` (and nothing else of the config) and save it:
     /// whether the module answers disputes on its own. `{ autoDefend }`.
-    fn set_auto_defend(&mut self, enabled: bool) -> String;
+    fn set_auto_defend(&self, enabled: bool) -> String;
     /// Whether the configured attestation is the program this module sends
     /// to: `{ program, ok, code (ok|not_a_program|wrong_image_id|mutable|
     /// unreadable), reason, imageId, expected, expectedFrom
     /// (shipped|override), immutable, allowMutable }`, or null if none is
     /// configured. Checked once per attestation and settings (again while
     /// LEZ cannot be read); until it is `ok` the module sends nothing to it.
-    fn program_check(&mut self) -> String;
+    fn program_check(&self) -> String;
 
     /// The node's height: its number of blocks.
-    fn height(&mut self) -> String;
+    fn height(&self) -> String;
     /// The block at `height` on the node's main chain: `{ height, hash,
     /// header, txHashes, txRoot }`, the transaction hashes miner first.
-    fn block(&mut self, height: u64) -> String;
+    fn block(&self, height: u64) -> String;
     /// A transaction's inclusion evidence, from the node: the pruned
     /// transaction (`tx`), its place in its block (`inclusion`: header,
     /// transaction count and index, Merkle branch), `height`, `blockHash`,
@@ -82,12 +100,12 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// another module to decode) and, if an attestation is configured,
     /// `attested`: where that attestation places it (`{ blockHash, height,
     /// timestamp, confirmations }`), or null and `attestedError`.
-    fn evidence(&mut self, txid: String) -> String;
+    fn evidence(&self, txid: String) -> String;
     /// A light-client checkpoint ending at height `top`, to start an
     /// attestation program, refusing forks deeper than `max_fork_depth`
     /// blocks: its tip, and its borsh (hex), as the attestation program's
     /// `Initialize` carries it.
-    fn checkpoint(&mut self, top: u64, max_fork_depth: u64) -> String;
+    fn checkpoint(&self, top: u64, max_fork_depth: u64) -> String;
     /// Start the configured attestation program, once, as the configured
     /// account (anyone may): from `checkpoint` (borsh, hex, as `checkpoint`
     /// gives it), or, if empty, from the node's tip (the last block, with
@@ -95,23 +113,26 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// `unchecked` (a devnet's: nothing proves the headers) or a JSON
     /// `PowMode` (`{ "FraudProof": { … } }`). Refused until the program
     /// passes its check. `{ height, hash }`: the checkpoint's tip.
-    fn initialize(&mut self, checkpoint: String, pow: String) -> String;
+    fn initialize(&self, checkpoint: String, pow: String) -> String;
 
     /// An attestation program's root (`program` in hex, or empty for the
     /// configured one): its tip (`chain`), its published config and its
     /// stall history, with `program` and `configHash`, the hash a program
     /// reading it commits to, and, for the configured one, `programCheck`.
-    fn attestation(&mut self, program: String) -> String;
+    fn attestation(&self, program: String) -> String;
     /// Where attestation `program` (hex, or empty for the configured one)
     /// places transaction `txid`: `{ blockHash, height, timestamp,
     /// confirmations }` as a program reading it would see them.
-    fn place(&mut self, program: String, txid: String) -> String;
+    fn place(&self, program: String, txid: String) -> String;
     /// Submit the block header at `height` to the configured attestation,
     /// as the configured account: `{ hash }`.
-    fn submit_header(&mut self, height: u64) -> String;
+    fn submit_header(&self, height: u64) -> String;
     /// Submit up to `max_blocks` block headers the configured attestation
-    /// program has not seen: `{ from, to }`, the heights sent.
-    fn relay(&mut self, max_blocks: u64) -> String;
+    /// program has not seen: `{ from, to }`, the heights sent. Answers when
+    /// the last is in its block (a transaction a header: for more than a
+    /// few, use `push_headers`, which is a job); other calls are not held up.
+    /// Refused while a push runs.
+    fn relay(&self, max_blocks: u64) -> String;
     /// A relayer's standing on attestation `program` (hex, or empty for the
     /// configured one): `relayer` in hex, or empty for the configured
     /// account. `{ relayer, staked: false }` if it has no stake, else also
@@ -119,11 +140,11 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// `slashed`), `pending` (claims), `claimed` and `finalized` (header
     /// claims made, and those whose finalizing added their block) and
     /// `actsFor` (the account it says it relays for, hex, or null).
-    fn relayer(&mut self, program: String, relayer: String) -> String;
+    fn relayer(&self, program: String, relayer: String) -> String;
     /// Name the account the configured account relays for on the configured
     /// attestation (hex, or empty for none), as the configured account,
     /// which must be staked there: `{ actsFor }`.
-    fn set_acts_for(&mut self, acts_for: String) -> String;
+    fn set_acts_for(&self, acts_for: String) -> String;
 
     /// What attestation `program` (hex, or empty for the configured one)
     /// holds at each height from `from` to `to` (at most 32): `[{ height,
@@ -134,24 +155,49 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// Timestamps are the headers' (seconds); `claimedAt` and
     /// `windowEndsAt` the attestation's clock. Who relayed a final block is
     /// not kept: its claim record goes when it is finalized.
-    fn headers(&mut self, program: String, from: u64, to: u64) -> String;
-    /// Push the node's headers the configured attestation lacks, up to
-    /// `to_height` (capped at the node's tip), as the configured account,
+    fn headers(&self, program: String, from: u64, to: u64) -> String;
+    /// Start pushing the node's headers the configured attestation lacks, up
+    /// to `to_height` (capped at the node's tip), as the configured account,
     /// then stop: claimed in the config's batches on a `FraudProof`
     /// attestation (staked first: `stake`; the duties finalize them once
-    /// their windows run), submitted on an `Unchecked` one. Refused while
-    /// `autoRelay` is on: the module pushes them on its own then. `{ from,
-    /// to }`, the heights pushed, `[from, to)`.
-    fn push_headers(&mut self, to_height: u64) -> String;
+    /// their windows run), submitted on an `Unchecked` one. **A job, not a
+    /// wait**: the push runs on a thread of its own and this answers at once
+    /// (after at most a few seconds' reading of what is missing) with `{
+    /// job, total, status }`: `total`, the headers it will push (null if
+    /// the plan is not read yet), and the job's `push_status`. Poll
+    /// `push_status`; `push_cancel` stops it. One push at a time: while one
+    /// runs, this answers `{ ok: false, error: "a push is running", status }`.
+    /// An error that stops it before its first transaction (not staked, the
+    /// attestation not checked, `autoRelay` on: the module pushes headers on
+    /// its own then) is this call's error; a later one is the status's
+    /// `lastError`.
+    fn push_headers(&self, to_height: u64) -> String;
+    /// The push job's progress, from memory (it never waits for LEZ or the
+    /// node, and answers while the push sends): `{ job, state (idle|
+    /// planning|running|done|failed|cancelled), running, cancelling, total,
+    /// sent, remaining, transactions, failed, lastError, startedAt,
+    /// finishedAt, elapsedMs, rate, etaMs, heightsDone: { from, to },
+    /// dutiesRunning }`. `total`, `sent` and `remaining` count headers,
+    /// `transactions` the header transactions sent (a batch is one),
+    /// `failed` the transactions that failed (the push stops at the first),
+    /// `rate` headers a second, `etaMs` the time left at that rate,
+    /// `heightsDone` the heights pushed so far, `[from, to)`; times are
+    /// wall-clock ms. After the push ends, the last push's, until the next.
+    /// `dutiesRunning`: the module's own duties are in a pass.
+    fn push_status(&self) -> String;
+    /// Stop the running push after the transaction in flight (the headers
+    /// sent stay sent: a later `push_headers` goes on from them): `{
+    /// cancelled, status }`, `cancelled` false if none was running.
+    fn push_cancel(&self) -> String;
     /// Stake the configured account on the configured `FraudProof`
     /// attestation: its stake moves from the account's native balance into
     /// the program's vault. `{ amount }`.
-    fn stake(&mut self) -> String;
+    fn stake(&self) -> String;
     /// Start leaving: no new claims; `withdraw` once the delay has run and
     /// no claim is pending.
-    fn unstake(&mut self) -> String;
+    fn unstake(&self) -> String;
     /// Withdraw the configured account's stake: `{ amount }`.
-    fn withdraw(&mut self) -> String;
+    fn withdraw(&self) -> String;
     /// The pending claims of attestation `program` (hex, or empty for the
     /// configured one) the module finds wrong, checked against RandomX and
     /// the node: `[{ program, claimHash, kind (header|cache), height,
@@ -162,7 +208,7 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// claim: challenge `challengeClaim`); `not_on_main_chain` (a valid
     /// proof of work off the node's chain: no fraud proof shows it, the
     /// heavier chain and the fork bound handle it; not challengeable).
-    fn suspicious_headers(&mut self, program: String) -> String;
+    fn suspicious_headers(&self, program: String) -> String;
     /// Challenge `claim` (hex) on the configured attestation (`program`,
     /// hex, or empty), as the configured account: posts the challenger's
     /// bond, refused unless the module finds the claim false. A person
@@ -172,7 +218,7 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// missed (the module stopped, or `autoDefend` off, past a deadline)
     /// forfeits the bond. The dispute's status, as `dispute_status` gives
     /// it.
-    fn challenge(&mut self, program: String, claim: String) -> String;
+    fn challenge(&self, program: String, claim: String) -> String;
     /// The configured account's dispute on `claim` (hex) on attestation
     /// `program` (hex, or empty): `{ program, claim, challenger, role
     /// (challenger|claimant), outcome (open|won|lost|closed), rounds,
@@ -180,10 +226,10 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// deadline, bond, note, move }`; `move` is the move it awaits from
     /// the account (`bisect`, `one_step`, `choose`, `claim_bond`,
     /// `claim_win`, `close`), or null.
-    fn dispute_status(&mut self, program: String, claim: String) -> String;
+    fn dispute_status(&self, program: String, claim: String) -> String;
     /// Every dispute the configured account is or was party to, as
     /// `dispute_status` gives each.
-    fn disputes(&mut self) -> String;
+    fn disputes(&self) -> String;
     /// The open disputes that await a move from the configured account,
     /// as the last pass of the duties left them (every 20 s; `tick` runs
     /// one): `[{ ...dispute_status, move, deadline, now, timeLeft,
@@ -193,7 +239,7 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// attestation's clock, ms; null for a claim on the other party's
     /// missed deadline), `timeLeft` ms from `now`, `account` the one that
     /// would sign. Empty with `autoDefend` on: the module answers them.
-    fn awaiting(&mut self) -> String;
+    fn awaiting(&self) -> String;
     /// Make the next move in the dispute on `claim` (hex) on the configured
     /// attestation `program` (hex, or empty), as the configured account:
     /// one transaction, `{ move, dispute }` (`dispute`: its status). The
@@ -201,12 +247,12 @@ pub trait MoneroAttestationModule: Send + 'static {
     /// off nothing else sends a move. `challenger` (hex) names the dispute
     /// if the claim has several, else empty. Refused if no move is due.
     /// Answers `busy: ...` while the duties' pass runs: try again.
-    fn respond(&mut self, program: String, claim: String, challenger: String) -> String;
+    fn respond(&self, program: String, claim: String, challenger: String) -> String;
     /// Run the duties once now (the worker runs them every 20 s): `{ events,
     /// errors }`.
-    fn tick(&mut self) -> String;
+    fn tick(&self) -> String;
 
-    fn on_context_ready(&mut self, _ctx: &RustModuleContext) {}
+    fn on_context_ready(&self, _ctx: &RustModuleContext) {}
 }
 
 pub trait MoneroAttestationModuleEvents {
@@ -255,7 +301,28 @@ const LEZ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 struct LezClient {
     refuse: Option<String>,
     payer: String,
+    /// A background sender (a push job, the duties): it lets the reads that
+    /// wait go first ([`READS`]).
+    yields: bool,
 }
+
+/// The module's transactions, one at a time. A transaction is sent, then
+/// waited for before the next is built on what it wrote, and the wallet
+/// takes the signer's nonce when it sends: two calls sending together
+/// (a push job and a `stake`, a `respond` and the duties) could send with
+/// one nonce. The lane is held for one transaction (send, block, receipt),
+/// never for a job; reads do not take it.
+static SEND_LANE: Mutex<()> = Mutex::new(());
+
+/// The reads in flight. `lez_core` answers one call at a time, and a send
+/// holds its wallet until the transaction is in a block, so a read waits for
+/// the send in flight; a background sender waits for the reads that are
+/// waiting before it sends the next, so they wait for one transaction and
+/// not for a queue of them.
+static READS: ReadGate = ReadGate::new();
+
+/// The longest a background send waits for reads to end.
+const READ_PRIORITY: Duration = Duration::from_secs(3);
 
 impl Lez for LezClient {
     fn send(
@@ -269,6 +336,11 @@ impl Lez for LezClient {
         if let Some(why) = &self.refuse {
             return Err(format!("refused: {why}"));
         }
+        if self.yields {
+            READS.wait_idle(READ_PRIORITY);
+        }
+        // A poisoned lane guards nothing: the transaction before it failed.
+        let _lane = SEND_LANE.lock().unwrap_or_else(|e| e.into_inner());
         // The configured account pays, with the wallet's default fees. The
         // wallet simulates the transaction first and refuses one that would
         // revert; it answers `{ success, tx_hash, error, … }` once the
@@ -354,17 +426,21 @@ fn json_of<T: serde::Serialize + ?Sized>(value: &T) -> Result<Value> {
 
 #[derive(Default)]
 struct MoneroAttestationModuleImpl {
-    config: Config,
-    path: Option<PathBuf>,
-    /// The config as the worker reads it.
-    shared: Arc<Mutex<Config>>,
+    /// The stored config, as the calls and the worker read it: held to copy
+    /// it or to replace it, never across a call to the node or to LEZ.
+    config: Arc<Mutex<Config>>,
+    path: Mutex<Option<PathBuf>>,
     /// The duties' memory, saved under the persistence path.
     duties: Arc<Mutex<Duties>>,
     /// The duties' state as last left, for reads while `duties` is held.
     seen: Arc<Mutex<DutyState>>,
     /// The configured attestation's program check, shared with the worker.
     check: Arc<Mutex<Option<ProgramCheck>>>,
-    worker: bool,
+    /// The push job: one at a time.
+    push: Arc<PushJobs>,
+    /// The duties' worker is in a pass.
+    in_pass: Arc<AtomicBool>,
+    worker: AtomicBool,
 }
 
 /// The program check of `config`'s attestation: the one in `slot` if it is
@@ -380,7 +456,7 @@ fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<P
     let program = config.attestation().ok()?;
     let c = match program_check::kept_or_new(
         kept.as_ref(),
-        &LezClient { refuse: None, payer: String::new() },
+        &LezClient { refuse: None, payer: String::new(), yields: false },
         &program,
         config,
     ) {
@@ -425,9 +501,14 @@ fn refusal(check: &Option<ProgramCheck>, config: &Config) -> Option<String> {
 }
 
 fn chain_of(config: &Config, check: &Option<ProgramCheck>) -> MoneroAttestation<NodeClient, LezClient> {
+    chain_with(config, check, false)
+}
+
+/// [`chain_of`], for a background sender (`yields`: it steps aside for reads).
+fn chain_with(config: &Config, check: &Option<ProgramCheck>, yields: bool) -> MoneroAttestation<NodeClient, LezClient> {
     MoneroAttestation {
         node: NodeClient { network: config.network.clone() },
-        lez: LezClient { refuse: refusal(check, config), payer: config.account.clone() },
+        lez: LezClient { refuse: refusal(check, config), payer: config.account.clone(), yields },
         config: config.clone(),
     }
 }
@@ -442,6 +523,22 @@ fn emit(events: &[DutyEvent]) {
     }
 }
 
+/// The duties' flag, set while a pass runs (also if it panics).
+struct InPass<'a>(&'a AtomicBool);
+
+impl<'a> InPass<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        InPass(flag)
+    }
+}
+
+impl Drop for InPass<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// One pass of the duties, if there is anything to do: relaying or
 /// watching on, or a dispute open.
 fn tick_once(
@@ -449,6 +546,7 @@ fn tick_once(
     duties: &Mutex<Duties>,
     seen: &Mutex<DutyState>,
     check: &Mutex<Option<ProgramCheck>>,
+    in_pass: &AtomicBool,
 ) -> Result<(Vec<DutyEvent>, Vec<String>)> {
     if config.attestation.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -459,8 +557,9 @@ fn tick_once(
     if !(config.auto_relay || config.auto_watch || open || owns) {
         return Ok((Vec::new(), Vec::new()));
     }
+    let _pass = InPass::enter(in_pass);
     let check = ensure_check(config, check);
-    let out = chain_of(config, &check).tick(&mut d);
+    let out = chain_with(config, &check, true).tick(&mut d);
     if let Ok(mut seen) = seen.lock() {
         *seen = d.state.clone();
     }
@@ -471,18 +570,27 @@ fn tick_once(
 const BUSY: &str =
     "busy: the module's duties are running (a transaction waits for its block); try again in a few seconds";
 
+/// How long `push_headers` waits for the job to read what is missing before
+/// it answers (the plan is then in the status, whenever it is read).
+const PLAN_WAIT: Duration = Duration::from_secs(3);
+
 impl MoneroAttestationModuleImpl {
+    /// The stored config, copied: nothing is held while it is used.
+    fn cfg(&self) -> Config {
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn chain(&self) -> MoneroAttestation<NodeClient, LezClient> {
-        chain_of(&self.config, &ensure_check(&self.config, &self.check))
+        let config = self.cfg();
+        chain_of(&config, &ensure_check(&config, &self.check))
     }
 
     /// `f` on the duties, if no one else holds them; else refused, [`BUSY`].
     ///
-    /// The worker holds them for a whole pass of its duties, and a pass
-    /// waits on lez_core, whose answers come through this, the main,
-    /// thread: waiting here for the lock would never end. So would a call
-    /// that comes in while this thread waits on lez_core with the lock held
-    /// (its event loop runs meanwhile).
+    /// The worker holds them for a whole pass of its duties, which waits
+    /// for each transaction's block; a call that waited for them would hold
+    /// its own thread for the pass (and, were the module single-threaded,
+    /// every call after it).
     fn with_duties<T>(&self, f: impl FnOnce(&mut Duties) -> Result<T>) -> Result<T> {
         let mut d = match self.duties.try_lock() {
             Ok(d) => d,
@@ -509,17 +617,27 @@ impl MoneroAttestationModuleImpl {
         }
     }
 
+    /// Refuse to send while a push runs (`what` says what was asked): its
+    /// transactions and this one's would build on the same state.
+    fn not_while_pushing(&self, what: &str) -> Result<()> {
+        if self.push.running() {
+            return Err(format!("a push is running: {what} waits for it (push_status, push_cancel)"));
+        }
+        Ok(())
+    }
+
     /// Check, save and use `config`.
-    fn store_config(&mut self, config: Config) -> Result<()> {
+    fn store_config(&self, config: Config) -> Result<()> {
         config.check()?;
-        if let Some(path) = &self.path {
+        let mut stored = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        if config.auto_relay && !stored.auto_relay && self.push.running() {
+            return Err("a push is running: autoRelay waits for it (push_status, push_cancel)".into());
+        }
+        if let Some(path) = &*self.path.lock().unwrap_or_else(|e| e.into_inner()) {
             std::fs::write(path, serde_json::to_string_pretty(&config).expect("serializable"))
                 .map_err(|e| format!("cannot save the config: {e}"))?;
         }
-        if let Ok(mut shared) = self.shared.lock() {
-            *shared = config.clone();
-        }
-        self.config = config;
+        *stored = config;
         Ok(())
     }
 
@@ -531,7 +649,7 @@ impl MoneroAttestationModuleImpl {
     /// `program` in hex, or the configured attestation if empty.
     fn program(&self, program: &str) -> Result<crate::AccountId> {
         if program.is_empty() {
-            self.config.attestation()
+            self.cfg().attestation()
         } else {
             crate::hash(program).map_err(|e| format!("program: {e}"))
         }
@@ -540,9 +658,10 @@ impl MoneroAttestationModuleImpl {
     fn evidence_json(&self, e: &Evidence) -> Result<Value> {
         let mut v = json_of(e)?;
         v["borsh"] = Value::String(hex::encode(borsh::to_vec(e).map_err(|e| e.to_string())?));
-        if !self.config.attestation.is_empty() {
+        let config = self.cfg();
+        if !config.attestation.is_empty() {
             let tx_hash = e.tx.parse().map_err(|e| format!("{e:?}"))?.hash;
-            match self.config.attestation().and_then(|a| self.chain().place(&a, &tx_hash, &e.inclusion)) {
+            match config.attestation().and_then(|a| self.chain().place(&a, &tx_hash, &e.inclusion)) {
                 Ok(placed) => v["attested"] = inclusion_json(&placed),
                 Err(error) => {
                     v["attested"] = Value::Null;
@@ -551,6 +670,13 @@ impl MoneroAttestationModuleImpl {
             }
         }
         Ok(v)
+    }
+
+    /// The push job's status, with whether the duties are in a pass.
+    fn push_status_json(&self) -> Value {
+        let mut v = self.push.status();
+        v["dutiesRunning"] = Value::Bool(self.in_pass.load(Ordering::SeqCst));
+        v
     }
 }
 
@@ -564,38 +690,45 @@ fn inclusion_json(i: &crate::Inclusion) -> Value {
 }
 
 impl MoneroAttestationModule for MoneroAttestationModuleImpl {
-    fn on_context_ready(&mut self, ctx: &RustModuleContext) {
+    fn on_context_ready(&self, ctx: &RustModuleContext) {
         let base = PathBuf::from(&ctx.instance_persistence_path);
         let path = base.join("monero_attestation.json");
-        if let Some(c) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
-            self.config = c;
-        }
-        self.path = Some(path);
-        *self.shared.lock().expect("not poisoned") = self.config.clone();
+        let config = {
+            let mut stored = self.config.lock().expect("not poisoned");
+            if let Some(c) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+                *stored = c;
+            }
+            stored.clone()
+        };
+        *self.path.lock().expect("not poisoned") = Some(path);
         // Disputes survive a restart: the duties are saved on every move.
         let loaded = Duties::load(Some(base.join("duties.json")));
         *self.seen.lock().expect("not poisoned") = loaded.state.clone();
         *self.duties.lock().expect("not poisoned") = loaded;
         // The attestation's program check, once LEZ answers (again on each
         // call until it does).
-        ensure_check(&self.config, &self.check);
-        if self.config.auto_relay || self.config.auto_watch || self.config.auto_defend {
+        ensure_check(&config, &self.check);
+        if config.auto_relay || config.auto_watch || config.auto_defend {
             eprintln!(
                 "monero_attestation_module: account {} signs on its own (autoRelay {}, autoDefend {}, autoWatch {}): a hot wallet",
-                self.config.account, self.config.auto_relay, self.config.auto_defend, self.config.auto_watch
+                config.account, config.auto_relay, config.auto_defend, config.auto_watch
             );
         }
-        if !self.worker {
-            self.worker = true;
-            let (shared, duties, seen, check) =
-                (Arc::clone(&self.shared), Arc::clone(&self.duties), Arc::clone(&self.seen), Arc::clone(&self.check));
+        if !self.worker.swap(true, Ordering::SeqCst) {
+            let (shared, duties, seen, check, in_pass) = (
+                Arc::clone(&self.config),
+                Arc::clone(&self.duties),
+                Arc::clone(&self.seen),
+                Arc::clone(&self.check),
+                Arc::clone(&self.in_pass),
+            );
             std::thread::spawn(move || loop {
                 std::thread::sleep(TICK);
                 let config = match shared.lock() {
                     Ok(c) => c.clone(),
                     Err(_) => return,
                 };
-                match tick_once(&config, &duties, &seen, &check) {
+                match tick_once(&config, &duties, &seen, &check, &in_pass) {
                     Ok((events, errors)) => {
                         emit(&events);
                         for e in errors {
@@ -608,7 +741,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         }
     }
 
-    fn configure(&mut self, config_json: String) -> String {
+    fn configure(&self, config_json: String) -> String {
         let config: Config = match serde_json::from_str(&config_json) {
             Ok(c) => c,
             Err(e) => return err(format!("bad config: {e}")),
@@ -616,27 +749,30 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         if let Err(e) = self.store_config(config) {
             return err(e);
         }
-        reply(json_of(&ensure_check(&self.config, &self.check)))
+        let config = self.cfg();
+        reply(json_of(&ensure_check(&config, &self.check)))
     }
 
-    fn set_auto_defend(&mut self, enabled: bool) -> String {
-        let config = Config { auto_defend: enabled, ..self.config.clone() };
+    fn set_auto_defend(&self, enabled: bool) -> String {
+        let config = Config { auto_defend: enabled, ..self.cfg() };
         reply(self.store_config(config).map(|()| json!({ "autoDefend": enabled })))
     }
 
-    fn get_config(&mut self) -> String {
-        reply(serde_json::to_value(&self.config).map_err(|e| e.to_string()))
+    fn get_config(&self) -> String {
+        reply(serde_json::to_value(self.cfg()).map_err(|e| e.to_string()))
     }
 
-    fn program_check(&mut self) -> String {
-        reply(json_of(&ensure_check(&self.config, &self.check)))
+    fn program_check(&self) -> String {
+        let _read = READS.enter();
+        let config = self.cfg();
+        reply(json_of(&ensure_check(&config, &self.check)))
     }
 
-    fn height(&mut self) -> String {
+    fn height(&self) -> String {
         reply(self.chain().height().map(Value::from))
     }
 
-    fn block(&mut self, height: u64) -> String {
+    fn block(&self, height: u64) -> String {
         let run = || {
             let b = self.chain().block(height)?;
             Ok(json!({
@@ -650,11 +786,12 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn evidence(&mut self, txid: String) -> String {
+    fn evidence(&self, txid: String) -> String {
+        let _read = READS.enter();
         reply(self.chain().evidence(&txid).and_then(|e| self.evidence_json(&e)))
     }
 
-    fn checkpoint(&mut self, top: u64, max_fork_depth: u64) -> String {
+    fn checkpoint(&self, top: u64, max_fork_depth: u64) -> String {
         let run = || -> Result<Value> {
             let cp = self.chain().checkpoint(top, max_fork_depth)?;
             let tip = cp.entries.last().ok_or("an empty checkpoint")?;
@@ -669,7 +806,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn initialize(&mut self, checkpoint: String, pow: String) -> String {
+    fn initialize(&self, checkpoint: String, pow: String) -> String {
         let run = || -> Result<Value> {
             let pow: PowMode = if pow.trim().eq_ignore_ascii_case("unchecked") {
                 PowMode::Unchecked
@@ -693,7 +830,8 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn attestation(&mut self, program: String) -> String {
+    fn attestation(&self, program: String) -> String {
+        let _read = READS.enter();
         let run = || {
             let configured = program.is_empty();
             let program = self.program(&program)?;
@@ -702,14 +840,16 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             v["program"] = Value::String(hex::encode(program));
             v["configHash"] = Value::String(hex::encode(head.config.hash()));
             if configured {
-                v["programCheck"] = json_of(&ensure_check(&self.config, &self.check))?;
+                let config = self.cfg();
+                v["programCheck"] = json_of(&ensure_check(&config, &self.check))?;
             }
             Ok(v)
         };
         reply(run())
     }
 
-    fn place(&mut self, program: String, txid: String) -> String {
+    fn place(&self, program: String, txid: String) -> String {
+        let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
             let chain = self.chain();
@@ -720,19 +860,28 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn submit_header(&mut self, height: u64) -> String {
-        reply(self.chain().submit_header(height).map(|h| json!({ "hash": hex::encode(h) })))
+    fn submit_header(&self, height: u64) -> String {
+        let run = || {
+            self.not_while_pushing("submit_header")?;
+            self.chain().submit_header(height).map(|h| json!({ "hash": hex::encode(h) }))
+        };
+        reply(run())
     }
 
-    fn relay(&mut self, max_blocks: u64) -> String {
-        reply(self.chain().relay(max_blocks).map(|(from, to)| json!({ "from": from, "to": to })))
+    fn relay(&self, max_blocks: u64) -> String {
+        let run = || {
+            self.not_while_pushing("relay")?;
+            self.chain().relay(max_blocks).map(|(from, to)| json!({ "from": from, "to": to }))
+        };
+        reply(run())
     }
 
-    fn relayer(&mut self, program: String, relayer: String) -> String {
+    fn relayer(&self, program: String, relayer: String) -> String {
+        let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
             let relayer = if relayer.is_empty() {
-                self.config.account_id()?
+                self.cfg().account_id()?
             } else {
                 crate::hash(&relayer).map_err(|e| format!("relayer: {e}"))?
             };
@@ -741,7 +890,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn set_acts_for(&mut self, acts_for: String) -> String {
+    fn set_acts_for(&self, acts_for: String) -> String {
         let run = || {
             let acts_for = if acts_for.is_empty() {
                 None
@@ -754,41 +903,70 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn push_headers(&mut self, to_height: u64) -> String {
-        let run = || {
-            if self.config.auto_relay {
-                return Err("autoRelay is on: the module pushes headers on its own".to_string());
+    fn push_headers(&self, to_height: u64) -> String {
+        let config = self.cfg();
+        if config.auto_relay {
+            return err("autoRelay is on: the module pushes headers on its own");
+        }
+        let job = match self.push.start() {
+            Ok(job) => job,
+            Err(status) => {
+                return json!({ "ok": false, "error": "a push is running", "status": status }).to_string();
             }
-            let chain = self.chain();
-            let (from, to) = self.with_duties(|d| chain.push_headers(d, to_height))?;
-            Ok(json!({ "from": from, "to": to }))
         };
-        reply(run())
+        // The job's thread reads what is missing and sends; this call waits
+        // only for the plan, so that a push that cannot start says why.
+        let (push, duties, seen, check) =
+            (Arc::clone(&self.push), Arc::clone(&self.duties), Arc::clone(&self.seen), Arc::clone(&self.check));
+        let started = std::thread::Builder::new().name("push_headers".into()).spawn(move || {
+            let chain = chain_with(&config, &ensure_check(&config, &check), true);
+            jobs::run_push(&push, job, &chain, &duties, &seen, to_height);
+        });
+        if let Err(e) = started {
+            self.push.finish(job, Err(format!("cannot start the push: {e}")));
+            return err(format!("cannot start the push: {e}"));
+        }
+        match self.push.wait_planned(job, PLAN_WAIT) {
+            Planned::Failed(e) => err(e),
+            Planned::Total(total) => ok(json!({ "job": job, "total": total, "status": self.push_status_json() })),
+            Planned::Pending => ok(json!({ "job": job, "total": null, "status": self.push_status_json() })),
+        }
     }
 
-    fn stake(&mut self) -> String {
+    fn push_status(&self) -> String {
+        ok(self.push_status_json())
+    }
+
+    fn push_cancel(&self) -> String {
+        let cancelled = self.push.cancel();
+        ok(json!({ "cancelled": cancelled, "status": self.push_status_json() }))
+    }
+
+    fn stake(&self) -> String {
         reply(self.chain().stake().map(|a| json!({ "amount": a.to_string() })))
     }
 
-    fn unstake(&mut self) -> String {
+    fn unstake(&self) -> String {
         reply(self.chain().unstake().map(|()| Value::Null))
     }
 
-    fn withdraw(&mut self) -> String {
+    fn withdraw(&self) -> String {
         reply(self.chain().withdraw().map(|a| json!({ "amount": a.to_string() })))
     }
 
-    fn headers(&mut self, program: String, from: u64, to: u64) -> String {
+    fn headers(&self, program: String, from: u64, to: u64) -> String {
+        let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
-            let me = self.config.account_id().ok();
+            let me = self.cfg().account_id().ok();
             let found = self.chain().headers(&program, from, to)?;
             Ok(Value::Array(found.iter().map(|h| h.to_json(me.as_ref())).collect()))
         };
         reply(run())
     }
 
-    fn suspicious_headers(&mut self, program: String) -> String {
+    fn suspicious_headers(&self, program: String) -> String {
+        let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
             let found = self.chain().suspicious(&program)?;
@@ -797,7 +975,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn challenge(&mut self, program: String, claim: String) -> String {
+    fn challenge(&self, program: String, claim: String) -> String {
         let run = || {
             let (program, claim) = self.claim_of(&program, &claim)?;
             let chain = self.chain();
@@ -809,7 +987,8 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn dispute_status(&mut self, program: String, claim: String) -> String {
+    fn dispute_status(&self, program: String, claim: String) -> String {
+        let _read = READS.enter();
         let run = || {
             let (program, claim) = self.claim_of(&program, &claim)?;
             let chain = self.chain();
@@ -818,7 +997,8 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn disputes(&mut self) -> String {
+    fn disputes(&self) -> String {
+        let _read = READS.enter();
         let run = || {
             let chain = self.chain();
             self.read_duties(|d| {
@@ -829,12 +1009,13 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn awaiting(&mut self) -> String {
+    fn awaiting(&self) -> String {
+        let _read = READS.enter();
         let chain = self.chain();
         reply(self.read_duties(|d| chain.awaiting(d)))
     }
 
-    fn respond(&mut self, program: String, claim: String, challenger: String) -> String {
+    fn respond(&self, program: String, claim: String, challenger: String) -> String {
         let run = || {
             let (program, claim) = self.claim_of(&program, &claim)?;
             let challenger = Some(challenger.trim())
@@ -850,7 +1031,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         reply(run())
     }
 
-    fn tick(&mut self) -> String {
+    fn tick(&self) -> String {
         let run = || {
             let (events, errors) = {
                 let chain = self.chain();

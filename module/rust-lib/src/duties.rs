@@ -311,6 +311,29 @@ pub enum DutyEvent {
     DisputeChanged(Value),
 }
 
+/// What a push tells whoever watches it, and what that may tell it
+/// ([`MoneroAttestation::push_headers_with`]).
+pub trait PushObserver {
+    /// What the push will do: `total` headers from height `from`.
+    fn planned(&mut self, from: u64, total: u64);
+    /// A header transaction was sent: heights below `upto` are pushed.
+    fn sent(&mut self, upto: u64);
+    /// Whether to stop before the next transaction.
+    fn stop(&mut self) -> bool {
+        false
+    }
+    /// A step ended, sent or not: the duties as the push left them.
+    fn synced(&mut self, _duties: &Duties) {}
+}
+
+/// A push nobody watches.
+struct NoObserver;
+
+impl PushObserver for NoObserver {
+    fn planned(&mut self, _: u64, _: u64) {}
+    fn sent(&mut self, _: u64) {}
+}
+
 /// The duties' memory: what is saved, and the runs kept for disputes.
 #[derive(Default)]
 pub struct Duties {
@@ -709,23 +732,59 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// `Submit` on an `Unchecked` one. Returns the heights pushed, `[from,
     /// to)`; empty if none was missing.
     pub fn push_headers(&self, duties: &mut Duties, to_height: u64) -> Result<(u64, u64)> {
+        self.push_headers_with(duties, to_height, &mut NoObserver)
+    }
+
+    /// [`Self::push_headers`], telling `obs` the plan, each transaction sent
+    /// and the duties as they stand after it, and stopping when it says so
+    /// (after the transaction in flight): the heights pushed so far.
+    pub fn push_headers_with(
+        &self,
+        duties: &mut Duties,
+        to_height: u64,
+        obs: &mut dyn PushObserver,
+    ) -> Result<(u64, u64)> {
         let program = self.config.attestation()?;
         let end = to_height.saturating_add(1).min(self.node.count()?);
         if let PowMode::Unchecked = self.head(&program)?.config.pow {
             let from = self.tip_height()? + 1;
             let to = end.max(from);
+            obs.planned(from, to - from);
+            let mut done = from;
             for height in from..to {
+                if obs.stop() {
+                    break;
+                }
                 self.submit_header(height).map_err(|e| format!("header {height}: {e}"))?;
+                done = height + 1;
+                obs.sent(done);
             }
-            return Ok((from, to));
+            return Ok((from, done));
         }
-        let (from, mut to) = self.relay_claims_until(duties, end)?;
-        while to < end {
-            let (f, t) = self.relay_claims_until(duties, end)?;
+        // Where the claims go on from, and whether the account may make them.
+        let (head, _) = self.fraud_head(&program)?;
+        match self.own_stake(&program)? {
+            Some(Stake { status: StakeStatus::Active, .. }) => {}
+            _ => return Err("the configured account is not staked on the attestation (call stake)".into()),
+        }
+        let first = self.claim_parent(duties, &program, &head)?.0 + 1;
+        obs.planned(first, end.saturating_sub(first));
+        let (mut from, mut to) = (first, first);
+        let mut first_step = true;
+        while to < end && !obs.stop() {
+            let step = self.relay_claims_until(duties, end);
+            obs.synced(duties);
+            let (f, t) = step?;
+            if first_step {
+                from = f;
+                to = f;
+                first_step = false;
+            }
             if f == t {
                 break;
             }
             to = t;
+            obs.sent(to);
         }
         Ok((from, to))
     }
