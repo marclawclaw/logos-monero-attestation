@@ -14,6 +14,13 @@
 //! what it added back, under the lock, between two transactions
 //! ([`run_push`]).
 //!
+//! A push does not hang when LEZ stops answering. Every call out is bounded
+//! ([`crate::guard`]), so a send that gets no answer is an error; the job
+//! then tries again after a pause, up to [`PushPolicy::attempts`] times in a
+//! row without progress, saying so in the status (`retry`), and ends as
+//! `failed` with `lastError` when they are spent. The status is memory only:
+//! it answers whatever LEZ does.
+//!
 //! [`ReadGate`] is the other half: `lez_core` serializes its calls (its
 //! wallet is behind one mutex, held while a transaction is simulated, sent
 //! and waited for), so a read that comes in during a push waits for the
@@ -26,7 +33,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Condvar, Mutex,
+        Condvar, Mutex, MutexGuard, TryLockError,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,8 +42,47 @@ use serde_json::{json, Value};
 
 use crate::{
     duties::{Duties, DutyState, PushObserver},
+    guard::is_unreachable,
     Lez, MoneroAttestation, Node, Result,
 };
+
+/// `m`, if it is free within `wait`: never waits for good on a lock another
+/// thread may hold across a slow pass. A poisoned lock guards nothing that
+/// can be trusted less than it was.
+pub fn lock_for<T>(m: &Mutex<T>, wait: Duration) -> Result<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("busy: the duties are in use (waited {} s)", wait.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// How a push job meets a call that gets no answer.
+#[derive(Clone, Debug)]
+pub struct PushPolicy {
+    /// Tries in a row that end without a header sent, the first included:
+    /// then the push fails.
+    pub attempts: u32,
+    /// The pause before the second try; each next is twice the one before.
+    pub backoff: Duration,
+    /// How long the job waits for the duties' lock between two transactions
+    /// (a pass of the duties holds it).
+    pub lock_wait: Duration,
+}
+
+impl Default for PushPolicy {
+    fn default() -> Self {
+        PushPolicy { attempts: 3, backoff: Duration::from_secs(10), lock_wait: Duration::from_secs(60) }
+    }
+}
 
 /// How a push stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,11 +134,25 @@ struct PushState {
     /// Transactions that failed (the job stops at the first).
     failed: u64,
     last_error: Option<String>,
+    /// Waiting to try again after an error that a retry may cure.
+    retry: Option<Retry>,
+    /// Tries made again, over the job.
+    retries: u64,
     /// Wall clock, ms.
     started_at: u64,
     finished_at: Option<u64>,
     started: Option<Instant>,
     ended: Option<Instant>,
+}
+
+/// A try that failed, and the next one.
+#[derive(Debug)]
+struct Retry {
+    /// The try that failed, from 1, and how many there are at most.
+    attempt: u32,
+    of: u32,
+    error: String,
+    at: Instant,
 }
 
 /// What `push_headers` waits for before it answers.
@@ -116,7 +176,8 @@ pub struct PushJobs {
     cancel: AtomicBool,
 }
 
-fn wall_ms() -> u64 {
+/// The wall clock, in ms.
+pub fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -170,10 +231,40 @@ impl PushJobs {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.job == job && s.phase.active() {
             s.phase = PushPhase::Running;
-            s.total = Some(total);
-            s.from = from;
-            s.upto = from;
+            s.retry = None;
+            if s.total.is_some() {
+                // Planned again, after a try that failed: what was pushed
+                // stays pushed (and what a lost reply hid is on LEZ: the
+                // plan starts after it), and what is missing now is the rest.
+                s.upto = s.upto.max(from);
+                s.total = Some(s.upto.saturating_sub(s.from) + total);
+            } else {
+                s.total = Some(total);
+                s.from = from;
+                s.upto = from;
+            }
             self.changed.notify_all();
+        }
+    }
+
+    /// A try failed with `error`, which a retry may cure: the next, number
+    /// `attempt + 1` of `of`, comes after `pause`.
+    pub fn retrying(&self, job: u64, attempt: u32, of: u32, error: &str, pause: Duration) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.job == job && s.phase.active() {
+            s.retries += 1;
+            s.last_error = Some(error.to_owned());
+            s.retry = Some(Retry { attempt, of, error: error.to_owned(), at: Instant::now() + pause });
+        }
+    }
+
+    /// Header transactions sent so far by `job`.
+    pub fn progress(&self, job: u64) -> u64 {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.job == job {
+            s.transactions
+        } else {
+            0
         }
     }
 
@@ -183,6 +274,7 @@ impl PushJobs {
         if s.job == job && s.phase.active() {
             s.upto = s.upto.max(upto);
             s.transactions += 1;
+            s.retry = None;
         }
     }
 
@@ -194,6 +286,8 @@ impl PushJobs {
         }
         match result {
             Ok((from, to)) => {
+                // A job that ended well has no error to show.
+                s.last_error = None;
                 if s.total.is_none() {
                     s.from = from;
                     s.upto = to;
@@ -212,6 +306,7 @@ impl PushJobs {
             }
         }
         s.cancelling = false;
+        s.retry = None;
         s.finished_at = Some(wall_ms());
         s.ended = Some(Instant::now());
         self.changed.notify_all();
@@ -244,8 +339,11 @@ impl PushJobs {
 
     /// The push's status: `{ job, state (idle|planning|running|done|failed|
     /// cancelled), running, cancelling, total, sent, remaining, transactions,
-    /// failed, lastError, startedAt, finishedAt, elapsedMs, rate, etaMs,
-    /// heightsDone }`. `total`, `sent` and `remaining` count headers; `rate`
+    /// failed, lastError, retry, retries, startedAt, finishedAt, elapsedMs,
+    /// rate, etaMs, heightsDone }`. `retry`: while the job waits to try again
+    /// after a call that got no answer, `{ attempt, of, error, nextInMs }`
+    /// (the try that failed, the tries there are, why, the pause left), else
+    /// null; `retries`, the tries made again so far. `total`, `sent` and `remaining` count headers; `rate`
     /// is headers a second since the start (null before the first); `etaMs`
     /// the time left at that rate (null while running with no rate, or when
     /// not running); `heightsDone`: `{ from, to }`, the heights pushed so
@@ -274,6 +372,13 @@ impl PushJobs {
             "transactions": s.transactions,
             "failed": s.failed,
             "lastError": s.last_error,
+            "retry": s.retry.as_ref().map(|r| json!({
+                "attempt": r.attempt,
+                "of": r.of,
+                "error": r.error,
+                "nextInMs": u64::try_from(r.at.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX),
+            })),
+            "retries": s.retries,
             "startedAt": if s.job == 0 { Value::Null } else { json!(s.started_at) },
             "finishedAt": s.finished_at,
             "elapsedMs": elapsed.map(|e| u64::try_from(e.as_millis()).unwrap_or(u64::MAX)),
@@ -347,33 +452,32 @@ struct Observer<'a> {
     /// What the copy held at the last merge.
     own: BTreeSet<monero_attestation_types::ClaimId>,
     caches: BTreeSet<monero_attestation_types::ClaimId>,
+    /// How long a merge waits for the shared duties.
+    lock_wait: Duration,
 }
 
-impl PushObserver for Observer<'_> {
-    fn planned(&mut self, from: u64, total: u64) {
-        self.jobs.planned(self.job, from, total);
-    }
-
-    fn sent(&mut self, upto: u64) {
-        self.jobs.sent(self.job, upto);
-    }
-
-    fn stop(&mut self) -> bool {
-        self.jobs.cancelled(self.job)
-    }
-
-    fn synced(&mut self, local: &Duties) {
+impl Observer<'_> {
+    /// Merge what `local` added since the last merge. If the shared duties
+    /// are not free within `wait` nothing is merged (it is, at the next).
+    fn merge(&mut self, local: &Duties, wait: Duration) {
         let added_own: Vec<_> = local.state.own.iter().filter(|c| !self.own.contains(&c.id)).cloned().collect();
         let added_caches: Vec<_> =
             local.state.caches.iter().filter(|(_, _, id)| !self.caches.contains(id)).cloned().collect();
-        self.own.extend(local.state.own.iter().map(|c| c.id));
-        self.caches.extend(local.state.caches.iter().map(|c| c.2));
         if added_own.is_empty() && added_caches.is_empty() {
             return;
         }
         // The lock is held to add a few entries and save, not while the job
-        // sends or reads.
-        let Ok(mut d) = self.shared.lock() else { return };
+        // sends or reads; and it is waited for for a time, not for good: a
+        // pass of the duties holds it while it reads.
+        let mut d = match lock_for(self.shared, wait) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("monero_attestation_module: push: not merged into the duties yet: {e}");
+                return;
+            }
+        };
+        self.own.extend(added_own.iter().map(|c| c.id));
+        self.caches.extend(added_caches.iter().map(|c| c.2));
         for c in added_own {
             if !d.state.own.iter().any(|o| o.id == c.id) {
                 d.state.own.push(c);
@@ -393,11 +497,26 @@ impl PushObserver for Observer<'_> {
     }
 }
 
-/// Run push job `job` to its end, on the calling thread: push the headers
-/// the attestation lacks up to `to_height` ([`MoneroAttestation::push_headers`]),
-/// reporting to `jobs`. The duties are worked on as a copy, merged back
-/// between transactions, so that no lock is held while a transaction is sent.
-/// Never panics: a panic is the job's error.
+impl PushObserver for Observer<'_> {
+    fn planned(&mut self, from: u64, total: u64) {
+        self.jobs.planned(self.job, from, total);
+    }
+
+    fn sent(&mut self, upto: u64) {
+        self.jobs.sent(self.job, upto);
+    }
+
+    fn stop(&mut self) -> bool {
+        self.jobs.cancelled(self.job)
+    }
+
+    fn synced(&mut self, local: &Duties) {
+        self.merge(local, self.lock_wait);
+    }
+}
+
+/// Run push job `job` to its end, on the calling thread, as [`run_push_with`]
+/// does with the default [`PushPolicy`].
 pub fn run_push<N: Node, L: Lez>(
     jobs: &PushJobs,
     job: u64,
@@ -406,10 +525,32 @@ pub fn run_push<N: Node, L: Lez>(
     seen: &Mutex<DutyState>,
     to_height: u64,
 ) {
+    run_push_with(jobs, job, chain, shared, seen, to_height, &PushPolicy::default());
+}
+
+/// Run push job `job` to its end, on the calling thread: push the headers
+/// the attestation lacks up to `to_height` ([`MoneroAttestation::push_headers`]),
+/// reporting to `jobs`. The duties are worked on as a copy, merged back
+/// between transactions, so that no lock is held while a transaction is sent.
+///
+/// A try that ends in an error that says a module did not answer
+/// ([`is_unreachable`]) is made again after a pause, which the status shows
+/// (`retry`); it goes on from what is on LEZ. `policy.attempts` tries in a
+/// row that send no header end the job as failed. Any other error ends it at
+/// once. Never panics: a panic is the job's error.
+pub fn run_push_with<N: Node, L: Lez>(
+    jobs: &PushJobs,
+    job: u64,
+    chain: &MoneroAttestation<N, L>,
+    shared: &Mutex<Duties>,
+    seen: &Mutex<DutyState>,
+    to_height: u64,
+    policy: &PushPolicy,
+) {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut local = match shared.lock() {
+        let mut local = match lock_for(shared, policy.lock_wait) {
             Ok(d) => Duties::view(d.state.clone()),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e),
         };
         let mut obs = Observer {
             jobs,
@@ -418,9 +559,73 @@ pub fn run_push<N: Node, L: Lez>(
             seen,
             own: local.state.own.iter().map(|c| c.id).collect(),
             caches: local.state.caches.iter().map(|c| c.2).collect(),
+            lock_wait: policy.lock_wait,
         };
-        chain.push_headers_with(&mut local, to_height, &mut obs)
+        let (mut first, mut last): (Option<u64>, u64) = (None, 0);
+        let mut failed_in_a_row = 0u32;
+        let mut pause = policy.backoff;
+        let outcome = loop {
+            let before = jobs.progress(job);
+            match chain.push_headers_with(&mut local, to_height, &mut obs) {
+                Ok((from, to)) => {
+                    first.get_or_insert(from);
+                    last = last.max(to);
+                    break Ok((first.unwrap_or(from), last));
+                }
+                Err(e) if is_unreachable(&e) && !obs.stop() => {
+                    failed_in_a_row = if jobs.progress(job) > before { 1 } else { failed_in_a_row + 1 };
+                    if failed_in_a_row >= policy.attempts {
+                        break Err(format!("gave up after {failed_in_a_row} tries in a row: {e}"));
+                    }
+                    if jobs.progress(job) > before {
+                        pause = policy.backoff;
+                    }
+                    eprintln!(
+                        "monero_attestation_module: push: try {failed_in_a_row} of {} failed: {e}; again in {} s",
+                        policy.attempts,
+                        pause.as_secs_f32()
+                    );
+                    jobs.retrying(job, failed_in_a_row, policy.attempts, &e, pause);
+                    // The pause, in slices: cancelled, it ends at once.
+                    let until = Instant::now() + pause;
+                    while Instant::now() < until && !obs.stop() {
+                        std::thread::sleep(Duration::from_millis(20).min(until - Instant::now()));
+                    }
+                    pause = pause.saturating_mul(2);
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        // What the last steps added, merged for good if the duties are free.
+        obs.merge(&local, policy.lock_wait.saturating_mul(2));
+        outcome
     }))
     .unwrap_or_else(|_| Err("the push panicked".into()));
     jobs.finish(job, result);
+}
+
+/// A duties pass that takes longer than this is said to have.
+pub const PASS_WATCHDOG: Duration = Duration::from_secs(120);
+
+/// The duties' loop: `pass` after every `every`, until `stop`. A pass that
+/// panics is logged and the loop goes on (a thread that died with it would
+/// leave the duties undone, silently); a pass that takes long is logged too.
+pub fn run_worker(every: Duration, stop: &AtomicBool, mut pass: impl FnMut()) {
+    while !stop.load(Ordering::SeqCst) {
+        let until = Instant::now() + every;
+        while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let began = Instant::now();
+        if catch_unwind(AssertUnwindSafe(&mut pass)).is_err() {
+            eprintln!("monero_attestation_module: duties: a pass panicked; the next runs as usual");
+        }
+        let took = began.elapsed();
+        if took > PASS_WATCHDOG {
+            eprintln!("monero_attestation_module: watchdog: a duties pass took {} s", took.as_secs());
+        }
+    }
 }

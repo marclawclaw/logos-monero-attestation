@@ -7,7 +7,11 @@
 //! accounts, headers) as hex.
 //!
 //! The adapters below implement [`Node`] and [`Lez`] with the generated
-//! clients of `monero_node_module` and `lez_core`.
+//! clients of `monero_node_module` and `lez_core`, and every call through
+//! them is bounded ([`crate::guard`]): the SDK's call has the protocol's
+//! timeout, and the guard answers an error to the caller at its own, whatever
+//! the transport does (a lost reply, a replica that never comes), so no
+//! thread of the module, and no lock or lane it holds, waits for good.
 //!
 //! **Concurrency: `"multi"`** (metadata.json). Every call runs on a thread of
 //! its own, so a call that waits (on monerod, on LEZ) holds up no other.
@@ -36,8 +40,8 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, LazyLock,
     },
     time::Duration,
 };
@@ -46,6 +50,7 @@ use serde_json::{json, Value};
 
 use crate::{
     duties::{Duties, DutyEvent, DutyState},
+    guard::{Guarded, Policy, Remote},
     jobs::{self, Planned, PushJobs, ReadGate},
     program_check::{self, ProgramCheck},
     view, Checkpoint, Config, Evidence, Lez, MoneroAttestation, Node, Result,
@@ -177,13 +182,18 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// planning|running|done|failed|cancelled), running, cancelling, total,
     /// sent, remaining, transactions, failed, lastError, startedAt,
     /// finishedAt, elapsedMs, rate, etaMs, heightsDone: { from, to },
-    /// dutiesRunning }`. `total`, `sent` and `remaining` count headers,
+    /// retry, retries, dutiesRunning, dutiesLastPassAt }`. `total`, `sent` and `remaining` count headers,
     /// `transactions` the header transactions sent (a batch is one),
     /// `failed` the transactions that failed (the push stops at the first),
     /// `rate` headers a second, `etaMs` the time left at that rate,
     /// `heightsDone` the heights pushed so far, `[from, to)`; times are
     /// wall-clock ms. After the push ends, the last push's, until the next.
-    /// `dutiesRunning`: the module's own duties are in a pass.
+    /// `dutiesRunning`: the module's own duties are in a pass;
+    /// `dutiesLastPassAt`: when the last ended (wall-clock ms, null before
+    /// the first). `retry`: while the push waits to try again after a call
+    /// to LEZ or the node that got no answer, `{ attempt, of, error,
+    /// nextInMs }`, else null (`retries`: the tries made again so far); a
+    /// push whose tries are spent ends as `failed` with `lastError`.
     fn push_status(&self) -> String;
     /// Stop the running push after the transaction in flight (the headers
     /// sent stay sent: a later `push_headers` goes on from them): `{
@@ -266,6 +276,29 @@ pub trait MoneroAttestationModuleEvents {
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/provider_gen.rs"));
 
+/// How long the SDK's call to the node waits (the guard's, [`Policy::read`],
+/// is a little longer).
+const NODE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How long the SDK's call to `lez_core` waits for a read.
+const LEZ_READ_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The calls out to `monero_node_module` and to `lez_core`: their limits,
+/// the calls outstanding on each, and `lez_core`'s transaction lane.
+static NODE: LazyLock<Arc<Remote>> = LazyLock::new(|| Arc::new(Remote::new("monero_node_module", Policy::default())));
+static LEZ: LazyLock<Arc<Remote>> = LazyLock::new(|| Arc::new(Remote::new("lez_core", Policy::default())));
+
+type NodeG = Guarded<NodeClient>;
+type LezG = Guarded<LezClient>;
+
+fn node_client(network: &str) -> NodeG {
+    Guarded::new(NodeClient { network: network.to_owned() }, Arc::clone(&NODE))
+}
+
+fn lez_client(refuse: Option<String>, payer: String, yields: bool) -> LezG {
+    Guarded::new(LezClient { refuse, payer, yields }, Arc::clone(&LEZ))
+}
+
 /// `monero_node_module`, for the configured network.
 struct NodeClient {
     network: String,
@@ -275,7 +308,7 @@ impl Node for NodeClient {
     fn json_rpc(&self, method: &str, params: Value) -> Result<Value> {
         let r = modules()
             .monero_node_module
-            .raw_json_rpc(&self.network, method, &params.to_string())
+            .raw_json_rpc_with_timeout(&self.network, method, &params.to_string(), NODE_TIMEOUT)
             .map_err(|e| format!("monero_node_module: {e}"))?;
         unwrap_ok(&r)
     }
@@ -283,7 +316,7 @@ impl Node for NodeClient {
     fn endpoint(&self, path: &str, body: Value) -> Result<Value> {
         let r = modules()
             .monero_node_module
-            .raw_endpoint(&self.network, path.trim_start_matches('/'), &body.to_string())
+            .raw_endpoint_with_timeout(&self.network, path.trim_start_matches('/'), &body.to_string(), NODE_TIMEOUT)
             .map_err(|e| format!("monero_node_module: {e}"))?;
         unwrap_ok(&r)
     }
@@ -305,14 +338,6 @@ struct LezClient {
     /// wait go first ([`READS`]).
     yields: bool,
 }
-
-/// The module's transactions, one at a time. A transaction is sent, then
-/// waited for before the next is built on what it wrote, and the wallet
-/// takes the signer's nonce when it sends: two calls sending together
-/// (a push job and a `stake`, a `respond` and the duties) could send with
-/// one nonce. The lane is held for one transaction (send, block, receipt),
-/// never for a job; reads do not take it.
-static SEND_LANE: Mutex<()> = Mutex::new(());
 
 /// The reads in flight. `lez_core` answers one call at a time, and a send
 /// holds its wallet until the transaction is in a block, so a read waits for
@@ -339,8 +364,8 @@ impl Lez for LezClient {
         if self.yields {
             READS.wait_idle(READ_PRIORITY);
         }
-        // A poisoned lane guards nothing: the transaction before it failed.
-        let _lane = SEND_LANE.lock().unwrap_or_else(|e| e.into_inner());
+        // The lane (one transaction at a time: [`Guarded`]) is held by the
+        // caller, for this send only, and for no longer than its timeout.
         // The configured account pays, with the wallet's default fees. The
         // wallet simulates the transaction first and refuses one that would
         // revert; it answers `{ success, tx_hash, error, … }` once the
@@ -370,7 +395,7 @@ impl Lez for LezClient {
         if !lez.poll_transaction_status_with_timeout(&hash, LEZ_TIMEOUT).map_err(|e| format!("lez_core: {e}"))? {
             return Err(format!("lez_core: transaction {hash} not included"));
         }
-        let tx = lez.get_transaction(&hash).map_err(|e| format!("lez_core: {e}"))?;
+        let tx = lez.get_transaction_with_timeout(&hash, LEZ_READ_TIMEOUT).map_err(|e| format!("lez_core: {e}"))?;
         let tx: Value = serde_json::from_str(&tx).unwrap_or(Value::Null);
         if tx["receipt"]["success"].as_bool() == Some(false) {
             return Err(format!("lez_core: transaction {hash} reverted: {}", tx["receipt"]));
@@ -379,7 +404,10 @@ impl Lez for LezClient {
     }
 
     fn account(&self, id: &str) -> Result<Value> {
-        let r = modules().lez_core.get_account_public(id).map_err(|e| format!("lez_core: {e}"))?;
+        let r = modules()
+            .lez_core
+            .get_account_public_with_timeout(id, LEZ_READ_TIMEOUT)
+            .map_err(|e| format!("lez_core: {e}"))?;
         // Empty for a missing account and for any wallet error alike (FFI
         // error 1 while no wallet is open, 10 for an account the sequencer
         // does not have): `Lez::account`'s Null.
@@ -440,6 +468,8 @@ struct MoneroAttestationModuleImpl {
     push: Arc<PushJobs>,
     /// The duties' worker is in a pass.
     in_pass: Arc<AtomicBool>,
+    /// When the worker's last pass ended (wall clock, ms; 0: none yet).
+    last_pass: Arc<AtomicU64>,
     worker: AtomicBool,
 }
 
@@ -454,12 +484,7 @@ fn ensure_check(config: &Config, slot: &Mutex<Option<ProgramCheck>>) -> Option<P
     // thread, which may be waiting for this lock (see `with_duties`).
     let kept = slot.lock().ok()?.clone();
     let program = config.attestation().ok()?;
-    let c = match program_check::kept_or_new(
-        kept.as_ref(),
-        &LezClient { refuse: None, payer: String::new(), yields: false },
-        &program,
-        config,
-    ) {
+    let c = match program_check::kept_or_new(kept.as_ref(), &lez_client(None, String::new(), false), &program, config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("monero_attestation_module: program check: {e}");
@@ -500,15 +525,15 @@ fn refusal(check: &Option<ProgramCheck>, config: &Config) -> Option<String> {
     }
 }
 
-fn chain_of(config: &Config, check: &Option<ProgramCheck>) -> MoneroAttestation<NodeClient, LezClient> {
+fn chain_of(config: &Config, check: &Option<ProgramCheck>) -> MoneroAttestation<NodeG, LezG> {
     chain_with(config, check, false)
 }
 
 /// [`chain_of`], for a background sender (`yields`: it steps aside for reads).
-fn chain_with(config: &Config, check: &Option<ProgramCheck>, yields: bool) -> MoneroAttestation<NodeClient, LezClient> {
+fn chain_with(config: &Config, check: &Option<ProgramCheck>, yields: bool) -> MoneroAttestation<NodeG, LezG> {
     MoneroAttestation {
-        node: NodeClient { network: config.network.clone() },
-        lez: LezClient { refuse: refusal(check, config), payer: config.account.clone(), yields },
+        node: node_client(&config.network),
+        lez: lez_client(refusal(check, config), config.account.clone(), yields),
         config: config.clone(),
     }
 }
@@ -551,7 +576,9 @@ fn tick_once(
     if config.attestation.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut d = duties.lock().map_err(|e| e.to_string())?;
+    // Held for the whole pass (a dispute's moves must not be made twice), but
+    // every call in it is bounded, and no one waits for it for good.
+    let mut d = jobs::lock_for(duties, DUTIES_WAIT)?;
     let open = d.state.disputes.iter().any(|e| e.outcome == crate::duties::Outcome::Open);
     let owns = !d.state.own.is_empty();
     if !(config.auto_relay || config.auto_watch || open || owns) {
@@ -565,6 +592,10 @@ fn tick_once(
     }
     Ok(out)
 }
+
+/// How long the worker waits for the duties (a `respond` or `challenge` holds
+/// them for one transaction at most).
+const DUTIES_WAIT: Duration = Duration::from_secs(60);
 
 /// What a call that needs the duties says while the worker holds them.
 const BUSY: &str =
@@ -580,7 +611,7 @@ impl MoneroAttestationModuleImpl {
         self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn chain(&self) -> MoneroAttestation<NodeClient, LezClient> {
+    fn chain(&self) -> MoneroAttestation<NodeG, LezG> {
         let config = self.cfg();
         chain_of(&config, &ensure_check(&config, &self.check))
     }
@@ -676,6 +707,10 @@ impl MoneroAttestationModuleImpl {
     fn push_status_json(&self) -> Value {
         let mut v = self.push.status();
         v["dutiesRunning"] = Value::Bool(self.in_pass.load(Ordering::SeqCst));
+        v["dutiesLastPassAt"] = match self.last_pass.load(Ordering::SeqCst) {
+            0 => Value::Null,
+            at => Value::from(at),
+        };
         v
     }
 }
@@ -715,29 +750,35 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             );
         }
         if !self.worker.swap(true, Ordering::SeqCst) {
-            let (shared, duties, seen, check, in_pass) = (
+            let (shared, duties, seen, check, in_pass, last_pass) = (
                 Arc::clone(&self.config),
                 Arc::clone(&self.duties),
                 Arc::clone(&self.seen),
                 Arc::clone(&self.check),
                 Arc::clone(&self.in_pass),
+                Arc::clone(&self.last_pass),
             );
-            std::thread::spawn(move || loop {
-                std::thread::sleep(TICK);
-                let config = match shared.lock() {
-                    Ok(c) => c.clone(),
-                    Err(_) => return,
-                };
-                match tick_once(&config, &duties, &seen, &check, &in_pass) {
-                    Ok((events, errors)) => {
-                        emit(&events);
-                        for e in errors {
-                            eprintln!("monero_attestation_module: duties: {e}");
+            let started = std::thread::Builder::new().name("duties".into()).spawn(move || {
+                // Never stops, and never dies of a pass: a panic is logged
+                // and the next pass runs ([`jobs::run_worker`]).
+                jobs::run_worker(TICK, &AtomicBool::new(false), || {
+                    let config = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match tick_once(&config, &duties, &seen, &check, &in_pass) {
+                        Ok((events, errors)) => {
+                            emit(&events);
+                            for e in errors {
+                                eprintln!("monero_attestation_module: duties: {e}");
+                            }
                         }
+                        Err(e) => eprintln!("monero_attestation_module: duties: {e}"),
                     }
-                    Err(e) => eprintln!("monero_attestation_module: duties: {e}"),
-                }
+                    last_pass.store(jobs::wall_ms(), Ordering::SeqCst);
+                });
             });
+            if let Err(e) = started {
+                eprintln!("monero_attestation_module: duties: cannot start the worker: {e}");
+                self.worker.store(false, Ordering::SeqCst);
+            }
         }
     }
 

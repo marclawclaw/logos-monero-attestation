@@ -233,7 +233,8 @@ a call to monerod or to LEZ**:
 * the push job's status: held for a few numbers; `push_status` reads
   nothing else.
 * the program check: held to copy or store it, not while LEZ answers.
-* the send lane: one transaction at a time is sent by the module (send,
+* the send lane ([bounded](#calls-to-other-modules-are-bounded) since v0.3.9):
+  one transaction at a time is sent by the module (send,
   block, receipt), whoever sends it (the push job, the duties, `stake`,
   `respond`, …), because the wallet takes the signer's nonce at the send and
   the next transaction is built on what the last wrote. Reads do not take
@@ -272,6 +273,47 @@ about the time of one transaction when nothing else reads. `push_status`
 touches `lez_core` not at all, so it answers at once. A sequencer that
 stalls (a transaction waits up to 180 s for its block) stalls those reads
 too: that is `lez_core`'s, and the module cannot read around it.
+
+## Calls to other modules are bounded
+
+**v0.3.9: no call into `lez_core` or `monero_node_module` waits for good.**
+The SDK's call has a timeout (the protocol's, 20 s, or the call's own), but
+the module does not rely on it alone: every call out goes through a guard
+(`src/guard.rs`) that runs it on a helper thread and waits for the answer for
+at most the call's limit (reads 30 s; a transaction 420 s, over `lez_core`'s
+own 180 s to send and 180 s for the block). If the time is up the caller gets
+an error, "lez_core: no answer within 30 s (get_account_public)", and goes
+on; the helper is left to end when the call ends, and is counted until it
+does. While 64 calls to one module are outstanding it is taken as not
+answering and calls to it fail at once, without a thread each, until some end
+(the SDK's own timeout ends them, in practice).
+
+* **The send lane** (one transaction at a time, by the wallet's nonce) is
+  held by the caller for one send, for no longer than the send's limit; a
+  send waits for it up to 120 s and then says "another transaction has been
+  in flight for over 120 s". A send whose reply is lost frees the lane when
+  its caller gives up, not when (if ever) the call ends. (The transaction may
+  still land late; the next send is built on what LEZ then holds.)
+* **No other lock is waited for for good.** The duties are held by the worker
+  for a pass, a pass that is a run of bounded reads (it waits for the lock up
+  to 60 s); the push job waits for them up to 60 s between two transactions
+  and merges at its next step if it did not get them; `challenge`, `respond`
+  and `tick` do not wait (`busy: …`). The push status and `push_cancel` take
+  nothing but the status's own few-number lock: they answer whatever LEZ does.
+* **A push that gets no answer** (a send gives up, LEZ is not reached, the
+  duties are busy) is tried again after a pause, from what LEZ then holds: 3
+  tries in a row that send no header, 10 s then 20 s apart. `push_status`
+  says so (`retry: { attempt, of, error, nextInMs }`, `retries`). When the
+  tries are spent it ends as `failed`, `lastError` "gave up after 3 tries in
+  a row: …". `push_cancel` ends the pause at once. Any other error (a refused
+  transaction, an unstaked account) ends it at once as before.
+* **The duties' loop** is a thread that a pass cannot kill: a pass that
+  fails logs its errors, one that panics is logged and the next runs, one that
+  takes over two minutes is logged. `push_status`'s `dutiesLastPassAt` is its
+  heartbeat.
+* **The watchdog** logs a line when a call is slow, `watchdog: send to
+  lez_core has taken 120 s so far (gives up after 420 s)`, repeated each
+  minute, and one when a call is given up.
 
 ## Used by
 

@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod duties;
+pub mod guard;
 pub mod jobs;
 pub mod program_check;
 pub mod view;
