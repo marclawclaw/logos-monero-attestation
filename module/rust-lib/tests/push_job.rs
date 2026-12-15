@@ -21,7 +21,8 @@ use std::{
 
 use monero_attestation_module::{
     duties::Duties,
-    jobs::{run_push, Planned, PushJobs, ReadGate},
+    guard::{Guarded, Policy, Remote},
+    jobs::{run_push, run_push_with, Planned, PushJobs, PushPolicy, ReadGate},
     state_account, AccountId, Block, Config, Lez, MoneroAttestation, Node, Result,
 };
 use monero_attestation_types::{
@@ -47,6 +48,14 @@ struct Pace {
     begun: u64,
     /// The send, counting from 1, that fails.
     fail_at: Option<u64>,
+    /// From this send on, a send never answers: it waits until `release`.
+    hang_from: Option<u64>,
+    /// This send lands, and its reply is lost: it waits until `release`.
+    drop_reply_at: Option<u64>,
+    /// Reads (`account`) never answer until `release`.
+    hang_reads: bool,
+    /// The calls that waited have been let go (they end with an error).
+    released: bool,
 }
 
 #[derive(Clone)]
@@ -81,6 +90,47 @@ impl SlowLez {
 
     fn fail_at(&self, n: u64) {
         self.pace.0.lock().unwrap().fail_at = Some(n);
+    }
+
+    /// From send `n` on, sends never answer, until `release`.
+    fn hang_from(&self, n: u64) {
+        self.pace.0.lock().unwrap().hang_from = Some(n);
+    }
+
+    /// Send `n` lands on LEZ but its reply is lost, until `release`.
+    fn drop_reply_at(&self, n: u64) {
+        self.pace.0.lock().unwrap().drop_reply_at = Some(n);
+    }
+
+    fn hang_reads(&self) {
+        self.pace.0.lock().unwrap().hang_reads = true;
+    }
+
+    /// LEZ is back: what waited ends (with an error: the callers gave up),
+    /// and nothing hangs from now on.
+    fn release(&self) {
+        let mut p = self.pace.0.lock().unwrap();
+        p.hang_from = None;
+        p.drop_reply_at = None;
+        p.hang_reads = false;
+        p.released = true;
+        self.pace.1.notify_all();
+    }
+
+    /// Wait, holding nothing, until `release` (at most 30 s: a test that
+    /// forgot it ends).
+    fn park(&self) -> Result<Value> {
+        let (lock, cv) = &*self.pace;
+        let mut p = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !p.released {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            p = cv.wait_timeout(p, left).unwrap().0;
+        }
+        Err("lez_core: the call was dropped".into())
     }
 
     /// Wait until `n` sends have begun.
@@ -148,13 +198,17 @@ impl Lez for SlowLez {
     ) -> Result<Value> {
         assert_eq!(root, 0);
         // A sequencer's block: wait for the permit, holding nothing else.
-        {
+        let drop_reply = {
             let (lock, cv) = &*self.pace;
             let mut p = lock.lock().unwrap();
             p.begun += 1;
             let n = p.begun;
             if p.fail_at == Some(n) {
                 return Err("lez_core: not sent: the sequencer refused".into());
+            }
+            if p.hang_from.is_some_and(|from| n >= from) {
+                drop(p);
+                return self.park();
             }
             let deadline = Instant::now() + Duration::from_secs(30);
             while p.permits == 0 {
@@ -163,9 +217,13 @@ impl Lez for SlowLez {
                 p = cv.wait_timeout(p, left).unwrap().0;
             }
             p.permits -= 1;
-        }
+            p.drop_reply_at == Some(n)
+        };
         let declared: Vec<(String, String)> = accounts.into_iter().zip(actor_programs).collect();
         self.apply(&declared, borsh::from_slice(&message).map_err(|e| e.to_string())?)?;
+        if drop_reply {
+            return self.park();
+        }
         Ok(json!({ "success": true }))
     }
 
@@ -174,6 +232,9 @@ impl Lez for SlowLez {
     }
 
     fn account(&self, id: &str) -> Result<Value> {
+        if self.pace.0.lock().unwrap().hang_reads {
+            self.park()?;
+        }
         let s = self.store.lock().unwrap();
         let data = if id == hex::encode(state_account(&ATT)) {
             Some(s.root.clone())
@@ -265,6 +326,30 @@ impl Fixture {
                 ..Config::default()
             },
         }
+    }
+
+    /// [`Fixture::chain`] with every call out bounded, as the module makes
+    /// them, by `remote`s with short limits.
+    fn guarded_chain(&self, policy: Policy) -> MoneroAttestation<Guarded<DevNode>, Guarded<SlowLez>> {
+        let c = self.chain();
+        MoneroAttestation {
+            node: Guarded::new(c.node, Arc::new(Remote::new("monero_node_module", policy.clone()).logging_to(|_| {}))),
+            lez: Guarded::new(c.lez, Arc::new(Remote::new("lez_core", policy).logging_to(|_| {}))),
+            config: c.config,
+        }
+    }
+
+    /// [`Fixture::push`] with a guarded chain and a policy for the job.
+    fn push_guarded(
+        &self,
+        chain: MoneroAttestation<Guarded<DevNode>, Guarded<SlowLez>>,
+        policy: PushPolicy,
+    ) -> (u64, thread::JoinHandle<()>) {
+        let job = self.jobs.start().expect("no push is running");
+        let (jobs, duties, seen) = (self.jobs.clone(), self.duties.clone(), self.seen.clone());
+        let to = self.tip + 100;
+        let handle = thread::spawn(move || run_push_with(&jobs, job, &chain, &duties, &seen, to, &policy));
+        (job, handle)
     }
 
     /// Start a push of every header, as `push_headers` does: a job id, and
@@ -485,4 +570,176 @@ fn a_push_steps_aside_for_the_reads_that_wait() {
         assert!(idle && took < Duration::from_secs(5), "{took:?}");
     });
     assert_eq!(gate.reads(), 0);
+}
+
+/// Limits of a test: a call that gets no answer is given up in a fraction
+/// of a second.
+fn quick() -> Policy {
+    Policy {
+        read: Duration::from_millis(300),
+        send: Duration::from_millis(300),
+        lane_wait: Duration::from_millis(200),
+        read_warn_after: Duration::from_millis(100),
+        send_warn_after: Duration::from_millis(100),
+        warn_every: Duration::from_millis(100),
+        max_outstanding: 16,
+    }
+}
+
+fn two_tries() -> PushPolicy {
+    PushPolicy { attempts: 2, backoff: Duration::from_millis(150), lock_wait: Duration::from_secs(2) }
+}
+
+/// Poll the status until `done` says so, checking that each answer is at
+/// once; the statuses seen.
+fn watch(f: &Fixture, mut done: impl FnMut(&Value) -> bool) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = Vec::new();
+    loop {
+        let (s, took) = timed(|| f.status());
+        assert!(took < Duration::from_millis(100), "push_status took {took:?}: {s}");
+        let end = done(&s);
+        seen.push(s);
+        if end {
+            return seen;
+        }
+        assert!(Instant::now() < deadline, "the status never said what was waited for: {}", seen.last().unwrap());
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_send_that_never_answers_ends_the_push_as_failed_and_the_status_answers_at_once() {
+    let f = Fixture::new();
+    f.lez.permit(HEADERS);
+    // The first send lands; every send after it waits for ever.
+    f.lez.hang_from(2);
+    let chain = f.guarded_chain(quick());
+    let (lez, node) = (chain.lez.remote().clone(), chain.node.remote().clone());
+    let (job, push) = f.push_guarded(chain, two_tries());
+
+    let seen = watch(&f, |s| s["running"] == false);
+    let s = seen.last().unwrap();
+    assert_eq!((s["job"].clone(), s["state"].clone()), (json!(job), json!("failed")));
+    let e = s["lastError"].as_str().unwrap();
+    assert!(e.contains("no answer within") && e.contains("gave up after 2 tries in a row"), "{e}");
+    assert_eq!((s["sent"].clone(), s["failed"].clone(), s["retries"].clone()), (json!(1), json!(1), json!(1)));
+    // The pause before the second try was shown, with why and for how long.
+    let retry =
+        seen.iter().map(|s| s["retry"].clone()).find(|r| !r.is_null()).expect("the retry was never in the status");
+    assert_eq!((retry["attempt"].clone(), retry["of"].clone()), (json!(1), json!(2)));
+    assert!(retry["error"].as_str().unwrap().contains("no answer within"), "{retry}");
+    assert!(retry["nextInMs"].as_u64().unwrap() <= 150);
+    assert_eq!(s["retry"], Value::Null, "an ended job waits for nothing");
+    push.join().unwrap();
+    // The lane is not held by a call whose caller gave up, and the calls
+    // that wait are counted until LEZ lets them go.
+    assert!(!lez.lane().busy());
+    assert_eq!(lez.outstanding(), 2);
+    assert_eq!(node.outstanding(), 0);
+
+    // LEZ is back: what waited ends, and a new push goes on from the first
+    // header.
+    f.lez.release();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lez.outstanding() > 0 {
+        assert!(Instant::now() < deadline, "the abandoned calls never ended");
+        thread::sleep(Duration::from_millis(5));
+    }
+    f.lez.permit(HEADERS);
+    let (next, push) = f.push_guarded(f.guarded_chain(quick()), two_tries());
+    push.join().unwrap();
+    let s = f.status();
+    assert_eq!(
+        (s["job"].clone(), s["state"].clone(), s["lastError"].clone()),
+        (json!(next), json!("done"), Value::Null)
+    );
+    assert_eq!((s["total"].clone(), s["sent"].clone()), (json!(HEADERS - 1), json!(HEADERS - 1)));
+    assert_eq!(f.lez.submitted(), HEADERS);
+}
+
+#[test]
+fn a_reply_lost_mid_push_is_retried_from_what_is_on_lez() {
+    let f = Fixture::new();
+    f.lez.permit(HEADERS * 2);
+    // Send 3 lands on LEZ and its reply never comes.
+    f.lez.drop_reply_at(3);
+    let (job, push) = f.push_guarded(f.guarded_chain(quick()), two_tries());
+
+    let seen = watch(&f, |s| s["running"] == false);
+    push.join().unwrap();
+    let s = seen.last().unwrap();
+    assert_eq!(
+        (s["job"].clone(), s["state"].clone(), s["lastError"].clone()),
+        (json!(job), json!("done"), Value::Null)
+    );
+    // It said it was trying again, then went on without sending header 3 twice.
+    let retry =
+        seen.iter().map(|s| s["retry"].clone()).find(|r| !r.is_null()).expect("the retry was never in the status");
+    assert!(retry["error"].as_str().unwrap().contains("no answer within"), "{retry}");
+    assert_eq!(s["retries"], 1);
+    assert_eq!(
+        (s["total"].clone(), s["sent"].clone(), s["remaining"].clone()),
+        (json!(HEADERS), json!(HEADERS), json!(0))
+    );
+    assert_eq!(s["heightsDone"], json!({ "from": f.tip + 1, "to": f.tip + 1 + HEADERS }));
+    assert_eq!(f.lez.submitted(), HEADERS, "every header once");
+    f.lez.release();
+}
+
+#[test]
+fn a_push_cancelled_while_it_waits_to_try_again_ends_at_once() {
+    let f = Fixture::new();
+    f.lez.hang_from(1);
+    let policy = PushPolicy { attempts: 5, backoff: Duration::from_secs(30), lock_wait: Duration::from_secs(2) };
+    let (_, push) = f.push_guarded(f.guarded_chain(quick()), policy);
+    watch(&f, |s| !s["retry"].is_null());
+    assert!(f.jobs.cancel());
+    let (_, took) = timed(|| push.join().unwrap());
+    assert!(took < Duration::from_secs(5), "the pause was not cut short: {took:?}");
+    // A cancelled push that failed on its way shows the error, not a retry.
+    let s = f.status();
+    assert_eq!(s["running"], false);
+    assert_eq!(s["retry"], Value::Null);
+    f.lez.release();
+}
+
+#[test]
+fn the_duties_pass_gets_errors_not_a_hang_while_reads_get_no_answer() {
+    let f = Fixture::new();
+    f.lez.hang_reads();
+    let chain = f.guarded_chain(quick());
+    let mut duties = Duties::default();
+    let (out, took) = timed(|| chain.tick(&mut duties));
+    assert!(took < Duration::from_secs(3), "the pass hung for {took:?}");
+    let (events, errors) = out;
+    assert!(events.is_empty());
+    assert!(errors.iter().any(|e| e.contains("no answer within")), "{errors:?}");
+    // The reads are answered again, and the next pass is clean.
+    f.lez.release();
+    let (events, errors) = chain.tick(&mut duties);
+    assert!((events.is_empty() && errors.is_empty()), "{events:?} {errors:?}");
+}
+
+#[test]
+fn a_send_waits_for_the_lane_a_while_and_then_says_why_it_did_not_send() {
+    let f = Fixture::new();
+    f.lez.hang_from(1);
+    let chain = f.guarded_chain(Policy { send: Duration::from_millis(600), ..quick() });
+    let lez = chain.lez.clone();
+    // The first send holds the lane while it waits for an answer.
+    let first = thread::spawn({
+        let lez = lez.clone();
+        move || lez.send(vec![], 0, vec![], vec![], vec![])
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(lez.remote().lane().busy());
+    let (second, took) = timed(|| lez.send(vec![], 0, vec![], vec![], vec![]));
+    let e = second.unwrap_err();
+    assert!(e.contains("in flight for over") && took < Duration::from_millis(500), "{e} after {took:?}");
+    // The first is given up at its limit, which frees the lane.
+    let e = first.join().unwrap().unwrap_err();
+    assert!(e.contains("no answer within"), "{e}");
+    assert!(!lez.remote().lane().busy());
+    f.lez.release();
 }

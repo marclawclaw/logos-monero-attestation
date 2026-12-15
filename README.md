@@ -25,6 +25,17 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.9 (2026-12-15): no call to another module waits for good. Every call
+the module makes to `lez_core` and `monero_node_module` is bounded: it ends in
+an error ("lez_core: no answer within 30 s") at its limit, whatever the
+transport does (a reply lost on the way, a replica that never arrives), and
+no lock or lane is held past it. A push that gets no answer from LEZ is tried
+again after a pause (3 tries in a row, 10 s and 20 s apart), says so in
+`push_status` (`retry`), and ends as `failed` with `lastError` when the tries
+are spent, instead of waiting; the duties' loop survives a pass that fails or
+panics. A send that takes minutes is logged by a watchdog. The guest and the
+crates are v0.3.5's and v0.3.4's: no redeploy. See
+[the module's README](module/README.md#calls-to-other-modules-are-bounded).
 v0.3.8 (2026-12-14): a call never holds up the module's other calls.
 `push_headers` of 1,836 headers (a transaction each, about one a second)
 kept the module busy for half an hour: every other call, `headers` among
@@ -711,6 +722,22 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.8 to v0.3.9
+
+* **No redeploy:** the guest is v0.3.5's, and the crates are unchanged.
+* **Dependencies:** a Basecamp app pins the module at v0.3.9.
+* **`push_status` has two new fields:** `retry` (null, or `{ attempt, of,
+  error, nextInMs }` while the push waits to try again after a call that got
+  no answer) and `retries` (the tries made again so far); and
+  `dutiesLastPassAt`, when the duties' last pass ended (wall-clock ms), the
+  loop's heartbeat. A push whose tries are spent ends as `failed`, with
+  `lastError` "gave up after 3 tries in a row: …"; a view should show it, and
+  must not keep a push as running when `push_status` itself stops answering.
+* **Errors that name a module:** "lez_core: no answer within 30 s (…)",
+  "lez_core: not answering (64 calls are waiting for it)", "lez_core: another
+  transaction has been in flight for over 120 s". They mean the other module
+  did not answer; the call may be made again.
 
 ## Moving from v0.3.7 to v0.3.8
 
