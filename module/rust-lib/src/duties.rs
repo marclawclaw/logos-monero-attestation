@@ -40,7 +40,7 @@
 //! desktop, each cache 256 MiB (514 MiB with its Merkle tree while built).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -52,7 +52,11 @@ use monero_attestation_types::{
     ClaimedHeader, Closed, Dispute, DisputeId, Finalized, FraudProofParams, HeaderWork, Party, PendingBlock, PowMode,
     Settlement, Stake, StakeStatus, Work, WorkClaim, CACHE_CLAIMS,
 };
-use monero_lightclient::{block::hash_block, chain::seed_height, fraud::claim_id, fraud::CacheCommit};
+use monero_lightclient::{
+    block::hash_block,
+    chain::seed_height,
+    fraud::{claim_id, CacheCommit, ChallengeClock},
+};
 use monero_randomx::{
     fraud::RandomX,
     prover::{Run, SealedCache},
@@ -180,6 +184,104 @@ pub struct OwnClaim {
     pub program: AccountId,
     /// Its block's height and hash, for a header claim.
     pub block: Option<(u64, Hash)>,
+    /// When it was claimed (the attestation's clock, ms): its challenge
+    /// window started then. Claims saved before this was kept have none.
+    #[serde(default)]
+    pub claimed_at: Option<u64>,
+}
+
+/// How many records one pass of the duties reads at most, by duty. `lez_core`
+/// answers one call at a time and a push's transactions wait their turn
+/// behind the reads, so what a pass reads is bounded: a pass that read
+/// everything it owns would grow with the claims, and slow the push that
+/// makes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassReads {
+    /// Own claims read (to see a challenge, or that a claim is final).
+    pub claims: usize,
+    /// Index reads of the watch (a height's claims; the cache claims), each
+    /// with the claims of other relayers it finds new.
+    pub watch: usize,
+}
+
+impl PassReads {
+    /// A pass with no push running: a lot, still bounded.
+    pub const IDLE: PassReads = PassReads { claims: 64, watch: 32 };
+    /// A pass while a push sends: a trickle, so that the push goes first.
+    pub const PUSHING: PassReads = PassReads { claims: 4, watch: 4 };
+    /// No bound: a call that is asked to read everything.
+    pub const ALL: PassReads = PassReads { claims: usize::MAX, watch: usize::MAX };
+}
+
+/// The most own claims one pass offers to `FinalizeAll` (it reads each one
+/// it tries).
+pub const FINALIZE_BATCH: usize = 64;
+
+/// How long a claim known past its challenge window is left unread: nothing
+/// can change it but a finalizing, which the duties do themselves. Read again
+/// after this, in case someone else finalized it.
+const QUIET_RECHECK_MS: u64 = 10 * 60 * 1000;
+
+/// What a pass last read of an own claim: all it needs to know when the claim
+/// can change again. Memory only: a restart reads each claim again.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    /// When it was read (the attestation's clock, ms).
+    at: u64,
+    clock: ChallengeClock,
+    /// Disputes open on it.
+    open: u32,
+    /// Reads in a row that found no record: a final claim's record is gone,
+    /// but so is one that a failed read gave as missing (`Lez::account`'s
+    /// `Null`). Two in a row, in two passes, and the claim is forgotten.
+    gone: u8,
+}
+
+/// Why an own claim is read again, by urgency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Why {
+    /// A dispute is open on it: new challengers, or the end of it.
+    Disputed,
+    /// Its record was not found: once more, to be sure.
+    Confirm,
+    /// Its window has run since it was last read (or since it was claimed,
+    /// if never read): once, to see it ended undisturbed or paused.
+    Closing,
+    /// Its window runs: a challenge may come.
+    Open,
+    /// Known past its window, long ago.
+    Recheck,
+}
+
+/// Whether and why an own claim is read at `now`, with when it was last read
+/// (0: never). A claim whose window ran undisturbed cannot be challenged any
+/// more, so it is not read until it is finalized or [`QUIET_RECHECK_MS`] passes.
+fn why_read(c: &OwnClaim, seen: Option<&Seen>, now: u64, window: u64) -> Option<(Why, u64)> {
+    let Some(s) = seen else {
+        let over = c.claimed_at.is_some_and(|t| now >= t.saturating_add(window));
+        return Some((if over { Why::Closing } else { Why::Open }, 0));
+    };
+    if s.gone > 0 {
+        return Some((Why::Confirm, s.at));
+    }
+    if s.open > 0 || s.clock.running_since.is_none() {
+        return Some((Why::Disputed, s.at));
+    }
+    let counted = s.clock.elapsed_at(s.at);
+    if counted < window {
+        let ends = s.at.saturating_add(window - counted);
+        return Some((if now >= ends { Why::Closing } else { Why::Open }, s.at));
+    }
+    (now.saturating_sub(s.at) >= QUIET_RECHECK_MS).then_some((Why::Recheck, s.at))
+}
+
+/// Whether the duties know an own claim's window has run undisturbed: it may
+/// be finalized.
+fn window_run(c: &OwnClaim, seen: Option<&Seen>, now: u64, window: u64) -> bool {
+    match seen {
+        Some(s) => s.gone == 0 && s.open == 0 && s.clock.running_since.is_some() && s.clock.elapsed_at(now) >= window,
+        None => c.claimed_at.is_some_and(|t| now >= t.saturating_add(window)),
+    }
 }
 
 /// Which side of a dispute the configured account is on.
@@ -342,6 +444,11 @@ pub struct Duties {
     /// Where it is saved, if anywhere.
     pub path: Option<PathBuf>,
     runs: BTreeMap<ClaimId, TrueRun>,
+    /// What passes last read of each own claim.
+    seen: BTreeMap<ClaimId, Seen>,
+    /// Where the watch goes on at its next pass: the height it stopped at;
+    /// none when its last round was complete.
+    scan: Option<u64>,
 }
 
 impl Duties {
@@ -352,13 +459,13 @@ impl Duties {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Duties { state, path, runs: BTreeMap::new() }
+        Duties { state, path, ..Duties::default() }
     }
 
     /// A copy of `state` that saves nowhere: the duties as last left, to
     /// read while another thread holds them.
     pub fn view(state: DutyState) -> Self {
-        Duties { state, path: None, runs: BTreeMap::new() }
+        Duties { state, ..Duties::default() }
     }
 
     /// Save them, if they have a path.
@@ -606,7 +713,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         let m = AttestationMessage::ClaimCache { claimant: me, now, work, programs: s.programs.clone(), claims };
         self.send_fraud(program, &m, true, false, None)?;
         duties.state.caches.push((*program, *key, id));
-        duties.state.own.push(OwnClaim { id, program: *program, block: None });
+        duties.state.own.push(OwnClaim { id, program: *program, block: None, claimed_at: Some(now) });
         duties.save()?;
         Ok(id)
     }
@@ -717,7 +824,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         let m = AttestationMessage::ClaimHeaders { claimant: me, now, headers, claims };
         self.send_fraud(&program, &m, true, false, None)?;
         for (id, height, hash) in blocks {
-            duties.state.own.push(OwnClaim { id, program, block: Some((height, hash)) });
+            duties.state.own.push(OwnClaim { id, program, block: Some((height, hash)), claimed_at: Some(now) });
         }
         duties.save()?;
         Ok((from, from + n))
@@ -790,32 +897,30 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     }
 
     /// Finalize the configured account's claims on the configured
-    /// attestation whose windows have run, in one `FinalizeAll`, and forget
-    /// those no longer pending. Returns how many it finalized.
+    /// attestation whose windows have run, in one `FinalizeAll` (at most
+    /// [`FINALIZE_BATCH`], the oldest first), and forget those no longer
+    /// pending. Returns how many it finalized. It tries only the claims the
+    /// duties know to be past their windows (what the passes last read of
+    /// them, or when they were claimed): the others cannot be finalized yet,
+    /// and are not read here.
     pub fn finalize_claims(&self, duties: &mut Duties) -> Result<usize> {
         let program = self.config.attestation()?;
-        let (head, _) = self.fraud_head(&program)?;
+        let (head, p) = self.fraud_head(&program)?;
         let now = self.lez.now_ms()?;
-        // Forget claims that closed or were finalized by someone else.
-        let mut keep = Vec::new();
-        for c in std::mem::take(&mut duties.state.own) {
-            let alive = c.program != program
-                || self
-                    .rec::<WorkClaim>(&program, &claim_key(&c.id), "claim")?
-                    .is_some_and(|w| w.state == ClaimState::Pending);
-            if alive {
-                keep.push(c);
-            }
-        }
-        duties.state.own = keep;
-        let mut mine: Vec<OwnClaim> = duties.state.own.iter().filter(|c| c.program == program).cloned().collect();
+        let mut mine: Vec<OwnClaim> = duties
+            .state
+            .own
+            .iter()
+            .filter(|c| c.program == program && window_run(c, duties.seen.get(&c.id), now, p.challenge_window))
+            .cloned()
+            .collect();
         mine.sort_by_key(|c| c.block.map_or(0, |b| b.0 + 1));
+        mine.truncate(FINALIZE_BATCH);
         let candidates: Vec<ClaimId> = mine.iter().map(|c| c.id).collect();
         let (ready, _) = self.dry(&program, &head, |a| {
             candidates.iter().filter(|id| a.finalize(id, now).is_ok()).copied().collect::<Vec<_>>()
         })?;
         if ready.is_empty() {
-            duties.save()?;
             return Ok(0);
         }
         let (out, claims) = self.dry(&program, &head, |a| a.finalize_all(&ready, now))?;
@@ -823,6 +928,9 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         let m = AttestationMessage::FinalizeAll { now, ids: ready.clone(), claims };
         self.send_fraud(&program, &m, false, false, None)?;
         duties.state.own.retain(|c| !ready.contains(&c.id));
+        for id in &ready {
+            duties.seen.remove(id);
+        }
         duties.save()?;
         Ok(done.iter().filter(|f| !matches!(f, Finalized::Stale)).count())
     }
@@ -856,19 +964,54 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// configured attestation: bisect from its own run, give the last step's
     /// witness, and claim the bond of a challenger past its deadline.
     pub fn defend(&self, duties: &mut Duties) -> Result<Vec<DutyEvent>> {
-        self.defend_pass(duties, true)
+        let (_, p) = self.fraud_head(&self.config.attestation()?)?;
+        self.defend_pass(duties, true, p.challenge_window, usize::MAX)
     }
 
     /// [`MoneroAttestation::defend`], sending (`act`) or only reading: a
     /// dispute's state is kept, and the move it awaits ([`Due`]) noted,
-    /// without a transaction.
-    fn defend_pass(&self, duties: &mut Duties, act: bool) -> Result<Vec<DutyEvent>> {
+    /// without a transaction. It reads at most `reads` of the account's
+    /// claims, those that can still change, the most urgent and the least
+    /// recently read first ([`why_read`]): a claim seen final is forgotten,
+    /// one whose window ran undisturbed is not read again.
+    fn defend_pass(&self, duties: &mut Duties, act: bool, window: u64, reads: usize) -> Result<Vec<DutyEvent>> {
         let program = self.config.attestation()?;
         let me = self.config.account_id()?;
+        let now = self.lez.now_ms()?;
         let mut events = Vec::new();
-        let own: Vec<OwnClaim> = duties.state.own.iter().filter(|c| c.program == program).cloned().collect();
-        for c in own {
-            let Some(claim) = self.rec::<WorkClaim>(&program, &claim_key(&c.id), "claim")? else { continue };
+        let mut due: Vec<(Why, u64, OwnClaim)> = duties
+            .state
+            .own
+            .iter()
+            .filter(|c| c.program == program)
+            .filter_map(|c| why_read(c, duties.seen.get(&c.id), now, window).map(|(why, last)| (why, last, c.clone())))
+            .collect();
+        due.sort_by_key(|(why, last, _)| (*why, *last));
+        due.truncate(reads);
+        let mut forgotten = BTreeSet::new();
+        for (_, _, c) in due {
+            let claim = match self.rec::<WorkClaim>(&program, &claim_key(&c.id), "claim")? {
+                Some(w) if w.state == ClaimState::Pending => w,
+                Some(_) => {
+                    forgotten.insert(c.id);
+                    continue;
+                }
+                None => {
+                    let s = duties.seen.entry(c.id).or_insert(Seen {
+                        at: now,
+                        clock: ChallengeClock { elapsed: 0, running_since: None },
+                        open: 0,
+                        gone: 0,
+                    });
+                    s.at = now;
+                    s.gone += 1;
+                    if s.gone >= 2 {
+                        forgotten.insert(c.id);
+                    }
+                    continue;
+                }
+            };
+            duties.seen.insert(c.id, Seen { at: now, clock: claim.clock, open: claim.open, gone: 0 });
             if claim.open == 0 || claim.claimant != me {
                 continue;
             }
@@ -893,6 +1036,13 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                     events.push(DutyEvent::DisputeChanged(self.dispute_json(duties, &id)?));
                 }
             }
+        }
+        if !forgotten.is_empty() {
+            duties.state.own.retain(|c| !forgotten.contains(&c.id));
+            for id in &forgotten {
+                duties.seen.remove(id);
+            }
+            duties.save()?;
         }
         // Each open dispute as claimant.
         let open: Vec<DisputeId> = duties
@@ -1177,7 +1327,12 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// `auto_defend` does instead of [`MoneroAttestation::defend`] and
     /// [`MoneroAttestation::play`].
     pub fn refresh(&self, duties: &mut Duties) -> Result<Vec<DutyEvent>> {
-        let mut events = self.defend_pass(duties, false)?;
+        let (_, p) = self.fraud_head(&self.config.attestation()?)?;
+        self.refresh_pass(duties, p.challenge_window, usize::MAX)
+    }
+
+    fn refresh_pass(&self, duties: &mut Duties, window: u64, reads: usize) -> Result<Vec<DutyEvent>> {
+        let mut events = self.defend_pass(duties, false, window, reads)?;
         events.extend(self.play_pass(duties, false)?);
         Ok(events)
     }
@@ -1298,21 +1453,68 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// each header claim within the fork bound below the tip and every one
     /// above, and every cache claim, checked against RandomX and the node.
     pub fn suspicious(&self, program: &AccountId) -> Result<Vec<Suspicious>> {
+        self.scan(program, &BTreeSet::new(), usize::MAX, &mut None)
+    }
+
+    /// [`MoneroAttestation::suspicious`], a part of it: at most `reads`
+    /// index reads (the cache claims', then one a height; at least one), going
+    /// on from `cursor`, the height the last part stopped at (none: from the
+    /// start), which it leaves where this part stops (none when the round is
+    /// complete). A claim in `skip` is not checked (the account's own), and
+    /// neither is one found true before (a claim never changes): what a part
+    /// reads of a claim is the claim, once, until it is checked.
+    fn scan(
+        &self,
+        program: &AccountId,
+        skip: &BTreeSet<ClaimId>,
+        reads: usize,
+        cursor: &mut Option<u64>,
+    ) -> Result<Vec<Suspicious>> {
         let (head, p) = self.fraud_head(program)?;
         let now = self.lez.now_ms()?;
         let tip = head.chain.tip.height;
-        let mut ids: Vec<ClaimId> = self.rec(program, &claims_at_key(CACHE_CLAIMS), "index")?.unwrap_or_default();
-        let mut h = tip.saturating_sub(head.chain.max_fork_depth).max(head.chain.base);
-        loop {
+        let floor = tip.saturating_sub(head.chain.max_fork_depth).max(head.chain.base);
+        let mut left = reads.max(1);
+        let mut out = Vec::new();
+        let mut h = match *cursor {
+            Some(c) if c >= floor => c,
+            _ => {
+                left -= 1;
+                let ids: Vec<ClaimId> = self.rec(program, &claims_at_key(CACHE_CLAIMS), "index")?.unwrap_or_default();
+                self.check_claims(program, &p, now, skip, &ids, &mut out)?;
+                floor
+            }
+        };
+        *cursor = loop {
+            if left == 0 {
+                break Some(h);
+            }
+            left -= 1;
             let at: Vec<ClaimId> = self.rec(program, &claims_at_key(h), "index")?.unwrap_or_default();
             if h > tip && at.is_empty() {
-                break;
+                break None;
             }
-            ids.extend(at);
+            self.check_claims(program, &p, now, skip, &at, &mut out)?;
             h += 1;
-        }
-        let mut out = Vec::new();
+        };
+        Ok(out)
+    }
+
+    /// The claims among `ids` the module finds wrong, added to `out`.
+    fn check_claims(
+        &self,
+        program: &AccountId,
+        p: &FraudProofParams,
+        now: u64,
+        skip: &BTreeSet<ClaimId>,
+        ids: &[ClaimId],
+        out: &mut Vec<Suspicious>,
+    ) -> Result<()> {
         for id in ids {
+            if skip.contains(id) || verdicts().lock().map_err(|e| e.to_string())?.get(id) == Some(&Verdict::Fine) {
+                continue;
+            }
+            let id = *id;
             let Some(w) = self.rec::<WorkClaim>(program, &claim_key(&id), "claim")? else { continue };
             if w.state != ClaimState::Pending {
                 continue;
@@ -1351,14 +1553,24 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                 challengers,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
     /// [`MoneroAttestation::suspicious`] on the configured attestation,
-    /// with a `FraudDetected` event for each claim not announced before.
+    /// with a `FraudDetected` event for each claim not announced before. The
+    /// account's own claims are not checked (the module made them from its
+    /// node's blocks).
     pub fn watch(&self, duties: &mut Duties) -> Result<(Vec<Suspicious>, Vec<DutyEvent>)> {
+        self.watch_part(duties, usize::MAX)
+    }
+
+    /// [`MoneroAttestation::watch`] for at most `reads` index reads: the
+    /// next part of the round, going on where the last stopped. The claims
+    /// returned are those of the part.
+    fn watch_part(&self, duties: &mut Duties, reads: usize) -> Result<(Vec<Suspicious>, Vec<DutyEvent>)> {
         let program = self.config.attestation()?;
-        let found = self.suspicious(&program)?;
+        let own: BTreeSet<ClaimId> = duties.state.own.iter().map(|c| c.id).collect();
+        let found = self.scan(&program, &own, reads, &mut duties.scan)?;
         let mut events = Vec::new();
         for s in &found {
             if !duties.state.reported.contains(&s.claim) {
@@ -1428,49 +1640,68 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         self.dispute_json(duties, &e.id())
     }
 
+    /// One pass of the duties on the configured attestation, as
+    /// [`MoneroAttestation::tick_with`] does with no push running.
+    pub fn tick(&self, duties: &mut Duties) -> (Vec<DutyEvent>, Vec<String>) {
+        self.tick_with(duties, false)
+    }
+
     /// One pass of the duties on the configured attestation: relay and
     /// finalize (if `auto_relay`), defend the account's claims and play the
     /// disputes it started (if `auto_defend`; else only read them,
     /// [`MoneroAttestation::refresh`]: no dispute's move is sent), and watch
     /// (if `auto_watch`). Errors of one duty do not stop the others; they
     /// come back as text.
-    pub fn tick(&self, duties: &mut Duties) -> (Vec<DutyEvent>, Vec<String>) {
+    ///
+    /// `pushing`: a push job sends headers as the account. The pass then
+    /// does not relay or finalize (the push is the one sender of headers;
+    /// `auto_relay` takes over from the tip once it has ended), and reads
+    /// [`PassReads::PUSHING`] records at most, not [`PassReads::IDLE`]: the
+    /// reads wait in `lez_core` between the push's transactions. A dispute's
+    /// move is still sent when it is due (`auto_defend`), a stake being at
+    /// risk; it takes its turn at the one send lane.
+    pub fn tick_with(&self, duties: &mut Duties, pushing: bool) -> (Vec<DutyEvent>, Vec<String>) {
         let mut events = Vec::new();
         let mut errors = Vec::new();
         let program = match self.config.attestation() {
             Ok(p) => p,
             Err(e) => return (events, vec![e]),
         };
-        let fraud = match self.head(&program) {
-            Ok(h) => matches!(h.config.pow, PowMode::FraudProof(_)),
+        let params = match self.head(&program) {
+            Ok(h) => match h.config.pow {
+                PowMode::FraudProof(p) => Some(p),
+                PowMode::Unchecked => None,
+            },
             Err(e) => return (events, vec![e]),
         };
-        if !fraud {
-            if self.config.auto_relay {
+        let relaying = self.config.auto_relay && !pushing;
+        let Some(params) = params else {
+            if relaying {
                 if let Err(e) = self.relay(crate::duties::DEFAULT_BATCH) {
                     errors.push(format!("relay: {e}"));
                 }
             }
             return (events, errors);
-        }
+        };
+        let reads = if pushing { PassReads::PUSHING } else { PassReads::IDLE };
         let mut push = |r: Result<Vec<DutyEvent>>, what: &str| match r {
             Ok(e) => events.extend(e),
             Err(e) => errors.push(format!("{what}: {e}")),
         };
         if !self.config.account.is_empty() {
             if self.config.auto_defend {
-                push(self.defend(duties), "defend");
+                push(self.defend_pass(duties, true, params.challenge_window, reads.claims), "defend");
                 push(self.play(duties), "play");
             } else {
-                push(self.refresh(duties), "disputes");
+                push(self.refresh_pass(duties, params.challenge_window, reads.claims), "disputes");
             }
         }
-        if self.config.auto_relay {
+        if relaying {
             push(self.finalize_claims(duties).map(|_| Vec::new()), "finalize");
             push(self.relay_claims(duties).map(|_| Vec::new()), "claim");
         }
         if self.config.auto_watch {
-            push(self.watch(duties).map(|(_, e)| e), "watch");
+            push(self.watch_part(duties, reads.watch).map(|(_, e)| e), "watch");
         }
         (events, errors)
     }

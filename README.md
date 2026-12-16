@@ -25,6 +25,19 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.10 (2026-12-16): the duties' pass no longer slows a push, and the
+push's time left follows its pace now. A pass read every claim of the account
+at every pass, so that it grew with the headers pushed and its reads, queued
+in `lez_core` between the push's transactions, slowed the push (603 headers
+ran at 16 a minute, and slower). It now reads only the claims that can still
+change (not those past their windows, or final), at most 64 a pass, 4 while
+a push runs, and the watch skips the account's own claims and goes round the
+heights. `push_status` has `recentRate` (headers a second over the last 60
+s), and `etaMs` is the time left at that rate, not at the average since the
+start, which grew as the push slowed. `autoRelay` can be switched on while a
+push runs and takes over from the tip when it ends. The guest and the crates
+are v0.3.5's and v0.3.4's: no redeploy. See [the module's
+README](module/README.md).
 v0.3.9 (2026-12-15): no call to another module waits for good. Every call
 the module makes to `lez_core` and `monero_node_module` is bounded: it ends in
 an error ("lez_core: no answer within 30 s") at its limit, whatever the
@@ -520,7 +533,7 @@ strings:
 | `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash; for the configured one, `programCheck`. |
 | `place(program, txid)` | Where an attestation places a transaction, as a program reading it would see it. |
 | `push_headers(to_height)` | Start pushing the headers the attestation lacks up to `to_height` (capped at the node's tip): `ClaimHeaders` in the config's batches on a `FraudProof` attestation (staked first; the duties finalize them), `Submit` on an `Unchecked` one. **A job**: it runs on its own thread and the call answers at once with `{ job, total, status }`. Refused while `autoRelay` is on; while a push runs, `{ ok: false, error: "a push is running", status }`. |
-| `push_status()` | The push job's progress, from memory: `{ job, state (idle, planning, running, done, failed, cancelled), running, cancelling, total, sent, remaining, transactions, failed, lastError, startedAt, finishedAt, elapsedMs, rate, etaMs, heightsDone: { from, to }, dutiesRunning }`. Answers while the push sends. |
+| `push_status()` | The push job's progress, from memory: `{ job, state (idle, planning, running, done, failed, cancelled), running, cancelling, total, sent, remaining, transactions, failed, lastError, startedAt, finishedAt, elapsedMs, rate, recentRate, etaMs, heightsDone: { from, to }, dutiesRunning }`. `rate` is headers a second since the start; `recentRate` over the last 60 s (null until 3 transactions and 10 s); `etaMs` the time left at the recent rate (null until there is one, and when no push runs). Answers while the push sends. |
 | `push_cancel()` | Stop the running push after the transaction in flight: `{ cancelled, status }`. What was sent stays sent. |
 | `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each; `relay` answers when the last is in its block (for more than a few, use `push_headers`). Refused while a push runs. |
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
@@ -528,7 +541,7 @@ strings:
 | `stake()`, `unstake()`, `withdraw()` | The configured account's stake on the configured `FraudProof` attestation. |
 | `headers(program, from, to)` | What an attestation holds at each height from `from` to `to` (at most 32): `block` (its main-chain block's hash and timestamp, if final) and `claims` (the pending header claims there: `claim`, `hash`, `timestamp`, `relayer`, `ours`, `claimedAt`, `windowEndsAt`, `disputes`). A final block's claim record goes when it is finalized, so who relayed it is not kept. |
 | `suspicious_headers(program)` | The pending claims the module finds false: `claimHash`, `height`, `relayer`, `reason` (`invalid_pow`, `invalid_cache`, `forged_cache`, `not_on_main_chain`), `challengeable`, `windowEndsAt`, `challengeBond`, `challengers`. |
-| `set_auto_defend(enabled)` | Switch `autoDefend` alone and save it. |
+| `set_auto_defend(enabled)`, `set_auto_relay(enabled)` | Switch `autoDefend` or `autoRelay` alone and save it. `autoRelay` may be switched while a push runs: it takes over from the tip when the push ends. |
 | `challenge(program, claim)` | A person's call: post the bond and start a dispute, which the module then plays to the end if `autoDefend` is on (else a person answers each move). Refused unless the module finds the claim false. |
 | `dispute_status(program, claim)`, `disputes()` | The configured account's disputes: role, outcome, rounds, range, whose turn, deadline, bond, `move` (the move it awaits from the account, if any). |
 | `awaiting()` | The open disputes that await a move from the account: the dispute, `move`, `deadline`, `now`, `timeLeft`, `account`. |
@@ -723,6 +736,31 @@ Where it came from:
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
 
+## Moving from v0.3.9 to v0.3.10
+
+* **No redeploy:** the guest is v0.3.5's, and the crates are unchanged.
+* **Dependencies:** a Basecamp app pins the module at v0.3.10.
+* **The duties' pass no longer grows with the claims.** It read every claim
+  the account had pushed, again at every pass (and the watch read them once
+  more, with one read for each height): a push of 603 headers made passes of
+  well over a thousand reads, queued in `lez_core` between the push's
+  transactions, and the push slowed as it went. A pass now reads the claims
+  that can still change, at most 64 (4 while a push runs), and the watch at
+  most 32 heights (4 while a push runs), going round. See [what a pass
+  reads](module/README.md#contract) (under `autoRelay`).
+* **`push_status` has `recentRate`, and `etaMs` follows it.** `etaMs` was the
+  time left at the average pace since the start, which only grows when a push
+  slows. It is now the time left at the pace of the last 60 s, and null until
+  3 transactions are sent and 10 s have passed, and when the pace is 0.
+  `rate` is unchanged. A view shows `etaMs` rounded, and does not redraw it
+  at every poll.
+* **`autoRelay` can be switched while a push runs.** `configure` with
+  `autoRelay` on, and the new `set_auto_relay(enabled)`, no longer answer "a
+  push is running". The push is the one sender while it runs (the duties'
+  pass relays and finalizes nothing), and `autoRelay` goes on from the tip
+  when it has ended, done, failed or cancelled. Turning it off does not stop
+  the push. `push_headers` itself is still refused while `autoRelay` is on.
+
 ## Moving from v0.3.8 to v0.3.9
 
 * **No redeploy:** the guest is v0.3.5's, and the crates are unchanged.
@@ -759,7 +797,8 @@ Where it came from:
   wait only for the one transaction `lez_core` is sending at that moment.
   `challenge` and `respond` work during a push.
 * **New refusals while a push runs:** `relay`, `submit_header` (the same
-  headers) and turning `autoRelay` on answer "a push is running".
+  headers) answer "a push is running". (Turning `autoRelay` on did too, until
+  v0.3.10.)
 * **`busy: …`** is now only for `challenge`, `respond` and `tick` while the
   duties' own pass runs; `push_headers` no longer says it.
 
