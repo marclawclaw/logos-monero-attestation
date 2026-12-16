@@ -85,6 +85,14 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// Switch `autoDefend` (and nothing else of the config) and save it:
     /// whether the module answers disputes on its own. `{ autoDefend }`.
     fn set_auto_defend(&self, enabled: bool) -> String;
+    /// Switch `autoRelay` (and nothing else of the config) and save it:
+    /// whether the module relays on its own. `{ autoRelay }`. Allowed while
+    /// a push runs (`push_headers`), on or off: the push is the one sender
+    /// of headers while it runs (the duties' pass does not relay or finalize
+    /// then), and with it on, the duties take over from the attestation's tip
+    /// once the push has ended, whether done, failed or cancelled. Switching
+    /// it off does not stop the push (`push_cancel` does).
+    fn set_auto_relay(&self, enabled: bool) -> String;
     /// Whether the configured attestation is the program this module sends
     /// to: `{ program, ok, code (ok|not_a_program|wrong_image_id|mutable|
     /// unreadable), reason, imageId, expected, expectedFrom
@@ -175,17 +183,24 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// An error that stops it before its first transaction (not staked, the
     /// attestation not checked, `autoRelay` on: the module pushes headers on
     /// its own then) is this call's error; a later one is the status's
-    /// `lastError`.
+    /// `lastError`. `autoRelay` can be switched on while the push runs
+    /// (`set_auto_relay`, `configure`): it takes over from the tip when the
+    /// push has ended; the duties do not relay or finalize while it runs.
     fn push_headers(&self, to_height: u64) -> String;
     /// The push job's progress, from memory (it never waits for LEZ or the
     /// node, and answers while the push sends): `{ job, state (idle|
     /// planning|running|done|failed|cancelled), running, cancelling, total,
     /// sent, remaining, transactions, failed, lastError, startedAt,
-    /// finishedAt, elapsedMs, rate, etaMs, heightsDone: { from, to },
-    /// retry, retries, dutiesRunning, dutiesLastPassAt }`. `total`, `sent` and `remaining` count headers,
+    /// finishedAt, elapsedMs, rate, recentRate, etaMs, heightsDone: { from,
+    /// to }, retry, retries, dutiesRunning, dutiesLastPassAt }`. `total`,
+    /// `sent` and `remaining` count headers,
     /// `transactions` the header transactions sent (a batch is one),
     /// `failed` the transactions that failed (the push stops at the first),
-    /// `rate` headers a second, `etaMs` the time left at that rate,
+    /// `rate` headers a second since the start, `recentRate` headers a
+    /// second over the last 60 s (null until 3 transactions are sent and 10
+    /// s have passed), `etaMs` the time left at the recent rate (null until
+    /// there is one, and when the push does not run: the average since the
+    /// start would only grow as a push slows),
     /// `heightsDone` the heights pushed so far, `[from, to)`; times are
     /// wall-clock ms. After the push ends, the last push's, until the next.
     /// `dutiesRunning`: the module's own duties are in a pass;
@@ -572,6 +587,7 @@ fn tick_once(
     seen: &Mutex<DutyState>,
     check: &Mutex<Option<ProgramCheck>>,
     in_pass: &AtomicBool,
+    push: &PushJobs,
 ) -> Result<(Vec<DutyEvent>, Vec<String>)> {
     if config.attestation.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -586,7 +602,11 @@ fn tick_once(
     }
     let _pass = InPass::enter(in_pass);
     let check = ensure_check(config, check);
-    let out = chain_with(config, &check, true).tick(&mut d);
+    // While a push job sends, the pass does not relay or finalize and reads
+    // little ([`MoneroAttestation::tick_with`]): `autoRelay` takes over once
+    // the job has ended (done, failed or cancelled), from the attestation's
+    // tip. Asked as late as it can be, after the lock and the checks.
+    let out = chain_with(config, &check, true).tick_with(&mut d, push.running());
     if let Ok(mut seen) = seen.lock() {
         *seen = d.state.clone();
     }
@@ -660,10 +680,10 @@ impl MoneroAttestationModuleImpl {
     /// Check, save and use `config`.
     fn store_config(&self, config: Config) -> Result<()> {
         config.check()?;
+        // `autoRelay` may be switched at any time, a push running or not: the
+        // push is the one sender while it runs ([`tick_once`]), and the duties
+        // go on from the tip when it ends. Switching it off does not stop it.
         let mut stored = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        if config.auto_relay && !stored.auto_relay && self.push.running() {
-            return Err("a push is running: autoRelay waits for it (push_status, push_cancel)".into());
-        }
         if let Some(path) = &*self.path.lock().unwrap_or_else(|e| e.into_inner()) {
             std::fs::write(path, serde_json::to_string_pretty(&config).expect("serializable"))
                 .map_err(|e| format!("cannot save the config: {e}"))?;
@@ -750,20 +770,21 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             );
         }
         if !self.worker.swap(true, Ordering::SeqCst) {
-            let (shared, duties, seen, check, in_pass, last_pass) = (
+            let (shared, duties, seen, check, in_pass, last_pass, push) = (
                 Arc::clone(&self.config),
                 Arc::clone(&self.duties),
                 Arc::clone(&self.seen),
                 Arc::clone(&self.check),
                 Arc::clone(&self.in_pass),
                 Arc::clone(&self.last_pass),
+                Arc::clone(&self.push),
             );
             let started = std::thread::Builder::new().name("duties".into()).spawn(move || {
                 // Never stops, and never dies of a pass: a panic is logged
                 // and the next pass runs ([`jobs::run_worker`]).
                 jobs::run_worker(TICK, &AtomicBool::new(false), || {
                     let config = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    match tick_once(&config, &duties, &seen, &check, &in_pass) {
+                    match tick_once(&config, &duties, &seen, &check, &in_pass, &push) {
                         Ok((events, errors)) => {
                             emit(&events);
                             for e in errors {
@@ -797,6 +818,11 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     fn set_auto_defend(&self, enabled: bool) -> String {
         let config = Config { auto_defend: enabled, ..self.cfg() };
         reply(self.store_config(config).map(|()| json!({ "autoDefend": enabled })))
+    }
+
+    fn set_auto_relay(&self, enabled: bool) -> String {
+        let config = Config { auto_relay: enabled, ..self.cfg() };
+        reply(self.store_config(config).map(|()| json!({ "autoRelay": enabled })))
     }
 
     fn get_config(&self) -> String {
@@ -1076,7 +1102,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         let run = || {
             let (events, errors) = {
                 let chain = self.chain();
-                self.with_duties(|d| Ok(chain.tick(d)))?
+                self.with_duties(|d| Ok(chain.tick_with(d, self.push.running())))?
             };
             emit(&events);
             let events: Vec<Value> = events

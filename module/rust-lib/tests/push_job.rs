@@ -743,3 +743,105 @@ fn a_send_waits_for_the_lane_a_while_and_then_says_why_it_did_not_send() {
     assert!(!lez.remote().lane().busy());
     f.lez.release();
 }
+
+/// A job, planned for `total` headers from height 100, with the clock of the
+/// test: the instant of the plan, and a status as of `secs` after it.
+fn planned_job(total: u64) -> (PushJobs, u64, Instant) {
+    let jobs = PushJobs::default();
+    let job = jobs.start().unwrap();
+    let t0 = Instant::now();
+    jobs.planned(job, 100, total);
+    (jobs, job, t0)
+}
+
+fn at(t0: Instant, secs: u64) -> Instant {
+    t0 + Duration::from_secs(secs)
+}
+
+#[test]
+fn no_time_left_is_given_before_there_are_enough_sends() {
+    let (jobs, job, t0) = planned_job(603);
+    // Two sends, even 12 s in: too few to call a pace.
+    jobs.sent_at(job, 108, at(t0, 4));
+    jobs.sent_at(job, 116, at(t0, 8));
+    let s = jobs.status_at(at(t0, 12));
+    assert_eq!((s["recentRate"].clone(), s["etaMs"].clone()), (Value::Null, Value::Null), "{s}");
+    assert!(s["rate"].as_f64().is_some_and(|r| r > 0.0), "the average since the start is still given: {s}");
+    // The third, but over under 10 s: noise.
+    let (jobs, job, t0) = planned_job(603);
+    for (secs, upto) in [(2, 108), (4, 116), (6, 124)] {
+        jobs.sent_at(job, upto, at(t0, secs));
+    }
+    let s = jobs.status_at(at(t0, 6));
+    assert_eq!((s["recentRate"].clone(), s["etaMs"].clone()), (Value::Null, Value::Null), "{s}");
+    // Three sends over 12 s: 24 headers, 2 a second, 579 left.
+    let (jobs, job, t0) = planned_job(603);
+    for (secs, upto) in [(4, 108), (8, 116), (12, 124)] {
+        jobs.sent_at(job, upto, at(t0, secs));
+    }
+    let s = jobs.status_at(at(t0, 12));
+    assert_eq!(s["recentRate"].as_f64(), Some(2.0), "{s}");
+    assert_eq!(s["etaMs"].as_u64(), Some(289_500), "{s}");
+    assert_eq!((s["sent"].clone(), s["remaining"].clone()), (json!(24), json!(579)));
+}
+
+#[test]
+fn the_time_left_follows_the_pace_now_not_the_average_since_the_start() {
+    // 8 headers every 5 s for a minute (1.6 a second), then every 30 s
+    // (0.267 a second): the push slows to a sixth.
+    let (jobs, job, t0) = planned_job(603);
+    let mut upto = 100;
+    for i in 1..=12 {
+        upto += 8;
+        jobs.sent_at(job, upto, at(t0, 5 * i));
+    }
+    let s = jobs.status_at(at(t0, 60));
+    assert_eq!(s["recentRate"].as_f64(), Some(1.6), "{s}");
+    let mut etas = Vec::new();
+    for i in 1..=12 {
+        upto += 8;
+        jobs.sent_at(job, upto, at(t0, 60 + 30 * i));
+        let s = jobs.status_at(at(t0, 60 + 30 * i));
+        etas.push((s["etaMs"].as_u64().unwrap(), s["recentRate"].as_f64().unwrap(), s["rate"].as_f64().unwrap()));
+    }
+    // A minute into the slow pace, the pace is the slow one (8 in 30 s: the
+    // window holds two sends).
+    let (eta, recent, average) = etas[3];
+    assert!((recent - 8.0 / 30.0).abs() < 0.01, "{etas:?}");
+    // The average since the start still believes the fast minute; the recent
+    // pace does not, and its time left is what the pace now takes.
+    let sent_then = 96 + 8 * 4;
+    let avg_eta = (603 - sent_then) as f64 / average * 1000.0;
+    assert!(eta as f64 > 2.0 * avg_eta, "recent {eta} ms against the average's {avg_eta} ms");
+    assert!((eta as f64 - (603 - sent_then) as f64 / recent * 1000.0).abs() < 1.0, "{etas:?}");
+    // Once the pace holds, the time left only falls, a send's worth each: it
+    // does not creep up as the old average is worn down.
+    for w in etas[4..].windows(2) {
+        assert!(w[1].0 < w[0].0, "{etas:?}");
+    }
+}
+
+#[test]
+fn a_push_that_stops_sending_shows_a_longer_time_left_and_a_job_that_ended_none() {
+    let (jobs, job, t0) = planned_job(603);
+    for (i, upto) in (1..=6).zip((1..).map(|i| 100 + 8 * i)) {
+        jobs.sent_at(job, upto, at(t0, 5 * i));
+    }
+    let eta_at = |secs: u64| jobs.status_at(at(t0, secs))["etaMs"].as_u64();
+    // Nothing sent for 40 s: the pace over the last minute falls, and the time
+    // left with it (it is not the average's, which has not moved).
+    assert!(eta_at(70).unwrap() > 2 * eta_at(30).unwrap(), "{:?} {:?}", eta_at(70), eta_at(30));
+    // Nothing sent for a minute: no pace at all, so no time to promise.
+    assert_eq!(eta_at(120), None);
+    jobs.finish(job, Ok((100, 148)));
+    let s = jobs.status_at(at(t0, 500));
+    assert_eq!(s["etaMs"], Value::Null, "{s}");
+    assert_eq!(s["state"], "done");
+}
+
+#[test]
+fn a_push_status_names_the_recent_rate() {
+    let (jobs, _, _) = planned_job(10);
+    let s = jobs.status();
+    assert!(s.as_object().unwrap().contains_key("recentRate"), "{s}");
+}

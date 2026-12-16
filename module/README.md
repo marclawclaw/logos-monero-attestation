@@ -32,8 +32,9 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   `autoWatch`, off by default: below; `batch`, headers per `ClaimHeaders`, 0 for 8, at most
   16; `expectedImageId` and `allowMutable`, for a devnet's own build:
   below), `get_config`. `configure` returns the program check. `set_auto_defend(enabled)`
-  switches `autoDefend` alone and saves it (`{ autoDefend }`): `configure`
-  replaces the whole config, and a missing flag reads as off.
+  and `set_auto_relay(enabled)` switch `autoDefend` or `autoRelay` alone and
+  save it (`{ autoDefend }`, `{ autoRelay }`): `configure` replaces the whole
+  config, and a missing flag reads as off.
 * The program check: `program_check()`, also `programCheck` in
   `attestation("")`. Once the attestation is known (startup,
   `configure`), the module reads its header from LEZ's program loader and
@@ -72,7 +73,8 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   tip), as the configured account, then stops: `ClaimHeaders` in the
   config's batches on a `FraudProof` attestation (the account staked
   first, `stake`; the duties finalize them once their windows run),
-  `Submit` on an `Unchecked` one. Refused while `autoRelay` is on. **It is
+  `Submit` on an `Unchecked` one. Refused while `autoRelay` is on (but
+  `autoRelay` can be switched on while a push runs, below). **It is
   a job** ([below](#concurrency-and-long-calls)): the push runs on a thread
   of its own and the call answers at once with `{ job, total, status }`
   (`total`: the headers to push, null if the plan is still being read). If
@@ -82,11 +84,18 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   `push_status()` is its progress, a read from memory: `{ job, state (idle|
   planning|running|done|failed|cancelled), running, cancelling, total, sent,
   remaining, transactions, failed, lastError, startedAt, finishedAt,
-  elapsedMs, rate, etaMs, heightsDone: { from, to }, dutiesRunning }`.
+  elapsedMs, rate, recentRate, etaMs, heightsDone: { from, to },
+  dutiesRunning }`.
   `total`, `sent` and `remaining` count headers; `transactions` the header
   transactions sent (a `ClaimHeaders` batch is one); `failed` the
   transactions that failed (the push stops at the first, its error is
-  `lastError`); `rate` headers a second; `etaMs` the time left at that rate;
+  `lastError`); `rate` headers a second since the start; `recentRate`
+  headers a second over the last 60 s, null until 3 transactions are sent
+  and 10 s have passed; `etaMs` the time left **at the recent rate**, not
+  the average since the start (a push that slows would show a time left
+  that only grows), null until there is a recent rate, when it is 0 (the
+  push sends nothing) and when no push runs; a view shows it rounded and
+  does not redraw it at every poll;
   `heightsDone` the heights pushed so far, `[from, to)`; times are
   wall-clock ms. After the push ends it is the last push's, until the next.
   `push_cancel()` stops it after the transaction in flight (`{ cancelled,
@@ -130,7 +139,37 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   * With `autoRelay`, a worker (every 20 s) claims the node's next headers
     in one `ClaimHeaders` (claiming the seed's cache first), finalizes
     them with `FinalizeAll` once their windows have run. On an `Unchecked`
-    attestation it submits headers instead.
+    attestation it submits headers instead. **`autoRelay` can be switched
+    on or off at any time, a push running or not.** While a push job runs,
+    the push is the one sender of headers: the worker's pass relays and
+    finalizes nothing, and reads little (below). When the push ends (done,
+    failed or cancelled) the next pass goes on from the attestation's tip,
+    with what the push claimed in the duties. Switching `autoRelay` off
+    does not stop a push; `push_cancel` does.
+  * **What a pass reads.** `lez_core` answers one call at a time, so each
+    read the pass makes waits behind the transaction in flight, and the
+    push's next transaction waits behind the reads (it steps aside for
+    them). The pass therefore reads only what can still change, and a
+    bounded number of records:
+    * an own claim whose challenge window ran undisturbed cannot be
+      challenged any more: it is read no more until it is finalized (or,
+      to see that another finalized it, every 10 minutes). A claim read as
+      final is forgotten (a record not found twice in two passes counts as
+      final, since a failed read is also a `null`). Each claim carries
+      when it was claimed, so a push's claims need no read to know when
+      their windows end.
+    * the claims read in a pass are the most urgent (a dispute open, a
+      window just run) and then those read longest ago, at most 64 a pass
+      (4 while a push runs). With `k` claims in their windows a pass is `k`
+      reads (up to 64), not one for each claim ever made.
+    * the watch reads the index of each height from the fork bound below
+      the tip to the first empty height above it (and the cache claims'), at
+      most 32 a pass (4 while a push runs), going on where the last pass
+      stopped; it does not read the account's own claims, nor a claim found
+      true before.
+    * while a push runs the pass does not finalize or relay; a dispute's
+      move is still sent (`autoDefend`: a stake is at risk), through the
+      send lane like the push's.
   * With `autoDefend` (**off by default**), the worker also answers
     disputes: it **defends** the account's claims (bisects with its own
     RandomX run, sends the one-step witness, claims the bond of a
@@ -252,7 +291,7 @@ a call to monerod or to LEZ**:
 | `relay(max_blocks)` | One transaction a header, on the caller's thread; for more than a few use `push_headers`. Refused while a push runs. |
 | `challenge`, `respond` | One transaction (or a few), on the caller's thread; `busy: …` at once if the duties' pass holds the duties; fine during a push. |
 | `tick()` | A pass of the duties, on the caller's thread; `busy: …` while the worker's pass runs. |
-| `configure`, `set_auto_defend` | Write the config file: instant (the program check it returns is a few reads). `configure` with `autoRelay` on is refused while a push runs. |
+| `configure`, `set_auto_defend`, `set_auto_relay` | Write the config file: instant (the program check `configure` returns is a few reads). `autoRelay` may be switched while a push runs. |
 
 **The duties' worker** is a thread of its own, and no call waits for it: the
 calls that need the duties answer `busy: …`, the others read their last

@@ -29,7 +29,7 @@
 //! queue of them.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -83,6 +83,17 @@ impl Default for PushPolicy {
         PushPolicy { attempts: 3, backoff: Duration::from_secs(10), lock_wait: Duration::from_secs(60) }
     }
 }
+
+/// The span the push's recent pace is read over: the time left follows what
+/// the push does now, not what it did on average since it began (a push that
+/// slows would show a time left that only grows).
+pub const RECENT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Transactions sent before the recent pace is given: fewer say nothing.
+pub const RECENT_MIN_SENDS: u64 = 3;
+
+/// The least span a recent pace is read over: a shorter one is noise.
+pub const RECENT_MIN_SPAN: Duration = Duration::from_secs(10);
 
 /// How a push stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,6 +154,37 @@ struct PushState {
     finished_at: Option<u64>,
     started: Option<Instant>,
     ended: Option<Instant>,
+    /// When each header transaction was sent, and the height after it: the
+    /// recent pace ([`RECENT_WINDOW`]). The first is the plan's (no header
+    /// sent yet). Only the span of the window is kept, and the sample before
+    /// it, which the window starts from.
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl PushState {
+    /// Headers a second over the last [`RECENT_WINDOW`] up to `now`, once
+    /// [`RECENT_MIN_SENDS`] transactions are sent and the span is at least
+    /// [`RECENT_MIN_SPAN`]; else none. A push that has stopped sending has a
+    /// pace that falls, as it should.
+    fn recent_rate(&self, now: Instant) -> Option<f64> {
+        if self.transactions < RECENT_MIN_SENDS {
+            return None;
+        }
+        let cutoff = now.checked_sub(RECENT_WINDOW);
+        // The newest sample as old as the window; else the oldest held.
+        let (from, was) = self
+            .samples
+            .iter()
+            .rev()
+            .find(|(t, _)| cutoff.is_some_and(|c| *t <= c))
+            .or_else(|| self.samples.front())
+            .copied()?;
+        let span = now.saturating_duration_since(from);
+        if span < RECENT_MIN_SPAN {
+            return None;
+        }
+        Some(self.upto.saturating_sub(was) as f64 / span.as_secs_f64())
+    }
 }
 
 /// A try that failed, and the next one.
@@ -242,6 +284,7 @@ impl PushJobs {
                 s.total = Some(total);
                 s.from = from;
                 s.upto = from;
+                s.samples.push_back((Instant::now(), from));
             }
             self.changed.notify_all();
         }
@@ -270,11 +313,23 @@ impl PushJobs {
 
     /// A header transaction was sent: heights below `upto` are pushed.
     pub fn sent(&self, job: u64, upto: u64) {
+        self.sent_at(job, upto, Instant::now());
+    }
+
+    /// [`PushJobs::sent`] as of `at`.
+    pub fn sent_at(&self, job: u64, upto: u64, at: Instant) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.job == job && s.phase.active() {
             s.upto = s.upto.max(upto);
             s.transactions += 1;
             s.retry = None;
+            let height = s.upto;
+            s.samples.push_back((at, height));
+            // Keep the newest sample the window starts from, and what follows.
+            let cutoff = at.checked_sub(RECENT_WINDOW);
+            while s.samples.len() > 2 && cutoff.is_some_and(|c| s.samples[1].0 <= c) {
+                s.samples.pop_front();
+            }
         }
     }
 
@@ -340,24 +395,36 @@ impl PushJobs {
     /// The push's status: `{ job, state (idle|planning|running|done|failed|
     /// cancelled), running, cancelling, total, sent, remaining, transactions,
     /// failed, lastError, retry, retries, startedAt, finishedAt, elapsedMs,
-    /// rate, etaMs, heightsDone }`. `retry`: while the job waits to try again
-    /// after a call that got no answer, `{ attempt, of, error, nextInMs }`
-    /// (the try that failed, the tries there are, why, the pause left), else
-    /// null; `retries`, the tries made again so far. `total`, `sent` and `remaining` count headers; `rate`
-    /// is headers a second since the start (null before the first); `etaMs`
-    /// the time left at that rate (null while running with no rate, or when
-    /// not running); `heightsDone`: `{ from, to }`, the heights pushed so
-    /// far, `[from, to)`. The last job's, once it ended, until the next.
+    /// rate, recentRate, etaMs, heightsDone }`. `retry`: while the job waits
+    /// to try again after a call that got no answer, `{ attempt, of, error,
+    /// nextInMs }` (the try that failed, the tries there are, why, the pause
+    /// left), else null; `retries`, the tries made again so far. `total`,
+    /// `sent` and `remaining` count headers; `rate` is headers a second since
+    /// the start (null before the first); `recentRate` headers a second over
+    /// the last [`RECENT_WINDOW`] (60 s), null until [`RECENT_MIN_SENDS`]
+    /// transactions are sent and [`RECENT_MIN_SPAN`] has passed; `etaMs` the
+    /// time left at the recent rate, not the average since the start (a push
+    /// that slows shows the time left it has now, not one that creeps up
+    /// from an old average): null while there is no recent rate or it is 0,
+    /// and when not running; `heightsDone`: `{ from, to }`, the heights
+    /// pushed so far, `[from, to)`. The last job's, once it ended, until the
+    /// next.
     pub fn status(&self) -> Value {
+        self.status_at(Instant::now())
+    }
+
+    /// [`PushJobs::status`] as of `now`.
+    pub fn status_at(&self, now: Instant) -> Value {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let sent = s.upto.saturating_sub(s.from);
         let running = s.phase.active();
-        let elapsed = s.started.map(|t| s.ended.unwrap_or_else(Instant::now).saturating_duration_since(t));
-        let rate = elapsed
-            .filter(|e| !e.is_zero() && sent > 0)
-            .map(|e| (sent as f64 / e.as_secs_f64() * 1000.0).round() / 1000.0);
+        let at = s.ended.unwrap_or(now);
+        let elapsed = s.started.map(|t| at.saturating_duration_since(t));
+        let round = |r: f64| (r * 1000.0).round() / 1000.0;
+        let rate = elapsed.filter(|e| !e.is_zero() && sent > 0).map(|e| round(sent as f64 / e.as_secs_f64()));
+        let recent = s.recent_rate(at).map(round);
         let remaining = s.total.map(|t| t.saturating_sub(sent));
-        let eta = match (running, rate, remaining) {
+        let eta = match (running, recent, remaining) {
             (true, Some(r), Some(left)) if r > 0.0 => Some((left as f64 / r * 1000.0).round() as u64),
             _ => None,
         };
@@ -383,6 +450,7 @@ impl PushJobs {
             "finishedAt": s.finished_at,
             "elapsedMs": elapsed.map(|e| u64::try_from(e.as_millis()).unwrap_or(u64::MAX)),
             "rate": rate,
+            "recentRate": recent,
             "etaMs": eta,
             "heightsDone": if s.total.is_some() { json!({ "from": s.from, "to": s.upto }) } else { Value::Null },
         })

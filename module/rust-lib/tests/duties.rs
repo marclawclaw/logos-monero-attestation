@@ -880,3 +880,227 @@ fn disputes_are_answered_on_their_own_only_with_auto_defend() {
     assert_eq!(dispute_moves(&lez), vec!["Bisect", "Choose", "Bisect", "Choose"]);
     assert!(rm_auto.awaiting(&rd).unwrap().as_array().unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// What a pass reads.
+
+/// LEZ that counts the account reads (`lez_core` answers one call at a time,
+/// so each read waits behind the others and the push's transactions): which
+/// account each was.
+#[derive(Clone)]
+struct Counted {
+    inner: FraudLez,
+    reads: Rc<RefCell<Vec<String>>>,
+}
+
+impl Counted {
+    /// The reads since the last call, as their number.
+    fn take(&self) -> usize {
+        self.reads.borrow_mut().drain(..).count()
+    }
+}
+
+impl Lez for Counted {
+    fn send(
+        &self,
+        accounts: Vec<String>,
+        root: u64,
+        signers: Vec<bool>,
+        message: Vec<u8>,
+        actor_programs: Vec<String>,
+    ) -> Result<Value> {
+        self.inner.send(accounts, root, signers, message, actor_programs)
+    }
+
+    fn account(&self, id: &str) -> Result<Value> {
+        self.reads.borrow_mut().push(id.to_owned());
+        self.inner.account(id)
+    }
+
+    fn now_ms(&self) -> Result<u64> {
+        self.inner.now_ms()
+    }
+}
+
+/// A relayer with `stale` claims that someone else finalized (the duties still
+/// list them) and `fresh` in their challenge window, on a node that has more.
+struct Scene {
+    lez: FraudLez,
+    clock: Rc<Cell<u64>>,
+    counted: Counted,
+    node: DevNode,
+    m: MoneroAttestation<DevNode, Counted>,
+    d: Duties,
+    tip: u64,
+}
+
+fn scene(stale: u64, fresh: u64, more: u64, config: impl FnOnce(&mut Config)) -> Scene {
+    let r = [0x61; 32];
+    let mut cp: Checkpoint = devnet::checkpoint();
+    for (i, e) in cp.entries.iter_mut().enumerate() {
+        e.cumulative_difficulty = i as u128 + 1;
+    }
+    let tip = *cp.entries.last().unwrap();
+    let clock = Rc::new(Cell::new(tip.timestamp * 1000 + 1000));
+    let att = cp.start(PowMode::FraudProof(params()), clock.get()).unwrap();
+    let store = Store {
+        root: borsh::to_vec(&att.head()).unwrap(),
+        records: att.records().into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+        balances: [(r, 10 * STAKE)].into_iter().collect(),
+        log: Vec::new(),
+    };
+    let lez = FraudLez { s: Rc::new(RefCell::new(store)), clock: clock.clone() };
+    let counted = Counted { inner: lez.clone(), reads: Rc::default() };
+    let relay = Rc::new(RefCell::new(Relay::at(&cp)));
+    let node = DevNode {
+        relay: relay.clone(),
+        seeds: cp.seeds.iter().copied().chain(cp.entries.iter().map(|e| (e.height, e.hash))).collect(),
+    };
+    let mut cfg = Config {
+        network: "mainnet".into(),
+        account: hex::encode(r),
+        attestation: hex::encode(ATT),
+        auto_watch: true,
+        batch: 8,
+        ..Config::default()
+    };
+    config(&mut cfg);
+    let m = MoneroAttestation { node: node.clone(), lez: counted.clone(), config: cfg };
+    let mut d = Duties::load(None);
+    for _ in 0..stale + fresh + more {
+        relay.borrow_mut().next(&[]);
+    }
+    clock.set(clock.get() + (stale + fresh + more) * devnet::BLOCK_TIME * 1000);
+    m.stake().unwrap();
+    if stale > 0 {
+        m.push_headers(&mut d, tip.height + stale).unwrap();
+        // Their windows run, and another relayer's finalizing ends them: the
+        // account's duties still list them.
+        clock.set(clock.get() + WINDOW + 1000);
+        let mut ids: Vec<ClaimId> = d.state.own.iter().map(|c| c.id).collect();
+        ids.sort_by_key(|id| d.state.own.iter().find(|c| c.id == *id).and_then(|c| c.block).map_or(0, |b| b.0 + 1));
+        let now = clock.get();
+        let (out, claims) = lez.dry(|a| a.finalize_all(&ids, now));
+        out.unwrap();
+        lez.by_hand(None, false, None, AttestationMessage::FinalizeAll { now, ids, claims });
+    }
+    if fresh > 0 {
+        m.push_headers(&mut d, tip.height + stale + fresh).unwrap();
+    }
+    counted.take();
+    Scene { lez, clock, counted, node, m, d, tip: tip.height }
+}
+
+impl Scene {
+    /// The accounts of the claim records of the account's claims now.
+    fn claim_accounts(&self) -> std::collections::BTreeSet<String> {
+        self.d
+            .state
+            .own
+            .iter()
+            .map(|c| hex::encode(record_account(&ATT, &monero_attestation_types::claim_key(&c.id))))
+            .collect()
+    }
+
+    /// Each of `n` passes, a few seconds apart: how many reads, and how many
+    /// of them of the claims in `claims`.
+    fn passes_of(
+        &mut self,
+        n: usize,
+        pushing: bool,
+        claims: &std::collections::BTreeSet<String>,
+    ) -> Vec<(usize, usize)> {
+        (0..n)
+            .map(|_| {
+                self.clock.set(self.clock.get() + 1000);
+                let (_, errors) = self.m.tick_with(&mut self.d, pushing);
+                assert!(errors.is_empty(), "{errors:?}");
+                let reads: Vec<String> = self.counted.reads.borrow_mut().drain(..).collect();
+                (reads.len(), reads.iter().filter(|r| claims.contains(*r)).count())
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_pass_reads_the_claims_that_can_still_change_not_all_it_owns() {
+    // Claims that are final (finalized by another) are read to be sure, in two
+    // passes, and forgotten: from then on a pass reads the claims that can
+    // still change, and what the chain needs, whatever the number of the
+    // final ones.
+    let fresh = 3;
+    let mut few = scene(2, fresh, 0, |_| {});
+    let mut many = scene(12, fresh, 0, |_| {});
+    // The cache claim is among the own claims, and final with the headers.
+    assert_eq!((few.d.state.own.len() as u64, many.d.state.own.len() as u64), (2 + fresh + 1, 12 + fresh + 1));
+    let (few_claims, many_claims) = (few.claim_accounts(), many.claim_accounts());
+    let few_passes = few.passes_of(4, false, &few_claims);
+    let many_passes = many.passes_of(4, false, &many_claims);
+    eprintln!("(reads, of them claims) a pass, 2 final and {fresh} pending: {few_passes:?}");
+    eprintln!("(reads, of them claims) a pass, 12 final and {fresh} pending: {many_passes:?}");
+    let claims = |p: &[(usize, usize)]| p.iter().map(|r| r.1 as u64).collect::<Vec<_>>();
+    // The first pass reads each claim once (the cache claim, final, is
+    // forgotten at once); the second the final headers again, to be sure; then
+    // only the pending ones.
+    assert_eq!(claims(&few_passes), vec![2 + fresh + 1, 2 + fresh, fresh, fresh]);
+    assert_eq!(claims(&many_passes), vec![12 + fresh + 1, 12 + fresh, fresh, fresh]);
+    assert_eq!(many.d.state.own.len() as u64, fresh, "{:?}", many.d.state.own);
+    // The rest of a pass: the head, and the watch's index reads (the fork
+    // bound below the tip at most, the pending heights, one past, the cache
+    // claims): none for a claim of the account's own.
+    let depth = devnet::checkpoint().max_fork_depth;
+    for (total, claims) in few_passes.iter().chain(&many_passes).skip(2) {
+        assert!((total - claims) as u64 <= 1 + (depth + 1 + fresh + 1) + 1, "{total} {claims}");
+    }
+}
+
+#[test]
+fn while_a_push_sends_a_pass_reads_a_trickle_and_goes_round() {
+    let fresh = 12;
+    let mut s = scene(0, fresh, 0, |_| {});
+    let claims = s.claim_accounts();
+    let idle = s.passes_of(1, false, &claims)[0];
+    assert!(idle.1 as u64 >= fresh, "idle, a pass reads each claim in its window: {idle:?}");
+
+    let mut s = scene(0, fresh, 0, |_| {});
+    let mut seen = std::collections::BTreeSet::new();
+    let mut per_pass = Vec::new();
+    for _ in 0..4 {
+        s.clock.set(s.clock.get() + 1000);
+        let (_, errors) = s.m.tick_with(&mut s.d, true);
+        assert!(errors.is_empty(), "{errors:?}");
+        let reads: Vec<String> = s.counted.reads.borrow_mut().drain(..).collect();
+        per_pass.push(reads.len());
+        seen.extend(reads);
+    }
+    eprintln!("reads a pass while a push sends, {fresh} pending claims: {per_pass:?}; idle: {idle:?}");
+    // The head, 4 claims, 4 index reads at most, and the head again for the
+    // fork-bound check of the scan.
+    assert!(per_pass.iter().all(|n| *n <= 1 + 4 + 4 + 1), "{per_pass:?}");
+    assert!(per_pass.iter().all(|n| *n < idle.0), "{per_pass:?} against {idle:?}");
+    // Each pass takes the claims read longest ago: in 3 passes, all 12.
+    assert!(claims.iter().filter(|c| !seen.contains(*c)).count() <= 1, "the cache claim aside: all were read");
+}
+
+#[test]
+fn the_pass_does_not_relay_or_finalize_while_a_push_sends_and_goes_on_from_the_tip_after() {
+    // Auto relay on, a push running: the pass sends neither claims nor
+    // finalizing; the push's claims stay in the duties; once the push has
+    // ended, the pass claims what is missing from the tip.
+    let mut s = scene(0, 3, 4, |c| c.auto_relay = true);
+    s.clock.set(s.clock.get() + WINDOW + 1000);
+    let sent = |s: &Scene| s.lez.s.borrow().log.len();
+    let before = sent(&s);
+    let (_, errors) = s.m.tick_with(&mut s.d, true);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(sent(&s), before, "no claim and no finalizing while the push sends: {:?}", s.lez.s.borrow().log);
+    // The push ended: finalizes its claims (windows run), then claims the rest.
+    let (_, errors) = s.m.tick_with(&mut s.d, false);
+    assert!(errors.is_empty(), "{errors:?}");
+    let log = s.lez.s.borrow().log.clone();
+    assert!(log[before..].iter().any(|l| l == "FinalizeAll"), "{log:?}");
+    assert!(log[before..].iter().any(|l| l == "ClaimHeaders"), "{log:?}");
+    let node_top = s.node.count().unwrap() - 1;
+    let claimed: Vec<u64> = s.d.state.own.iter().filter_map(|c| c.block.map(|b| b.0)).collect();
+    assert_eq!(claimed.iter().max().copied(), Some(node_top), "{claimed:?} from the tip {}", s.tip);
+}
