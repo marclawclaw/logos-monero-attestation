@@ -67,6 +67,7 @@ pub mod duties;
 pub mod guard;
 pub mod jobs;
 pub mod program_check;
+pub mod relaying;
 pub mod view;
 
 #[cfg(feature = "logos_module")]
@@ -129,6 +130,12 @@ pub trait Lez {
     /// for a failed read alike (no wallet open, any wallet error): a reader
     /// that must tell them apart treats `Null` as unread.
     fn account(&self, id: &str) -> Result<Value>;
+    /// Whether LEZ's wallet is open (and holds an account): `Some(false)` is
+    /// what a read answering nothing means, when it was a closed wallet and
+    /// not a missing account. `None`: not known (the default).
+    fn wallet_open(&self) -> Result<Option<bool>> {
+        Ok(None)
+    }
     /// The time to date a message with, in milliseconds: the wall clock
     /// [`CLOCK_MARGIN_MS`] back, so the block that includes it is stamped
     /// after it.

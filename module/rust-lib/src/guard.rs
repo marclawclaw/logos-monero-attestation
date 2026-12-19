@@ -309,6 +309,10 @@ impl<L: Lez + Send + Sync + 'static> Lez for Guarded<L> {
         self.read("get_account_public", move |l| l.account(&id))
     }
 
+    fn wallet_open(&self) -> Result<Option<bool>> {
+        self.read("list_accounts", |l| l.wallet_open())
+    }
+
     fn now_ms(&self) -> Result<u64> {
         // The wall clock: nothing remote.
         self.inner.now_ms()

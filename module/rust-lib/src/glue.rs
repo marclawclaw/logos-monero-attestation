@@ -49,10 +49,11 @@ use std::{
 use serde_json::{json, Value};
 
 use crate::{
-    duties::{Duties, DutyEvent, DutyState},
+    duties::{Duties, DutyEvent, DutyState, TickOut, Wait, WaitWhy},
     guard::{Guarded, Policy, Remote},
-    jobs::{self, Planned, PushJobs, ReadGate},
+    jobs::{self, Planned, PushJobs, PushKind, PushPolicy, ReadGate},
     program_check::{self, ProgramCheck},
+    relaying::{self, AutoRelay, JobEnd, Refusal},
     view, Checkpoint, Config, Evidence, Lez, MoneroAttestation, Node, Result,
 };
 use monero_attestation_types::PowMode;
@@ -91,7 +92,9 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// of headers while it runs (the duties' pass does not relay or finalize
     /// then), and with it on, the duties take over from the attestation's tip
     /// once the push has ended, whether done, failed or cancelled. Switching
-    /// it off does not stop the push (`push_cancel` does).
+    /// it off does not stop a push by hand (`push_cancel` does), but it stops
+    /// a catch-up of `autoRelay`'s own (`push_status`'s `auto`) after the
+    /// transaction in flight.
     fn set_auto_relay(&self, enabled: bool) -> String;
     /// Whether the configured attestation is the program this module sends
     /// to: `{ program, ok, code (ok|not_a_program|wrong_image_id|mutable|
@@ -186,6 +189,9 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// `lastError`. `autoRelay` can be switched on while the push runs
     /// (`set_auto_relay`, `configure`): it takes over from the tip when the
     /// push has ended; the duties do not relay or finalize while it runs.
+    /// While `autoRelay`'s own catch-up runs (`push_status`'s `auto` true)
+    /// this answers `{ ok: false, error: "autoRelay is catching up on its
+    /// own: its push is running …", status }`: it is the push already.
     fn push_headers(&self, to_height: u64) -> String;
     /// The push job's progress, from memory (it never waits for LEZ or the
     /// node, and answers while the push sends): `{ job, state (idle|
@@ -209,10 +215,33 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// to LEZ or the node that got no answer, `{ attempt, of, error,
     /// nextInMs }`, else null (`retries`: the tries made again so far); a
     /// push whose tries are spent ends as `failed` with `lastError`.
+    ///
+    /// **`auto`** (added in v0.3.11): true when the push (running, or the last
+    /// one) is `autoRelay`'s own catch-up, started by the duties when the
+    /// attestation lacks more than a batch (then it sends batch after batch,
+    /// like a push by hand, `sent`, `total`, `recentRate` and `etaMs` as for
+    /// one, and finalizes the claims whose windows ran between its
+    /// transactions). **`autoRelay`** (added): what `autoRelay` is doing, from
+    /// memory: `{ enabled, state, why, reason, error, behind, failures,
+    /// nextInMs, held, at }`. `state`: `off`; `starting` (no pass yet);
+    /// `level` (nothing behind, or within a batch); `relaying` (claiming a
+    /// batch a pass, `behind` headers lacking); `catching_up` (the catch-up
+    /// runs, `behind` is its `remaining`); `waiting` with `why` one of
+    /// `no_account`, `no_attestation`, `wallet_closed`,
+    /// `attestation_unreadable`, `program_refused`, `not_staked`,
+    /// `stake_not_active`, `node_unreachable`, `manual_push` and `reason` its
+    /// words; `retrying` (a catch-up failed: `error`, `failures`, and
+    /// `nextInMs` until it tries again, 20 s doubling to 5 min). `why` is
+    /// also `stopping` in `off` while a catch-up ends its transaction, and
+    /// `catch_up_cancelled` in `relaying` after `push_cancel` stopped the
+    /// catch-up (`held`: one batch a pass until `autoRelay` is switched off
+    /// and on). `at`: wall-clock ms of what the state was found.
     fn push_status(&self) -> String;
     /// Stop the running push after the transaction in flight (the headers
     /// sent stay sent: a later `push_headers` goes on from them): `{
-    /// cancelled, status }`, `cancelled` false if none was running.
+    /// cancelled, status }`, `cancelled` false if none was running. On
+    /// `autoRelay`'s catch-up it stops it too, and `autoRelay` then claims one
+    /// batch a pass until it is switched off and on.
     fn push_cancel(&self) -> String;
     /// Stake the configured account on the configured `FraudProof`
     /// attestation: its stake moves from the account's native balance into
@@ -431,6 +460,15 @@ impl Lez for LezClient {
         }
         serde_json::from_str(&r).map_err(|e| e.to_string())
     }
+
+    fn wallet_open(&self) -> Result<Option<bool>> {
+        // `get_account_public` answers nothing for a closed wallet and for a
+        // missing account alike; a closed wallet lists no account (and `lez_core`
+        // logs "wallet FFI error 1"). An open wallet that signs holds one.
+        let accounts =
+            modules().lez_core.list_accounts_with_timeout(LEZ_READ_TIMEOUT).map_err(|e| format!("lez_core: {e}"))?;
+        Ok(Some(!accounts.is_empty()))
+    }
 }
 
 /// A module's answer: `{ ok, result }` or `{ ok: false, error }` (the Rust
@@ -481,6 +519,8 @@ struct MoneroAttestationModuleImpl {
     check: Arc<Mutex<Option<ProgramCheck>>>,
     /// The push job: one at a time.
     push: Arc<PushJobs>,
+    /// What `autoRelay` found and says (`push_status`'s `autoRelay`).
+    auto: Arc<AutoRelay>,
     /// The duties' worker is in a pass.
     in_pass: Arc<AtomicBool>,
     /// When the worker's last pass ended (wall clock, ms; 0: none yet).
@@ -579,35 +619,81 @@ impl Drop for InPass<'_> {
     }
 }
 
+/// What the worker and the calls share: each is an `Arc`, and none is held
+/// across a call to the node or to LEZ.
+#[derive(Clone)]
+struct Shared {
+    config: Arc<Mutex<Config>>,
+    duties: Arc<Mutex<Duties>>,
+    seen: Arc<Mutex<DutyState>>,
+    check: Arc<Mutex<Option<ProgramCheck>>>,
+    push: Arc<PushJobs>,
+    auto: Arc<AutoRelay>,
+    in_pass: Arc<AtomicBool>,
+}
+
+/// Why the program check refuses the attestation, if it does, for
+/// `autoRelay`'s state.
+fn refused(check: &Option<ProgramCheck>, config: &Config) -> Option<Refusal> {
+    refusal(check, config)
+        .map(|reason| Refusal { code: check.as_ref().map_or("unchecked", |c| c.code.as_str()).to_owned(), reason })
+}
+
+/// Run push job `job` as `autoRelay`'s catch-up, up to `to_height`, on a
+/// thread of its own: the same job as `push_headers`' ([`jobs::run_push_as`]),
+/// which stops when `autoRelay` is off and finalizes between its transactions.
+fn spawn_catch_up(sh: &Shared, config: &Config, job: u64, to_height: u64) {
+    let (push, duties, seen, check, auto, shared_config) = (
+        Arc::clone(&sh.push),
+        Arc::clone(&sh.duties),
+        Arc::clone(&sh.seen),
+        Arc::clone(&sh.check),
+        Arc::clone(&sh.auto),
+        Arc::clone(&sh.config),
+    );
+    let config = config.clone();
+    let started = std::thread::Builder::new().name("catch_up".into()).spawn(move || {
+        let chain = chain_with(&config, &ensure_check(&config, &check), true);
+        let wanted = || shared_config.lock().unwrap_or_else(|e| e.into_inner()).auto_relay;
+        relaying::run_catch_up(&push, job, &chain, &duties, &seen, to_height, &auto, &wanted, &PushPolicy::default());
+    });
+    if let Err(e) = started {
+        let error = format!("cannot start the catch-up: {e}");
+        sh.push.finish(job, Err(error.clone()));
+        sh.auto.job_ended(JobEnd::Failed { error, progressed: false });
+    }
+}
+
 /// One pass of the duties, if there is anything to do: relaying or
-/// watching on, or a dispute open.
-fn tick_once(
-    config: &Config,
-    duties: &Mutex<Duties>,
-    seen: &Mutex<DutyState>,
-    check: &Mutex<Option<ProgramCheck>>,
-    in_pass: &AtomicBool,
-    push: &PushJobs,
-) -> Result<(Vec<DutyEvent>, Vec<String>)> {
+/// watching on, or a dispute open ([`relaying::run_pass`]).
+fn tick_once(sh: &Shared, config: &Config) -> Result<TickOut> {
+    let nothing = || TickOut { events: Vec::new(), errors: Vec::new(), relayed: crate::duties::Relayed::Idle };
     if config.attestation.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        if config.auto_relay {
+            sh.auto.note_wait(Wait::new(WaitWhy::NoAttestation, "no attestation program is configured"));
+        }
+        return Ok(nothing());
     }
     // Held for the whole pass (a dispute's moves must not be made twice), but
     // every call in it is bounded, and no one waits for it for good.
-    let mut d = jobs::lock_for(duties, DUTIES_WAIT)?;
+    let mut d = jobs::lock_for(&sh.duties, DUTIES_WAIT)?;
     let open = d.state.disputes.iter().any(|e| e.outcome == crate::duties::Outcome::Open);
     let owns = !d.state.own.is_empty();
     if !(config.auto_relay || config.auto_watch || open || owns) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(nothing());
     }
-    let _pass = InPass::enter(in_pass);
-    let check = ensure_check(config, check);
+    let _pass = InPass::enter(&sh.in_pass);
+    let check = ensure_check(config, &sh.check);
     // While a push job sends, the pass does not relay or finalize and reads
-    // little ([`MoneroAttestation::tick_with`]): `autoRelay` takes over once
-    // the job has ended (done, failed or cancelled), from the attestation's
-    // tip. Asked as late as it can be, after the lock and the checks.
-    let out = chain_with(config, &check, true).tick_with(&mut d, push.running());
-    if let Ok(mut seen) = seen.lock() {
+    // little ([`MoneroAttestation::tick_as`]): `autoRelay` takes over once the
+    // job has ended (done, failed or cancelled), from the attestation's tip.
+    // When it is more than a batch behind, the pass starts such a job itself.
+    let chain = chain_with(config, &check, true);
+    let out =
+        relaying::run_pass(&chain, &mut d, &sh.auto, &sh.push, refused(&check, config).as_ref(), &mut |job, to| {
+            spawn_catch_up(sh, config, job, to);
+        });
+    if let Ok(mut seen) = sh.seen.lock() {
         *seen = d.state.clone();
     }
     Ok(out)
@@ -626,6 +712,19 @@ const BUSY: &str =
 const PLAN_WAIT: Duration = Duration::from_secs(3);
 
 impl MoneroAttestationModuleImpl {
+    /// What the worker and the calls share.
+    fn shared(&self) -> Shared {
+        Shared {
+            config: Arc::clone(&self.config),
+            duties: Arc::clone(&self.duties),
+            seen: Arc::clone(&self.seen),
+            check: Arc::clone(&self.check),
+            push: Arc::clone(&self.push),
+            auto: Arc::clone(&self.auto),
+            in_pass: Arc::clone(&self.in_pass),
+        }
+    }
+
     /// The stored config, copied: nothing is held while it is used.
     fn cfg(&self) -> Config {
         self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -688,7 +787,19 @@ impl MoneroAttestationModuleImpl {
             std::fs::write(path, serde_json::to_string_pretty(&config).expect("serializable"))
                 .map_err(|e| format!("cannot save the config: {e}"))?;
         }
+        // What `autoRelay` found, and its hold-off, are for the settings it
+        // found them under: switching it off or on, or pointing it elsewhere,
+        // starts afresh. (A catch-up running when it is switched off stops by
+        // itself: it asks the config before each transaction.)
+        let afresh = !config.auto_relay
+            || !stored.auto_relay
+            || (&config.account, &config.attestation, &config.network)
+                != (&stored.account, &stored.attestation, &stored.network);
         *stored = config;
+        drop(stored);
+        if afresh {
+            self.auto.reset();
+        }
         Ok(())
     }
 
@@ -726,6 +837,7 @@ impl MoneroAttestationModuleImpl {
     /// The push job's status, with whether the duties are in a pass.
     fn push_status_json(&self) -> Value {
         let mut v = self.push.status();
+        v["autoRelay"] = self.auto.status(self.cfg().auto_relay, &self.push);
         v["dutiesRunning"] = Value::Bool(self.in_pass.load(Ordering::SeqCst));
         v["dutiesLastPassAt"] = match self.last_pass.load(Ordering::SeqCst) {
             0 => Value::Null,
@@ -770,29 +882,26 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
             );
         }
         if !self.worker.swap(true, Ordering::SeqCst) {
-            let (shared, duties, seen, check, in_pass, last_pass, push) = (
-                Arc::clone(&self.config),
-                Arc::clone(&self.duties),
-                Arc::clone(&self.seen),
-                Arc::clone(&self.check),
-                Arc::clone(&self.in_pass),
-                Arc::clone(&self.last_pass),
-                Arc::clone(&self.push),
-            );
+            let (sh, last_pass) = (self.shared(), Arc::clone(&self.last_pass));
             let started = std::thread::Builder::new().name("duties".into()).spawn(move || {
+                // What the last pass said: a pass that finds the same thing
+                // again (not staked, the wallet closed) says it once.
+                let mut said: Vec<String> = Vec::new();
                 // Never stops, and never dies of a pass: a panic is logged
                 // and the next pass runs ([`jobs::run_worker`]).
                 jobs::run_worker(TICK, &AtomicBool::new(false), || {
-                    let config = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    match tick_once(&config, &duties, &seen, &check, &in_pass, &push) {
-                        Ok((events, errors)) => {
-                            emit(&events);
-                            for e in errors {
-                                eprintln!("monero_attestation_module: duties: {e}");
-                            }
+                    let config = sh.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let errors = match tick_once(&sh, &config) {
+                        Ok(out) => {
+                            emit(&out.events);
+                            out.errors
                         }
-                        Err(e) => eprintln!("monero_attestation_module: duties: {e}"),
+                        Err(e) => vec![e],
+                    };
+                    for e in errors.iter().filter(|e| !said.contains(e)) {
+                        eprintln!("monero_attestation_module: duties: {e}");
                     }
+                    said = errors;
                     last_pass.store(jobs::wall_ms(), Ordering::SeqCst);
                 });
             });
@@ -973,6 +1082,15 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     fn push_headers(&self, to_height: u64) -> String {
         let config = self.cfg();
         if config.auto_relay {
+            if self.push.kind() == PushKind::Auto {
+                // Not a second push: the automatic one is already catching up.
+                return json!({
+                    "ok": false,
+                    "error": "autoRelay is catching up on its own: its push is running (push_status); switch autoRelay off to stop it",
+                    "status": self.push_status_json(),
+                })
+                .to_string();
+            }
             return err("autoRelay is on: the module pushes headers on its own");
         }
         let job = match self.push.start() {
@@ -1100,9 +1218,16 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
 
     fn tick(&self) -> String {
         let run = || {
-            let (events, errors) = {
-                let chain = self.chain();
-                self.with_duties(|d| Ok(chain.tick_with(d, self.push.running())))?
+            let TickOut { events, errors, .. } = {
+                let (sh, config) = (self.shared(), self.cfg());
+                let check = ensure_check(&config, &self.check);
+                let chain = chain_of(&config, &check);
+                let refused = refused(&check, &config);
+                self.with_duties(|d| {
+                    Ok(relaying::run_pass(&chain, d, &self.auto, &self.push, refused.as_ref(), &mut |job, to| {
+                        spawn_catch_up(&sh, &config, job, to);
+                    }))
+                })?
             };
             emit(&events);
             let events: Vec<Value> = events
