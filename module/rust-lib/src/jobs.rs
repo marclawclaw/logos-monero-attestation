@@ -133,6 +133,8 @@ impl PushPhase {
 struct PushState {
     job: u64,
     phase: PushPhase,
+    /// Started by `autoRelay` (a catch-up), not by `push_headers`.
+    auto: bool,
     /// `push_cancel` was called: the job stops after its transaction.
     cancelling: bool,
     /// Headers to push, once the plan is known.
@@ -208,6 +210,17 @@ pub enum Planned {
     Pending,
 }
 
+/// Which push runs, if one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushKind {
+    /// None runs.
+    None,
+    /// One started by `push_headers`.
+    Manual,
+    /// `autoRelay`'s catch-up.
+    Auto,
+}
+
 /// The module's one push job at a time.
 #[derive(Default)]
 pub struct PushJobs {
@@ -227,6 +240,16 @@ impl PushJobs {
     /// Start a job: its id, or, if one runs, `Err` with the status of the
     /// running one.
     pub fn start(&self) -> std::result::Result<u64, Value> {
+        self.start_as(false)
+    }
+
+    /// [`PushJobs::start`] for `autoRelay`'s catch-up: the status says the
+    /// push is automatic (`auto`).
+    pub fn start_auto(&self) -> std::result::Result<u64, Value> {
+        self.start_as(true)
+    }
+
+    fn start_as(&self, auto: bool) -> std::result::Result<u64, Value> {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !s.phase.active() {
@@ -235,6 +258,7 @@ impl PushJobs {
                 *s = PushState {
                     job,
                     phase: PushPhase::Planning,
+                    auto,
                     started_at: wall_ms(),
                     started: Some(Instant::now()),
                     ..PushState::default()
@@ -248,6 +272,34 @@ impl PushJobs {
     /// Whether a push runs now.
     pub fn running(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).phase.active()
+    }
+
+    /// Which push runs now, if one does.
+    pub fn kind(&self) -> PushKind {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match (s.phase.active(), s.auto) {
+            (false, _) => PushKind::None,
+            (true, false) => PushKind::Manual,
+            (true, true) => PushKind::Auto,
+        }
+    }
+
+    /// How `job` ended, once it has: its phase's name (`done`, `failed`,
+    /// `cancelled`), and the transactions it sent. None while it runs, or if
+    /// a later job has replaced it.
+    pub fn ended(&self, job: u64) -> Option<(&'static str, u64)> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.job == job && !s.phase.active()).then(|| (s.phase.name(), s.transactions))
+    }
+
+    /// Headers the running push has left to send (none if none runs, or its
+    /// plan is not read).
+    pub fn remaining(&self) -> Option<u64> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.phase.active() {
+            return None;
+        }
+        s.total.map(|t| t.saturating_sub(s.upto.saturating_sub(s.from)))
     }
 
     /// Ask the running job to stop after the transaction in flight. Whether
@@ -407,8 +459,9 @@ impl PushJobs {
     /// that slows shows the time left it has now, not one that creeps up
     /// from an old average): null while there is no recent rate or it is 0,
     /// and when not running; `heightsDone`: `{ from, to }`, the heights
-    /// pushed so far, `[from, to)`. The last job's, once it ended, until the
-    /// next.
+    /// pushed so far, `[from, to)`; `auto`: the push was started by
+    /// `autoRelay` (a catch-up), not by `push_headers`. The last job's, once it
+    /// ended, until the next.
     pub fn status(&self) -> Value {
         self.status_at(Instant::now())
     }
@@ -431,6 +484,7 @@ impl PushJobs {
         json!({
             "job": s.job,
             "state": s.phase.name(),
+            "auto": s.auto,
             "running": running,
             "cancelling": running && s.cancelling,
             "total": s.total,
@@ -510,6 +564,15 @@ impl ReadGate {
     }
 }
 
+/// What makes a push job `autoRelay`'s catch-up: it stops when `autoRelay` is
+/// switched off, and it finalizes between its transactions.
+pub struct CatchUpPolicy<'a> {
+    /// Whether `autoRelay` is still on: asked before each transaction.
+    pub wanted: &'a dyn Fn() -> bool,
+    /// At most how often the job finalizes the claims whose windows ran.
+    pub finalize_every: Duration,
+}
+
 /// Merges what a push job added to its copy of the duties into the shared
 /// duties, and reports its progress.
 struct Observer<'a> {
@@ -522,16 +585,22 @@ struct Observer<'a> {
     caches: BTreeSet<monero_attestation_types::ClaimId>,
     /// How long a merge waits for the shared duties.
     lock_wait: Duration,
+    /// `autoRelay`'s catch-up: when to stop and finalize.
+    catch_up: Option<&'a CatchUpPolicy<'a>>,
+    last_finalize: Instant,
 }
 
 impl Observer<'_> {
-    /// Merge what `local` added since the last merge. If the shared duties
-    /// are not free within `wait` nothing is merged (it is, at the next).
+    /// Merge what `local` added since the last merge, and forget what it
+    /// finalized. If the shared duties are not free within `wait` nothing is
+    /// merged (it is, at the next).
     fn merge(&mut self, local: &Duties, wait: Duration) {
+        let now_own: BTreeSet<_> = local.state.own.iter().map(|c| c.id).collect();
         let added_own: Vec<_> = local.state.own.iter().filter(|c| !self.own.contains(&c.id)).cloned().collect();
+        let removed: BTreeSet<_> = self.own.difference(&now_own).copied().collect();
         let added_caches: Vec<_> =
             local.state.caches.iter().filter(|(_, _, id)| !self.caches.contains(id)).cloned().collect();
-        if added_own.is_empty() && added_caches.is_empty() {
+        if added_own.is_empty() && added_caches.is_empty() && removed.is_empty() {
             return;
         }
         // The lock is held to add a few entries and save, not while the job
@@ -545,12 +614,14 @@ impl Observer<'_> {
             }
         };
         self.own.extend(added_own.iter().map(|c| c.id));
+        self.own.retain(|id| !removed.contains(id));
         self.caches.extend(added_caches.iter().map(|c| c.2));
         for c in added_own {
-            if !d.state.own.iter().any(|o| o.id == c.id) {
+            if !removed.contains(&c.id) && !d.state.own.iter().any(|o| o.id == c.id) {
                 d.state.own.push(c);
             }
         }
+        d.forget(&removed);
         for c in added_caches {
             if !d.state.caches.iter().any(|k| k.2 == c.2) {
                 d.state.caches.push(c);
@@ -575,11 +646,29 @@ impl PushObserver for Observer<'_> {
     }
 
     fn stop(&mut self) -> bool {
-        self.jobs.cancelled(self.job)
+        if self.jobs.cancelled(self.job) {
+            return true;
+        }
+        // `autoRelay` switched off: the catch-up stops after the transaction
+        // in flight, as a cancelled push does.
+        if self.catch_up.is_some_and(|c| !(c.wanted)()) {
+            self.jobs.cancel();
+            return true;
+        }
+        false
     }
 
     fn synced(&mut self, local: &Duties) {
         self.merge(local, self.lock_wait);
+    }
+
+    fn finalizing(&mut self) -> bool {
+        let Some(c) = self.catch_up else { return false };
+        if self.last_finalize.elapsed() < c.finalize_every {
+            return false;
+        }
+        self.last_finalize = Instant::now();
+        true
     }
 }
 
@@ -615,6 +704,23 @@ pub fn run_push_with<N: Node, L: Lez>(
     to_height: u64,
     policy: &PushPolicy,
 ) {
+    let _ = run_push_as(jobs, job, chain, shared, seen, to_height, policy, None);
+}
+
+/// [`run_push_with`], for a job that `catch_up` makes `autoRelay`'s: it stops
+/// when `autoRelay` is off and finalizes between its transactions. The job's
+/// result, as `jobs` has it.
+#[allow(clippy::too_many_arguments)]
+pub fn run_push_as<N: Node, L: Lez>(
+    jobs: &PushJobs,
+    job: u64,
+    chain: &MoneroAttestation<N, L>,
+    shared: &Mutex<Duties>,
+    seen: &Mutex<DutyState>,
+    to_height: u64,
+    policy: &PushPolicy,
+    catch_up: Option<&CatchUpPolicy<'_>>,
+) -> Result<(u64, u64)> {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut local = match lock_for(shared, policy.lock_wait) {
             Ok(d) => Duties::view(d.state.clone()),
@@ -628,6 +734,8 @@ pub fn run_push_with<N: Node, L: Lez>(
             own: local.state.own.iter().map(|c| c.id).collect(),
             caches: local.state.caches.iter().map(|c| c.2).collect(),
             lock_wait: policy.lock_wait,
+            catch_up,
+            last_finalize: Instant::now(),
         };
         let (mut first, mut last): (Option<u64>, u64) = (None, 0);
         let mut failed_in_a_row = 0u32;
@@ -669,20 +777,26 @@ pub fn run_push_with<N: Node, L: Lez>(
         outcome
     }))
     .unwrap_or_else(|_| Err("the push panicked".into()));
-    jobs.finish(job, result);
+    jobs.finish(job, result.clone());
+    result
 }
 
 /// A duties pass that takes longer than this is said to have.
 pub const PASS_WATCHDOG: Duration = Duration::from_secs(120);
 
-/// The duties' loop: `pass` after every `every`, until `stop`. A pass that
-/// panics is logged and the loop goes on (a thread that died with it would
-/// leave the duties undone, silently); a pass that takes long is logged too.
+/// The duties' loop: a `pass` every `every` from the start of the one before,
+/// until `stop`, and never with less than a quarter of `every` of rest after
+/// one. (Until v0.3.11 the loop slept `every` after each pass ended, so a pass
+/// of 35 s made a cycle of 55 s: the pass that claims a batch waits for its
+/// transaction's block.) A pass that panics is logged and the loop goes on (a
+/// thread that died with it would leave the duties undone, silently); a pass
+/// that takes long is logged too.
 pub fn run_worker(every: Duration, stop: &AtomicBool, mut pass: impl FnMut()) {
+    let rest = every / 4;
+    let mut next = Instant::now() + every;
     while !stop.load(Ordering::SeqCst) {
-        let until = Instant::now() + every;
-        while Instant::now() < until && !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())));
+        while Instant::now() < next && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50).min(next.saturating_duration_since(Instant::now())));
         }
         if stop.load(Ordering::SeqCst) {
             return;
@@ -695,5 +809,6 @@ pub fn run_worker(every: Duration, stop: &AtomicBool, mut pass: impl FnMut()) {
         if took > PASS_WATCHDOG {
             eprintln!("monero_attestation_module: watchdog: a duties pass took {} s", took.as_secs());
         }
+        next = (began + every).max(Instant::now() + rest);
     }
 }

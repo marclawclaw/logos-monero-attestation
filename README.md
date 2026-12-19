@@ -25,6 +25,24 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.11 (2026-12-19): `autoRelay` catches up at the pace of a push. On a fresh
+devnet it claimed one batch of 8 headers a pass and a pass took 50 to 60 s (a
+pass, then 20 s of rest, and the pass's own reads queued in `lez_core` behind
+its transaction): 317 headers behind took about 40 minutes, while Monero adds
+one a minute, and the app said nothing. When `autoRelay` is on and the
+attestation lacks more than a batch, the duties now start the push job
+themselves and send batch after batch until it is level (`push_status`'s
+`auto` is true, with `sent`, `total`, `recentRate`, `etaMs` as for a push by
+hand); switching `autoRelay` off stops it after the transaction in flight, a
+failure waits 20 s doubling to 5 min and never spins, and the finalizing and
+the defence of the stake go on meanwhile. `push_status` has `autoRelay`: the
+state (`off`, `starting`, `level`, `relaying`, `catching_up`, `waiting`,
+`retrying`) and, when it waits, why (not staked, wallet closed, attestation
+not readable, node unreachable, program refused, ...), from memory. The loop
+runs a pass every 20 s, not 20 s after a pass ended; a batch's RandomX
+hashes run on all the cores and a batch reads each cache claim once. Module
+only: the guest and the crates are v0.3.5's and v0.3.4's: no redeploy. See
+[the module's README](module/README.md).
 v0.3.10 (2026-12-16): the duties' pass no longer slows a push, and the
 push's time left follows its pace now. A pass read every claim of the account
 at every pass, so that it grew with the headers pushed and its reads, queued
@@ -533,7 +551,7 @@ strings:
 | `attestation(program)` | An attestation's root: tip and fork bound, published config, stall history, and its config hash; for the configured one, `programCheck`. |
 | `place(program, txid)` | Where an attestation places a transaction, as a program reading it would see it. |
 | `push_headers(to_height)` | Start pushing the headers the attestation lacks up to `to_height` (capped at the node's tip): `ClaimHeaders` in the config's batches on a `FraudProof` attestation (staked first; the duties finalize them), `Submit` on an `Unchecked` one. **A job**: it runs on its own thread and the call answers at once with `{ job, total, status }`. Refused while `autoRelay` is on; while a push runs, `{ ok: false, error: "a push is running", status }`. |
-| `push_status()` | The push job's progress, from memory: `{ job, state (idle, planning, running, done, failed, cancelled), running, cancelling, total, sent, remaining, transactions, failed, lastError, startedAt, finishedAt, elapsedMs, rate, recentRate, etaMs, heightsDone: { from, to }, dutiesRunning }`. `rate` is headers a second since the start; `recentRate` over the last 60 s (null until 3 transactions and 10 s); `etaMs` the time left at the recent rate (null until there is one, and when no push runs). Answers while the push sends. |
+| `push_status()` | The push job's progress, from memory: `{ job, state (idle, planning, running, done, failed, cancelled), running, cancelling, total, sent, remaining, transactions, failed, lastError, startedAt, finishedAt, elapsedMs, rate, recentRate, etaMs, heightsDone: { from, to }, dutiesRunning, auto, autoRelay }`. `auto`: the push is `autoRelay`'s own catch-up. `autoRelay`: `{ enabled, state (off, starting, level, relaying, catching_up, waiting, retrying), why (when waiting: no_account, no_attestation, wallet_closed, attestation_unreadable, program_refused, not_staked, stake_not_active, node_unreachable, manual_push), reason, error, behind, failures, nextInMs, held, at }`. `rate` is headers a second since the start; `recentRate` over the last 60 s (null until 3 transactions and 10 s); `etaMs` the time left at the recent rate (null until there is one, and when no push runs). Answers while the push sends. |
 | `push_cancel()` | Stop the running push after the transaction in flight: `{ cancelled, status }`. What was sent stays sent. |
 | `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each; `relay` answers when the last is in its block (for more than a few, use `push_headers`). Refused while a push runs. |
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
@@ -735,6 +753,23 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.10 to v0.3.11
+
+* **No redeploy:** the guest is v0.3.5's, and the crates are unchanged.
+* **Dependencies:** a Basecamp app pins the module at v0.3.11.
+* **`push_status` gains fields, none changes:** `auto` (the push is
+  `autoRelay`'s own) and `autoRelay` (`{ enabled, state, why, reason, error,
+  behind, failures, nextInMs, held, at }`: [the module's
+  README](module/README.md#contract)). A view that shows "your node pushes the
+  headers itself" should show `autoRelay.state` and `why` instead, and the
+  push's progress when `auto` is true.
+* **`push_headers` while the catch-up runs** answers `{ ok: false, error:
+  "autoRelay is catching up on its own: its push is running …", status }`;
+  `push_cancel` stops the catch-up too, and `autoRelay` then claims one batch
+  a pass until it is switched off and on.
+* **The duties' loop** runs a pass every 20 s from the start of the last,
+  not 20 s after it ended.
 
 ## Moving from v0.3.9 to v0.3.10
 

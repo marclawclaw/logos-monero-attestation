@@ -40,6 +40,7 @@
 //! desktop, each cache 256 MiB (514 MiB with its Merkle tree while built).
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
@@ -64,7 +65,7 @@ use monero_randomx::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{AccountId, Hash, Lez, MoneroAttestation, Node, Result};
+use crate::{guard::is_unreachable, AccountId, Hash, Lez, MoneroAttestation, Node, Result};
 
 /// LEZ's native token program: its actor on an account holds the account's
 /// native balance.
@@ -426,6 +427,14 @@ pub trait PushObserver {
     }
     /// A step ended, sent or not: the duties as the push left them.
     fn synced(&mut self, _duties: &Duties) {}
+    /// Whether the push finalizes the claims whose windows have run, now,
+    /// between two transactions: autoRelay's catch-up does, being the one
+    /// sender of the account's claims while it runs (a finalizing sent by
+    /// another thread would change the stake record the next claim is built
+    /// on, and refuse it).
+    fn finalizing(&mut self) -> bool {
+        false
+    }
 }
 
 /// A push nobody watches.
@@ -434,6 +443,193 @@ struct NoObserver;
 impl PushObserver for NoObserver {
     fn planned(&mut self, _: u64, _: u64) {}
     fn sent(&mut self, _: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// What the pass relays, and why it does not.
+
+/// Why `autoRelay` cannot relay now, as `push_status` says it
+/// (`autoRelay.why`, [`WaitWhy::code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitWhy {
+    /// No LEZ account is configured: nothing signs.
+    NoAccount,
+    /// No attestation is configured.
+    NoAttestation,
+    /// LEZ's wallet is closed (or holds no account): nothing can be read from
+    /// or sent to LEZ.
+    WalletClosed,
+    /// The attestation cannot be read: not initialized yet, or LEZ does not
+    /// answer.
+    AttestationUnreadable,
+    /// The attestation's program check refuses it (a build this module does
+    /// not ship with, a mutable program): nothing is sent to it.
+    ProgramRefused,
+    /// The account has no stake on the attestation (`stake`).
+    NotStaked,
+    /// It has one that takes no new claims (leaving, or slashed).
+    StakeNotActive,
+    /// The Monero node cannot be read.
+    NodeUnreachable,
+    /// A push started by hand runs: autoRelay goes on from the tip when it
+    /// has ended.
+    ManualPush,
+}
+
+impl WaitWhy {
+    /// The machine-readable name.
+    pub fn code(self) -> &'static str {
+        match self {
+            WaitWhy::NoAccount => "no_account",
+            WaitWhy::NoAttestation => "no_attestation",
+            WaitWhy::WalletClosed => "wallet_closed",
+            WaitWhy::AttestationUnreadable => "attestation_unreadable",
+            WaitWhy::ProgramRefused => "program_refused",
+            WaitWhy::NotStaked => "not_staked",
+            WaitWhy::StakeNotActive => "stake_not_active",
+            WaitWhy::NodeUnreachable => "node_unreachable",
+            WaitWhy::ManualPush => "manual_push",
+        }
+    }
+}
+
+/// A reason `autoRelay` waits, with the words for a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    pub why: WaitWhy,
+    pub reason: String,
+}
+
+impl Wait {
+    pub fn new(why: WaitWhy, reason: impl Into<String>) -> Self {
+        Wait { why, reason: reason.into() }
+    }
+}
+
+/// What a pass found of the relaying it is asked to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Relayed {
+    /// Nothing was asked of the pass: `autoRelay` is off, a push sends, or it
+    /// holds off after a failure.
+    Idle,
+    /// The attestation has every header the node has.
+    Level,
+    /// A batch was claimed (or, on an `Unchecked` attestation, submitted):
+    /// the heights `[from, to)`, with `behind` headers missing before it.
+    Batch { from: u64, to: u64, behind: u64 },
+    /// More than a batch is missing and the pass was asked to leave it to a
+    /// push job: nothing was claimed. The job pushes up to `to_height`.
+    CatchUp { behind: u64, to_height: u64 },
+    /// It cannot relay now, for a reason that is no failure.
+    Waiting(Wait),
+    /// It tried and failed: the error.
+    Failed(String),
+}
+
+/// How a pass of the duties stands to the other senders of the account's
+/// transactions ([`MoneroAttestation::tick_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassMode {
+    /// No push runs: with `autoRelay`, the pass finalizes and claims one
+    /// batch.
+    Alone,
+    /// [`PassMode::Alone`], but when more than a batch is missing it claims
+    /// nothing and says so ([`Relayed::CatchUp`]): the caller starts a push
+    /// job, which goes at the pace of a push.
+    Catching,
+    /// `autoRelay` holds off after a failure: the pass finalizes, but claims
+    /// nothing.
+    Held,
+    /// A push started by hand sends: no relaying and no finalizing from the
+    /// pass, and a trickle of reads.
+    Push,
+    /// `autoRelay`'s own push job sends (and finalizes, between its
+    /// transactions): the pass relays and finalizes nothing, and reads a
+    /// trickle. Disputes are answered as ever.
+    CatchUp,
+}
+
+/// What a pass did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TickOut {
+    pub events: Vec<DutyEvent>,
+    /// Errors of the duties, as text.
+    pub errors: Vec<String>,
+    /// What it found of relaying.
+    pub relayed: Relayed,
+}
+
+impl TickOut {
+    /// A duty's events, or its error as `what: error`.
+    fn collect(&mut self, r: Result<Vec<DutyEvent>>, what: &str) {
+        match r {
+            Ok(e) => self.events.extend(e),
+            Err(e) => self.errors.push(format!("{what}: {e}")),
+        }
+    }
+}
+
+/// What a batch is built on: where the account's claims go on, and what the
+/// node has beyond.
+#[derive(Clone, Debug)]
+pub struct RelayPlan {
+    /// The height, hash and claim the next header is the child of.
+    parent: (u64, Hash, Option<ClaimId>),
+    /// The node's block count.
+    count: u64,
+    /// Headers per claim.
+    batch: u64,
+}
+
+impl RelayPlan {
+    /// The next height to claim.
+    pub fn from(&self) -> u64 {
+        self.parent.0 + 1
+    }
+
+    /// Headers the node has that the account's claims lack.
+    pub fn behind(&self) -> u64 {
+        self.count.saturating_sub(self.from())
+    }
+
+    /// Headers per claim.
+    pub fn batch(&self) -> u64 {
+        self.batch
+    }
+}
+
+/// Why a plan was not made.
+enum Stop {
+    Wait(Wait),
+    Error(String),
+}
+
+impl Stop {
+    fn text(self) -> String {
+        match self {
+            Stop::Wait(w) => w.reason,
+            Stop::Error(e) => e,
+        }
+    }
+}
+
+/// An error of reading the attestation's root, as the reason to wait it is.
+fn read_wait(e: String) -> Wait {
+    match read_stop(e.clone()) {
+        Stop::Wait(w) => w,
+        Stop::Error(_) => Wait::new(WaitWhy::AttestationUnreadable, e),
+    }
+}
+
+/// An error of reading LEZ or the node, as a reason to wait if it is one.
+fn read_stop(e: String) -> Stop {
+    if e.contains("monero_node_module") {
+        Stop::Wait(Wait::new(WaitWhy::NodeUnreachable, e))
+    } else if e.contains("is not initialized") || is_unreachable(&e) {
+        Stop::Wait(Wait::new(WaitWhy::AttestationUnreadable, e))
+    } else {
+        Stop::Error(e)
+    }
 }
 
 /// The duties' memory: what is saved, and the runs kept for disputes.
@@ -475,6 +671,14 @@ impl Duties {
             std::fs::write(p, s).map_err(|e| format!("cannot save the duties: {e}"))?;
         }
         Ok(())
+    }
+
+    /// Forget the own claims `ids`: finalized (or final) elsewhere.
+    pub fn forget(&mut self, ids: &BTreeSet<ClaimId>) {
+        self.state.own.retain(|c| !ids.contains(&c.id));
+        for id in ids {
+            self.seen.remove(id);
+        }
     }
 
     fn entry(&mut self, id: &DisputeId) -> Option<&mut DisputeEntry> {
@@ -603,6 +807,28 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     ) -> Result<(T, Vec<Claim>)> {
         let (out, _, claims) =
             dry_run(head, |key| self.record_of(program, key), f).map_err(|e| format!("dry run: {e:?}"))?;
+        Ok((out, claims))
+    }
+
+    /// [`Self::dry`] fetching through `memo`: a record read by one dry run is
+    /// not read again by the next, as long as nothing is sent between them
+    /// (`lez_core` answers one call at a time, and each read waits its turn).
+    fn dry_memo<T>(
+        &self,
+        program: &AccountId,
+        head: &AttestationHead,
+        memo: &RefCell<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        f: impl FnMut(&mut monero_attestation_types::Attestation) -> T,
+    ) -> Result<(T, Vec<Claim>)> {
+        let fetch = |key: &[u8]| {
+            if let Some(v) = memo.borrow().get(key) {
+                return Ok(v.clone());
+            }
+            let v = self.record_of(program, key)?;
+            memo.borrow_mut().insert(key.to_vec(), v.clone());
+            Ok::<_, String>(v)
+        };
+        let (out, _, claims) = dry_run(head, fetch, f).map_err(|e| format!("dry run: {e:?}"))?;
         Ok((out, claims))
     }
 
@@ -769,27 +995,60 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
 
     /// [`Self::relay_claims`], claiming no height at or above `end`.
     fn relay_claims_until(&self, duties: &mut Duties, end: u64) -> Result<(u64, u64)> {
-        let program = self.config.attestation()?;
-        let me = self.config.account_id()?;
-        let (head, _) = self.fraud_head(&program)?;
-        match self.own_stake(&program)? {
+        let plan = self.relay_plan(duties).map_err(Stop::text)?;
+        self.relay_claims_with(duties, &plan, end)
+    }
+
+    /// Where the claims go on and how far the node is ahead: what a batch is
+    /// built on, read once (a pass uses it to choose between a batch and a
+    /// catch-up, and then to claim). `Err` says why it cannot relay: the
+    /// account is not staked, the attestation or the node cannot be read.
+    fn relay_plan(&self, duties: &Duties) -> std::result::Result<RelayPlan, Stop> {
+        let program = self.config.attestation().map_err(|e| Stop::Wait(Wait::new(WaitWhy::NoAttestation, e)))?;
+        self.config.account_id().map_err(|e| Stop::Wait(Wait::new(WaitWhy::NoAccount, e)))?;
+        let (head, _) = self.fraud_head(&program).map_err(read_stop)?;
+        match self.own_stake(&program).map_err(read_stop)? {
             Some(Stake { status: StakeStatus::Active, .. }) => {}
-            _ => return Err("the configured account is not staked on the attestation (call stake)".into()),
+            Some(Stake { status, .. }) => {
+                return Err(Stop::Wait(Wait::new(
+                    WaitWhy::StakeNotActive,
+                    format!("the configured account's stake takes no new claims ({status:?})"),
+                )));
+            }
+            None => {
+                return Err(Stop::Wait(Wait::new(
+                    WaitWhy::NotStaked,
+                    "the configured account is not staked on the attestation (call stake)",
+                )));
+            }
         }
-        let (parent_height, parent_hash, mut parent_claim) = self.claim_parent(duties, &program, &head)?;
-        let count = self.node.count()?;
+        let parent = self.claim_parent(duties, &program, &head).map_err(read_stop)?;
+        let count = self.node.count().map_err(read_stop)?;
         let batch = match self.config.batch {
             0 => DEFAULT_BATCH,
             b => b.min(MAX_BATCH),
         };
+        Ok(RelayPlan { parent, count, batch })
+    }
+
+    /// Claim the next batch of a plan ([`Self::relay_plan`]), no height at or
+    /// above `end`. The heights claimed, `[from, to)`.
+    fn relay_claims_with(&self, duties: &mut Duties, plan: &RelayPlan, end: u64) -> Result<(u64, u64)> {
+        let program = self.config.attestation()?;
+        let me = self.config.account_id()?;
+        let (parent_height, parent_hash, mut parent_claim) = plan.parent;
         let from = parent_height + 1;
-        let to = count.min(end).min(from.saturating_add(batch)).max(from);
+        let to = plan.count.min(end).min(from.saturating_add(plan.batch)).max(from);
         if from == to {
             return Ok((from, to));
         }
-        let mut headers = Vec::new();
-        let mut blocks = Vec::new();
+        // What the node has, from the parent on: each header's block, linked
+        // to the one before, with the cache claim of its seed.
+        let mut pending = Vec::new();
         let mut prev = parent_hash;
+        // The cache claim of the seed the last header had: the headers of a
+        // batch share one but at an epoch's edge, and a claim read once stands.
+        let mut caches: Option<(Hash, ClaimId)> = None;
         for height in from..to {
             let block = self.node.block(height)?;
             let tx_root = block.tx_root()?;
@@ -800,15 +1059,38 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
                 break;
             }
             let key = self.node.hash_at(seed_height(height))?;
-            let cache = self.cache_claim(duties, &program, &key)?;
-            let s = seed(&key)?;
-            let (r, steps) = true_hash(&s, &hashed.pow_blob);
+            let cache = match caches {
+                Some((k, id)) if k == key => id,
+                _ => {
+                    let id = self.cache_claim(duties, &program, &key)?;
+                    caches = Some((key, id));
+                    id
+                }
+            };
+            prev = hashed.hash;
+            pending.push((height, block.header, tx_root, tx_count, hashed, cache, seed(&key)?));
+        }
+        // Each header's RandomX hash, about a second of CPU apiece: a batch
+        // is hashed on all the cores, not one header after another (the
+        // transaction that follows waits for it, and so does the next).
+        let hashes: Vec<(Hash, u64)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = pending
+                .iter()
+                .map(|p| {
+                    let (seed, hashed) = (&p.6, &p.4);
+                    scope.spawn(move || true_hash(seed, &hashed.pow_blob))
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().expect("a RandomX run does not panic")).collect()
+        });
+        let mut headers = Vec::new();
+        let mut blocks = Vec::new();
+        for ((height, header, tx_root, tx_count, hashed, cache, _), (r, steps)) in pending.into_iter().zip(hashes) {
             let work = HeaderWork { r, steps, cache, parent: parent_claim };
             let id = claim_id(&me, &Work::Header { block: hashed.hash, parent: parent_claim, cache, r }, steps);
-            headers.push(ClaimedHeader { header: block.header, tx_root, tx_count, work });
+            headers.push(ClaimedHeader { header, tx_root, tx_count, work });
             blocks.push((id, height, hashed.hash));
             parent_claim = Some(id);
-            prev = hashed.hash;
         }
         if headers.is_empty() {
             return Ok((from, from));
@@ -892,6 +1174,15 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             }
             to = t;
             obs.sent(to);
+            // A catch-up finalizes between its transactions, as the one
+            // sender of the account's transactions: a failure here is the
+            // next step's to meet (it reads the same records).
+            if obs.finalizing() {
+                if let Err(e) = self.finalize_claims(duties) {
+                    eprintln!("monero_attestation_module: push: finalize: {e}");
+                }
+                obs.synced(duties);
+            }
         }
         Ok((from, to))
     }
@@ -917,13 +1208,15 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         mine.sort_by_key(|c| c.block.map_or(0, |b| b.0 + 1));
         mine.truncate(FINALIZE_BATCH);
         let candidates: Vec<ClaimId> = mine.iter().map(|c| c.id).collect();
-        let (ready, _) = self.dry(&program, &head, |a| {
+        // The two dry runs read the same records: the second reads none.
+        let memo = RefCell::new(BTreeMap::new());
+        let (ready, _) = self.dry_memo(&program, &head, &memo, |a| {
             candidates.iter().filter(|id| a.finalize(id, now).is_ok()).copied().collect::<Vec<_>>()
         })?;
         if ready.is_empty() {
             return Ok(0);
         }
-        let (out, claims) = self.dry(&program, &head, |a| a.finalize_all(&ready, now))?;
+        let (out, claims) = self.dry_memo(&program, &head, &memo, |a| a.finalize_all(&ready, now))?;
         let done = out.map_err(|e| format!("finalizing refused: {e:?}"))?;
         let m = AttestationMessage::FinalizeAll { now, ids: ready.clone(), claims };
         self.send_fraud(&program, &m, false, false, None)?;
@@ -1661,48 +1954,132 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// move is still sent when it is due (`auto_defend`), a stake being at
     /// risk; it takes its turn at the one send lane.
     pub fn tick_with(&self, duties: &mut Duties, pushing: bool) -> (Vec<DutyEvent>, Vec<String>) {
-        let mut events = Vec::new();
-        let mut errors = Vec::new();
+        let out = self.tick_as(duties, if pushing { PassMode::Push } else { PassMode::Alone });
+        (out.events, out.errors)
+    }
+
+    /// [`MoneroAttestation::tick_with`], for a pass in `mode`, saying what it
+    /// found of relaying ([`Relayed`]).
+    ///
+    /// With `auto_relay` and nobody else sending ([`PassMode::Alone`],
+    /// [`PassMode::Catching`]) the pass finalizes, then reads where the claims
+    /// go on and claims a batch of the node's next headers: `Catching` claims
+    /// nothing when more than a batch is missing, and says so
+    /// ([`Relayed::CatchUp`]) for the caller to start a push job, which
+    /// claims at the pace of a push, not of a pass. Why it cannot relay (not
+    /// staked, the attestation not readable, …) is [`Relayed::Waiting`], not
+    /// an error of the pass.
+    pub fn tick_as(&self, duties: &mut Duties, mode: PassMode) -> TickOut {
+        let mut out = TickOut { events: Vec::new(), errors: Vec::new(), relayed: Relayed::Idle };
+        let auto = self.config.auto_relay;
         let program = match self.config.attestation() {
             Ok(p) => p,
-            Err(e) => return (events, vec![e]),
-        };
-        let params = match self.head(&program) {
-            Ok(h) => match h.config.pow {
-                PowMode::FraudProof(p) => Some(p),
-                PowMode::Unchecked => None,
-            },
-            Err(e) => return (events, vec![e]),
-        };
-        let relaying = self.config.auto_relay && !pushing;
-        let Some(params) = params else {
-            if relaying {
-                if let Err(e) = self.relay(crate::duties::DEFAULT_BATCH) {
-                    errors.push(format!("relay: {e}"));
+            Err(e) => {
+                if auto {
+                    out.relayed = Relayed::Waiting(Wait::new(WaitWhy::NoAttestation, e.clone()));
                 }
+                out.errors.push(e);
+                return out;
             }
-            return (events, errors);
         };
-        let reads = if pushing { PassReads::PUSHING } else { PassReads::IDLE };
-        let mut push = |r: Result<Vec<DutyEvent>>, what: &str| match r {
-            Ok(e) => events.extend(e),
-            Err(e) => errors.push(format!("{what}: {e}")),
+        let (params, tip) = match self.head(&program) {
+            Ok(h) => (
+                match h.config.pow {
+                    PowMode::FraudProof(p) => Some(p),
+                    PowMode::Unchecked => None,
+                },
+                h.chain.tip.height,
+            ),
+            Err(e) => {
+                if auto && matches!(mode, PassMode::Alone | PassMode::Catching | PassMode::Held) {
+                    out.relayed = Relayed::Waiting(read_wait(e.clone()));
+                }
+                out.errors.push(e);
+                return out;
+            }
         };
+        // Who sends headers: the pass itself, or a push job (by hand, or the
+        // catch-up's own).
+        let alone = matches!(mode, PassMode::Alone | PassMode::Catching | PassMode::Held);
+        let finalizing = auto && alone;
+        let claiming = auto && matches!(mode, PassMode::Alone | PassMode::Catching);
+        let Some(params) = params else {
+            if claiming {
+                out.relayed = self.relay_unchecked(tip, mode, &mut out.errors);
+            }
+            return out;
+        };
+        let mut reads = if alone { PassReads::IDLE } else { PassReads::PUSHING };
         if !self.config.account.is_empty() {
             if self.config.auto_defend {
-                push(self.defend_pass(duties, true, params.challenge_window, reads.claims), "defend");
-                push(self.play(duties), "play");
+                out.collect(self.defend_pass(duties, true, params.challenge_window, reads.claims), "defend");
+                out.collect(self.play(duties), "play");
             } else {
-                push(self.refresh_pass(duties, params.challenge_window, reads.claims), "disputes");
+                out.collect(self.refresh_pass(duties, params.challenge_window, reads.claims), "disputes");
             }
         }
-        if relaying {
-            push(self.finalize_claims(duties).map(|_| Vec::new()), "finalize");
-            push(self.relay_claims(duties).map(|_| Vec::new()), "claim");
+        if finalizing {
+            out.collect(self.finalize_claims(duties).map(|_| Vec::new()), "finalize");
+        }
+        if claiming {
+            out.relayed = match self.relay_plan(duties) {
+                Err(Stop::Wait(w)) => {
+                    out.errors.push(format!("claim: {}", w.reason));
+                    Relayed::Waiting(w)
+                }
+                Err(Stop::Error(e)) => {
+                    out.errors.push(format!("claim: {e}"));
+                    Relayed::Failed(e)
+                }
+                Ok(plan) if plan.behind() > plan.batch() && mode == PassMode::Catching => {
+                    // A push job claims the rest: the pass, which goes on to
+                    // read, leaves the lez_core's lane to it.
+                    reads = PassReads::PUSHING;
+                    Relayed::CatchUp { behind: plan.behind(), to_height: plan.count - 1 }
+                }
+                Ok(plan) if plan.behind() == 0 => Relayed::Level,
+                Ok(plan) => match self.relay_claims_with(duties, &plan, u64::MAX) {
+                    Ok((from, to)) if from == to => Relayed::Level,
+                    Ok((from, to)) => Relayed::Batch { from, to, behind: plan.behind() },
+                    Err(e) => {
+                        out.errors.push(format!("claim: {e}"));
+                        Relayed::Failed(e)
+                    }
+                },
+            };
         }
         if self.config.auto_watch {
-            push(self.watch_part(duties, reads.watch).map(|(_, e)| e), "watch");
+            out.collect(self.watch_part(duties, reads.watch).map(|(_, e)| e), "watch");
         }
-        (events, errors)
+        out
+    }
+
+    /// What a pass relays on an `Unchecked` attestation (no stake, no claims):
+    /// a batch of `DEFAULT_BATCH` submissions, or, with `mode` asking for it
+    /// and more than a batch missing, the catch-up.
+    fn relay_unchecked(&self, tip: u64, mode: PassMode, errors: &mut Vec<String>) -> Relayed {
+        let behind = self.node.count().map(|count| count.saturating_sub(tip + 1));
+        match behind {
+            Err(e) => {
+                errors.push(format!("relay: {e}"));
+                match read_stop(e.clone()) {
+                    Stop::Wait(w) => Relayed::Waiting(w),
+                    Stop::Error(_) => Relayed::Failed(e),
+                }
+            }
+            Ok(0) => Relayed::Level,
+            Ok(behind) if mode == PassMode::Catching && behind > DEFAULT_BATCH => {
+                let to_height = self.node.count().map_or(u64::MAX, |c| c.saturating_sub(1));
+                Relayed::CatchUp { behind, to_height }
+            }
+            Ok(behind) => match self.relay(DEFAULT_BATCH) {
+                Ok((from, to)) if from == to => Relayed::Level,
+                Ok((from, to)) => Relayed::Batch { from, to, behind },
+                Err(e) => {
+                    errors.push(format!("relay: {e}"));
+                    Relayed::Failed(e)
+                }
+            },
+        }
     }
 }

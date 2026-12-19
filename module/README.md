@@ -85,7 +85,7 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   planning|running|done|failed|cancelled), running, cancelling, total, sent,
   remaining, transactions, failed, lastError, startedAt, finishedAt,
   elapsedMs, rate, recentRate, etaMs, heightsDone: { from, to },
-  dutiesRunning }`.
+  dutiesRunning, auto, autoRelay }` (`auto` and `autoRelay`: v0.3.11, below).
   `total`, `sent` and `remaining` count headers; `transactions` the header
   transactions sent (a `ClaimHeaders` batch is one); `failed` the
   transactions that failed (the push stops at the first, its error is
@@ -146,6 +146,35 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
     failed or cancelled) the next pass goes on from the attestation's tip,
     with what the push claimed in the duties. Switching `autoRelay` off
     does not stop a push; `push_cancel` does.
+  * **A catch-up.** When `autoRelay` is on and the attestation lacks more
+    than a batch (a fresh node, a restart, a stake made late), the pass does
+    not claim a batch and wait 20 s: it starts the same push job that
+    `push_headers` runs (`push_status`'s `auto` is true) and the job claims
+    batch after batch, as fast as the transactions go, until the attestation
+    is level; then the duties go back to one batch a pass. Its progress is
+    `push_status`'s (`sent`, `total`, `recentRate`, `etaMs`). While it runs,
+    the job finalizes the claims whose windows ran, between its
+    transactions (a `FinalizeAll` from another thread would make the claim it
+    builds stale), and the pass finalizes nothing and reads the trickle below,
+    but still answers disputes (`autoDefend`), refreshes and watches as it
+    does during a push. Switching `autoRelay` off stops it after the
+    transaction in flight; `push_cancel` stops it too (and `autoRelay` then
+    claims one batch a pass until it is switched off and on); `push_headers`
+    while it runs is refused, as a second push. A failure (LEZ or the node
+    not answering, a refused transaction) ends the job and `autoRelay` waits
+    before the next: 20 s, doubling to 5 min a failure in a row (a failure
+    after progress counts as the first); the passes in between finalize,
+    defend and watch, and claim nothing. `push_status`'s `autoRelay` says what
+    it is doing, from memory, without calling LEZ or the node: `{ enabled,
+    state, why, reason, error, behind, failures, nextInMs, held, at }`,
+    `state` one of `off`, `starting`, `level`, `relaying`, `catching_up`,
+    `waiting`, `retrying`; for `waiting`, `why` is `no_account`,
+    `no_attestation`, `wallet_closed`, `attestation_unreadable`,
+    `program_refused`, `not_staked`, `stake_not_active`, `node_unreachable` or
+    `manual_push`, and `reason` its words (not staked: "the configured
+    account is not staked on the attestation (call stake)"); `retrying`
+    has `error`, `failures` and `nextInMs`. The wallet's being closed is found
+    with one more bounded read of the wallet's accounts.
   * **What a pass reads.** `lez_core` answers one call at a time, so each
     read the pass makes waits behind the transaction in flight, and the
     push's next transaction waits behind the reads (it steps aside for
@@ -284,7 +313,7 @@ a call to monerod or to LEZ**:
 | Call | Behaviour |
 |---|---|
 | `push_headers(to_height)` | A job: starts a thread and answers at once (it waits up to 3 s for the plan, so a push that cannot start says why). `push_status()` reads it, `push_cancel()` stops it after the transaction in flight. One at a time. |
-| `push_status()`, `push_cancel()` | Memory only: instant. |
+| `push_status()`, `push_cancel()` | Memory only: instant (`autoRelay`'s state too). |
 | `headers`, `attestation`, `relayer`, `place`, `evidence`, `suspicious_headers`, `program_check`, `height`, `block`, `checkpoint`, `get_config` | Reads: answer during a push or a pass of the duties (`lez_core`'s limit below). |
 | `dispute_status`, `disputes`, `awaiting` | Reads of the duties' last state: instant, also while the worker holds the duties. |
 | `stake`, `unstake`, `withdraw`, `set_acts_for`, `initialize`, `submit_header` | One transaction (about a block's time, up to 180 s if the sequencer stalls), on the caller's own thread: they hold up no other call. They wait their turn for the send lane. `submit_header` is refused while a push runs. |
@@ -349,7 +378,10 @@ answering and calls to it fail at once, without a thread each, until some end
 * **The duties' loop** is a thread that a pass cannot kill: a pass that
   fails logs its errors, one that panics is logged and the next runs, one that
   takes over two minutes is logged. `push_status`'s `dutiesLastPassAt` is its
-  heartbeat.
+  heartbeat. Since v0.3.11 it runs a pass every tick (20 s from the start of
+  one to the start of the next, and at least a quarter of a tick of rest
+  after a long one), not a tick after each pass ended: a pass of 40 s used to
+  make a cycle of 60.
 * **The watchdog** logs a line when a call is slow, `watchdog: send to
   lez_core has taken 120 s so far (gives up after 420 s)`, repeated each
   minute, and one when a call is given up.
