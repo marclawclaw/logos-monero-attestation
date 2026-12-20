@@ -276,6 +276,34 @@ each claimed record, all under the attestation program. The message is dated
 five seconds back, as the program accepts it in blocks stamped within two
 minutes after its time.
 
+## Who may call
+
+Logos lets any installed module call any other, and this module holds the key of the account that
+relays, stakes and answers disputes. So **every method asks its caller first**
+(`rust-lib/src/gate.rs`): one table over every exported method, no wildcard, tested against the
+contract in `glue.rs` (a method without a line, a line without a method, or a method that does not
+begin with its `gate!` is a failing test). A caller that cannot be named, and a method the table
+does not list, are refused.
+
+| Methods | Who |
+|---|---|
+| `get_config`, `program_check`, `height`, `block`, `evidence`, `checkpoint`, `attestation`, `place`, `relayer`, `headers`, `suspicious_headers`, `dispute_status`, `disputes`, `awaiting`, `push_status` | any caller (reads) |
+| `configure` | `zxmr_module` (sets the relayer's `account`), `zxmr_ui_backend` (the Relay pages) |
+| `set_auto_defend`, `initialize`, `push_headers`, `push_cancel`, `stake`, `unstake`, `withdraw`, `challenge`, `respond` | `zxmr_ui_backend` (the Relay and Deploy pages) |
+| `set_auto_relay`, `submit_header`, `relay`, `set_acts_for`, `tick` | the host only (no module calls them today) |
+
+Who calls what was read in `zxmr` and in `logos-xmr-fundraise`, which calls none of it. Names are
+exact (`zxmr_ui_backend_x` is not `zxmr_ui_backend`), and a name is the caller's module identity
+as Logos presents it (`logos_rust_sdk::current_caller()`).
+
+**The host.** A shell (`logoscore`, `logosctl`) presents the host's anchor, which carries no name.
+It is refused for everything but the reads, because the same anchor is what another app's screen
+presents on a Basecamp that gives its plugins the host's identity. A server relayer driven from a
+shell sets `MONERO_ATTESTATION_ALLOW_HOST=1` in the environment of the node's process (read once,
+when the module starts; module processes inherit the daemon's environment); then the host may call
+the sending methods too. Only `1` allows. Never set it in an app's own run. A refusal is
+`{ "ok": false, "error": "monero_attestation_module refused <method>: ..." }` and a line in the log.
+
 ## Concurrency and long calls
 
 **v0.3.8: a call never holds up another.** Until v0.3.7 the module was a
@@ -389,15 +417,18 @@ answering and calls to it fail at once, without a thread each, until some end
 ## Used by
 
 Planned, as zXMR moves to this module (its own `evidence`, `checkpoint`,
-`relay` and `attestation` calls go):
+`relay` and `attestation` calls go; [who may call what](#who-may-call)):
 
 * `zxmr_module` calls `evidence` for every proof it builds (deposits, spends,
-  reports). It reads attestations' roots and records for its own dry runs
+  reports), reads `get_config`, `program_check`, `height`, `block`, `attestation`,
+  `relayer`, `push_status`, `disputes` and `headers`, and sets the relayer's account with
+  `configure`. It reads attestations' roots and records for its own dry runs
   through `lez_core` directly, since they are claims of its transactions.
 * The zXMR app (`ui/`) reads `attestation("")` for its Relay tab and the
   Markets screen's header status.
 * zXMR's `module/e2e/logosctl.sh` takes the checkpoint that starts the
-  attestation from it, relays through it and reads the attestation back.
+  attestation from it, relays through it and reads the attestation back. It drives the module from
+  a shell, so its test daemons start with `MONERO_ATTESTATION_ALLOW_HOST=1`.
 
 ## Not done
 

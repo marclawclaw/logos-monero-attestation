@@ -5263,7 +5263,7 @@ dependencies = [
 
 [[package]]
 name = "monero_attestation_module"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "borsh",
  "hex",
