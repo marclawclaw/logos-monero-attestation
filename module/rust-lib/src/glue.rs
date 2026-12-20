@@ -856,6 +856,30 @@ fn inclusion_json(i: &crate::Inclusion) -> Value {
     })
 }
 
+/// Who is calling this dispatch. Read at the top of each method, on the dispatching thread (the SDK
+/// answers `Unknown` anywhere else).
+fn caller() -> crate::gate::Caller {
+    use crate::gate::Caller;
+    match logos_rust_sdk::current_caller() {
+        logos_rust_sdk::LogosCaller::Unknown => Caller::Unknown,
+        logos_rust_sdk::LogosCaller::HostAnchor => Caller::Host,
+        logos_rust_sdk::LogosCaller::Module { name, .. } => Caller::Module(name),
+        logos_rust_sdk::LogosCaller::Derived { parent, leaf } => Caller::Derived { parent, leaf },
+        logos_rust_sdk::LogosCaller::Operator { name } => Caller::Operator(name),
+    }
+}
+
+/// The first line of every method: it asks `gate::METHODS` whether its caller may call it
+/// (module/README.md, "Who may call"), and answers the refusal (and says it in the log) when not.
+macro_rules! gate {
+    ($method:literal) => {
+        if let Err(refused) = crate::gate::admit($method, &caller(), crate::gate::host_allowed()) {
+            eprintln!("monero_attestation_module: {refused}");
+            return err(refused);
+        }
+    };
+}
+
 impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     fn on_context_ready(&self, ctx: &RustModuleContext) {
         let base = PathBuf::from(&ctx.instance_persistence_path);
@@ -913,6 +937,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn configure(&self, config_json: String) -> String {
+        gate!("configure");
         let config: Config = match serde_json::from_str(&config_json) {
             Ok(c) => c,
             Err(e) => return err(format!("bad config: {e}")),
@@ -925,30 +950,36 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn set_auto_defend(&self, enabled: bool) -> String {
+        gate!("set_auto_defend");
         let config = Config { auto_defend: enabled, ..self.cfg() };
         reply(self.store_config(config).map(|()| json!({ "autoDefend": enabled })))
     }
 
     fn set_auto_relay(&self, enabled: bool) -> String {
+        gate!("set_auto_relay");
         let config = Config { auto_relay: enabled, ..self.cfg() };
         reply(self.store_config(config).map(|()| json!({ "autoRelay": enabled })))
     }
 
     fn get_config(&self) -> String {
+        gate!("get_config");
         reply(serde_json::to_value(self.cfg()).map_err(|e| e.to_string()))
     }
 
     fn program_check(&self) -> String {
+        gate!("program_check");
         let _read = READS.enter();
         let config = self.cfg();
         reply(json_of(&ensure_check(&config, &self.check)))
     }
 
     fn height(&self) -> String {
+        gate!("height");
         reply(self.chain().height().map(Value::from))
     }
 
     fn block(&self, height: u64) -> String {
+        gate!("block");
         let run = || {
             let b = self.chain().block(height)?;
             Ok(json!({
@@ -963,11 +994,13 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn evidence(&self, txid: String) -> String {
+        gate!("evidence");
         let _read = READS.enter();
         reply(self.chain().evidence(&txid).and_then(|e| self.evidence_json(&e)))
     }
 
     fn checkpoint(&self, top: u64, max_fork_depth: u64) -> String {
+        gate!("checkpoint");
         let run = || -> Result<Value> {
             let cp = self.chain().checkpoint(top, max_fork_depth)?;
             let tip = cp.entries.last().ok_or("an empty checkpoint")?;
@@ -983,6 +1016,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn initialize(&self, checkpoint: String, pow: String) -> String {
+        gate!("initialize");
         let run = || -> Result<Value> {
             let pow: PowMode = if pow.trim().eq_ignore_ascii_case("unchecked") {
                 PowMode::Unchecked
@@ -1007,6 +1041,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn attestation(&self, program: String) -> String {
+        gate!("attestation");
         let _read = READS.enter();
         let run = || {
             let configured = program.is_empty();
@@ -1025,6 +1060,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn place(&self, program: String, txid: String) -> String {
+        gate!("place");
         let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
@@ -1037,6 +1073,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn submit_header(&self, height: u64) -> String {
+        gate!("submit_header");
         let run = || {
             self.not_while_pushing("submit_header")?;
             self.chain().submit_header(height).map(|h| json!({ "hash": hex::encode(h) }))
@@ -1045,6 +1082,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn relay(&self, max_blocks: u64) -> String {
+        gate!("relay");
         let run = || {
             self.not_while_pushing("relay")?;
             self.chain().relay(max_blocks).map(|(from, to)| json!({ "from": from, "to": to }))
@@ -1053,6 +1091,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn relayer(&self, program: String, relayer: String) -> String {
+        gate!("relayer");
         let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
@@ -1067,6 +1106,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn set_acts_for(&self, acts_for: String) -> String {
+        gate!("set_acts_for");
         let run = || {
             let acts_for = if acts_for.is_empty() {
                 None
@@ -1080,6 +1120,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn push_headers(&self, to_height: u64) -> String {
+        gate!("push_headers");
         let config = self.cfg();
         if config.auto_relay {
             if self.push.kind() == PushKind::Auto {
@@ -1119,27 +1160,33 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn push_status(&self) -> String {
+        gate!("push_status");
         ok(self.push_status_json())
     }
 
     fn push_cancel(&self) -> String {
+        gate!("push_cancel");
         let cancelled = self.push.cancel();
         ok(json!({ "cancelled": cancelled, "status": self.push_status_json() }))
     }
 
     fn stake(&self) -> String {
+        gate!("stake");
         reply(self.chain().stake().map(|a| json!({ "amount": a.to_string() })))
     }
 
     fn unstake(&self) -> String {
+        gate!("unstake");
         reply(self.chain().unstake().map(|()| Value::Null))
     }
 
     fn withdraw(&self) -> String {
+        gate!("withdraw");
         reply(self.chain().withdraw().map(|a| json!({ "amount": a.to_string() })))
     }
 
     fn headers(&self, program: String, from: u64, to: u64) -> String {
+        gate!("headers");
         let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
@@ -1151,6 +1198,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn suspicious_headers(&self, program: String) -> String {
+        gate!("suspicious_headers");
         let _read = READS.enter();
         let run = || {
             let program = self.program(&program)?;
@@ -1161,6 +1209,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn challenge(&self, program: String, claim: String) -> String {
+        gate!("challenge");
         let run = || {
             let (program, claim) = self.claim_of(&program, &claim)?;
             let chain = self.chain();
@@ -1173,6 +1222,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn dispute_status(&self, program: String, claim: String) -> String {
+        gate!("dispute_status");
         let _read = READS.enter();
         let run = || {
             let (program, claim) = self.claim_of(&program, &claim)?;
@@ -1183,6 +1233,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn disputes(&self) -> String {
+        gate!("disputes");
         let _read = READS.enter();
         let run = || {
             let chain = self.chain();
@@ -1195,12 +1246,14 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn awaiting(&self) -> String {
+        gate!("awaiting");
         let _read = READS.enter();
         let chain = self.chain();
         reply(self.read_duties(|d| chain.awaiting(d)))
     }
 
     fn respond(&self, program: String, claim: String, challenger: String) -> String {
+        gate!("respond");
         let run = || {
             let (program, claim) = self.claim_of(&program, &claim)?;
             let challenger = Some(challenger.trim())
@@ -1217,6 +1270,7 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
     }
 
     fn tick(&self) -> String {
+        gate!("tick");
         let run = || {
             let TickOut { events, errors, .. } = {
                 let (sh, config) = (self.shared(), self.cfg());

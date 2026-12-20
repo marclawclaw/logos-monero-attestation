@@ -25,6 +25,18 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.12 (2026-12-20): the module asks who is calling. Logos lets any installed module call any
+other, so until now any module on a machine could reconfigure this one, push headers, stake,
+withdraw, challenge, respond to disputes or switch the relayer's automation: calls that spend LEZ
+gas and put a bond at risk from the account it holds. One table now lists every method
+(`module/rust-lib/src/gate.rs`, no wildcard): reads are open; what signs, spends, configures or
+starts what the module does on its own is for the modules that call it, by exact name
+(`zxmr_module`, `zxmr_ui_backend`), and for the host (a shell: `logoscore`, `logosctl`) only when
+the node was started with `MONERO_ATTESTATION_ALLOW_HOST=1`. A method nothing calls today
+(`relay`, `submit_header`, `set_acts_for`, `set_auto_relay`, `tick`) is for that host only. Module
+only: the guest and the crates are v0.3.5's and v0.3.4's: no redeploy, and the on-chain program and
+its image id are unchanged. See [Moving from v0.3.11 to v0.3.12](#moving-from-v0311-to-v0312) and
+[the module's README](module/README.md#who-may-call).
 v0.3.11 (2026-12-19): `autoRelay` catches up at the pace of a push. On a fresh
 devnet it claimed one batch of 8 headers a pass and a pass took 50 to 60 s (a
 pass, then 20 s of rest, and the pass's own reads queued in `lez_core` behind
@@ -753,6 +765,29 @@ Where it came from:
   finality, by up to the batch's span (about 15 minutes for 8).
 * **Counts, acts-for and the event** cost no measurable cycles: three
   fields in the stake record the claim already rewrites.
+
+## Moving from v0.3.11 to v0.3.12
+
+* **No redeploy:** the guest is v0.3.5's, the crates are unchanged and the image id is the same.
+* **Dependencies:** a Basecamp app pins the module at v0.3.12.
+* **Who may call what changed, and this can break a caller.** Reads (`get_config`, `program_check`,
+  `height`, `block`, `evidence`, `checkpoint`, `attestation`, `place`, `relayer`, `headers`,
+  `suspicious_headers`, `dispute_status`, `disputes`, `awaiting`, `push_status`) answer any caller as
+  before. Every other method is refused unless its caller is a module the table names (`zxmr_module`:
+  `configure`; `zxmr_ui_backend`: `configure`, `set_auto_defend`, `initialize`, `push_headers`,
+  `push_cancel`, `stake`, `unstake`, `withdraw`, `challenge`, `respond`) or the host with the
+  variable below. A refusal is the call's error, `monero_attestation_module refused <method>: ...`,
+  and a line in the module's log.
+* **A server relayer driven from a shell** (`logoscore`, `logosctl`) is the host, which is refused
+  by default. Start the node with `MONERO_ATTESTATION_ALLOW_HOST=1` in its environment (`1` only;
+  read once, when the module starts; module processes inherit the daemon's environment) and the
+  host may call the sending methods as the shell it is. Do not set it for a Basecamp that runs
+  other apps: on a host that gives its plugins the host's identity, another app's screen is
+  indistinguishable from a shell. An app other than zXMR's that calls this module's sending methods
+  needs a line in the table (a release).
+* **Upgrade:** install v0.3.12 in place of v0.3.11; the stored config and duties files are
+  unchanged. Pin zXMR's `zxmr_module` and `zxmr_ui` at the versions that name v0.3.12 (their
+  pins are what call this module under their own names).
 
 ## Moving from v0.3.10 to v0.3.11
 
