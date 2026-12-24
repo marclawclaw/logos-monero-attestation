@@ -66,6 +66,7 @@ use serde_json::Value;
 pub mod duties;
 pub mod gate;
 pub mod guard;
+pub mod inclusion;
 pub mod jobs;
 pub mod program_check;
 pub mod relaying;
