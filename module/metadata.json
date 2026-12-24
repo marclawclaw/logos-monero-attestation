@@ -1,7 +1,7 @@
 {
   "name": "monero_attestation_module",
   "display_name": "Monero attestation",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "type": "core",
   "interface": "cdylib",
   "concurrency": "multi",

@@ -238,7 +238,7 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// catch-up (`held`: one batch a pass until `autoRelay` is switched off
     /// and on). `at`: wall-clock ms of what the state was found.
     ///
-    /// **`autoRelay.finalize`** (added after v0.3.13): whether the claims whose
+    /// **`autoRelay.finalize`** (since v0.3.14): whether the claims whose
     /// windows ran are being finalized, whatever the `state` (a relayer can be
     /// `level` or `relaying` and still finalize nothing). `null` while it
     /// works, or nothing is ready, or `autoRelay` is off; else `{ error,
