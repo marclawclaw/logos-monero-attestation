@@ -583,6 +583,8 @@ struct Observer<'a> {
     /// What the copy held at the last merge.
     own: BTreeSet<monero_attestation_types::ClaimId>,
     caches: BTreeSet<monero_attestation_types::ClaimId>,
+    /// How finalizing went at the last merge.
+    finalize: crate::duties::FinalizeNote,
     /// How long a merge waits for the shared duties.
     lock_wait: Duration,
     /// `autoRelay`'s catch-up: when to stop and finalize.
@@ -600,7 +602,11 @@ impl Observer<'_> {
         let removed: BTreeSet<_> = self.own.difference(&now_own).copied().collect();
         let added_caches: Vec<_> =
             local.state.caches.iter().filter(|(_, _, id)| !self.caches.contains(id)).cloned().collect();
-        if added_own.is_empty() && added_caches.is_empty() && removed.is_empty() {
+        if added_own.is_empty()
+            && added_caches.is_empty()
+            && removed.is_empty()
+            && local.state.finalize == self.finalize
+        {
             return;
         }
         // The lock is held to add a few entries and save, not while the job
@@ -622,6 +628,10 @@ impl Observer<'_> {
             }
         }
         d.forget(&removed);
+        // How finalizing goes (the batch it has settled on, and why it
+        // fails if it does): the copy finalized between its transactions.
+        self.finalize = local.state.finalize.clone();
+        d.state.finalize = self.finalize.clone();
         for c in added_caches {
             if !d.state.caches.iter().any(|k| k.2 == c.2) {
                 d.state.caches.push(c);
@@ -733,6 +743,7 @@ pub fn run_push_as<N: Node, L: Lez>(
             seen,
             own: local.state.own.iter().map(|c| c.id).collect(),
             caches: local.state.caches.iter().map(|c| c.2).collect(),
+            finalize: local.state.finalize.clone(),
             lock_wait: policy.lock_wait,
             catch_up,
             last_finalize: Instant::now(),

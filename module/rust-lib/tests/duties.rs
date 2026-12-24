@@ -1104,3 +1104,128 @@ fn the_pass_does_not_relay_or_finalize_while_a_push_sends_and_goes_on_from_the_t
     let claimed: Vec<u64> = s.d.state.own.iter().filter_map(|c| c.block.map(|b| b.0)).collect();
     assert_eq!(claimed.iter().max().copied(), Some(node_top), "{claimed:?} from the tip {}", s.tip);
 }
+
+/// LEZ whose wallet refuses a `FinalizeAll` of more than `cap` claims, as it
+/// does one that would run out of cycles (nothing is sent), and counts the
+/// claims of each `FinalizeAll` it is offered.
+#[derive(Clone)]
+struct CycleCap {
+    inner: Counted,
+    cap: Rc<Cell<usize>>,
+    tries: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Lez for CycleCap {
+    fn send(
+        &self,
+        accounts: Vec<String>,
+        root: u64,
+        signers: Vec<bool>,
+        message: Vec<u8>,
+        actor_programs: Vec<String>,
+    ) -> Result<Value> {
+        if let Ok(AttestationMessage::FinalizeAll { ids, .. }) = borsh::from_slice(&message) {
+            self.tries.borrow_mut().push(ids.len());
+            if ids.len() > self.cap.get() {
+                return Err("lez_core: not sent: send_generic_public_transaction: wallet FFI error 26".into());
+            }
+        }
+        self.inner.send(accounts, root, signers, message, actor_programs)
+    }
+
+    fn account(&self, id: &str) -> Result<Value> {
+        self.inner.account(id)
+    }
+
+    fn now_ms(&self) -> Result<u64> {
+        self.inner.now_ms()
+    }
+}
+
+#[test]
+fn finalizing_goes_on_in_smaller_batches_when_the_wallet_refuses_for_cycles() {
+    let batch = duties::FINALIZE_BATCH;
+    let mut s = scene(0, 3 * batch as u64, 0, |c| c.auto_relay = true);
+    s.clock.set(s.clock.get() + WINDOW + 1000);
+    let cap = Rc::new(Cell::new(3));
+    let tries = Rc::new(RefCell::new(Vec::new()));
+    let m = MoneroAttestation {
+        node: s.node.clone(),
+        lez: CycleCap { inner: s.counted.clone(), cap: cap.clone(), tries: tries.clone() },
+        config: s.m.config.clone(),
+    };
+    let finalize_alls = |s: &Scene| s.lez.s.borrow().log.iter().filter(|l| *l == "FinalizeAll").count();
+    let total = s.d.state.own.len();
+    assert!(total >= 3 * batch, "{total} claims");
+
+    // A pass whose batch is refused sends it again, halved, in the same pass.
+    let done = m.finalize_claims(&mut s.d).unwrap();
+    let mut want = vec![batch];
+    while *want.last().unwrap() > 3 {
+        want.push(want.last().unwrap() / 2);
+    }
+    assert_eq!(*tries.borrow(), want, "the oldest claims, half as many each time");
+    assert_eq!(done, *want.last().unwrap());
+    assert_eq!(finalize_alls(&s), 1, "only the one that went through reached LEZ");
+    assert_eq!(s.d.state.own.len(), total - done);
+    assert!(s.d.state.finalize.json().is_null());
+
+    // The next pass starts from the size that went through, doubled.
+    tries.borrow_mut().clear();
+    let start = (2 * done).min(batch);
+    let done2 = m.finalize_claims(&mut s.d).unwrap();
+    let mut want = vec![start];
+    while *want.last().unwrap() > 3 {
+        want.push(want.last().unwrap() / 2);
+    }
+    assert_eq!(*tries.borrow(), want);
+    assert_eq!(done2, *want.last().unwrap());
+
+    // The wallet takes any size: the batches grow back to the limit and the
+    // backlog drains, the oldest first.
+    cap.set(usize::MAX);
+    tries.borrow_mut().clear();
+    for _ in 0..4 * batch {
+        if m.finalize_claims(&mut s.d).unwrap() == 0 {
+            break;
+        }
+    }
+    let sent = tries.borrow().clone();
+    assert!(sent.iter().all(|n| *n <= batch), "{sent:?}");
+    assert!(sent.windows(2).all(|w| w[1] <= (w[0] * 2).min(batch)), "a batch at most doubles: {sent:?}");
+    assert!(sent.contains(&batch), "and grows back to the limit: {sent:?}");
+    assert!(s.d.state.own.is_empty(), "{} claims left", s.d.state.own.len());
+}
+
+#[test]
+fn finalizing_that_one_claim_cannot_do_is_the_error_and_the_status_says_so() {
+    let mut s = scene(0, 2 * duties::FINALIZE_BATCH as u64, 0, |c| c.auto_relay = true);
+    s.clock.set(s.clock.get() + WINDOW + 1000);
+    let cap = Rc::new(Cell::new(0));
+    let tries = Rc::new(RefCell::new(Vec::new()));
+    let m = MoneroAttestation {
+        node: s.node.clone(),
+        lez: CycleCap { inner: s.counted.clone(), cap: cap.clone(), tries: tries.clone() },
+        config: s.m.config.clone(),
+    };
+    let total = s.d.state.own.len();
+    let e = m.finalize_claims(&mut s.d).unwrap_err();
+    assert!(e.contains("wallet FFI error 26"), "{e}");
+    assert_eq!(tries.borrow().last(), Some(&1), "down to one claim: {:?}", tries.borrow());
+    assert_eq!(s.d.state.own.len(), total, "nothing was finalized");
+    let v = s.d.state.finalize.json();
+    assert_eq!((v["failures"].as_u64(), v["batch"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(v["error"], e);
+    assert!(v["waiting"].as_u64().unwrap() >= 1);
+    // A pass of the duties says it too, as its error, and tries one claim.
+    tries.borrow_mut().clear();
+    let (_, errors) = m.tick_with(&mut s.d, false);
+    assert!(errors.iter().any(|e| e.starts_with("finalize: ") && e.contains("error 26")), "{errors:?}");
+    assert_eq!(*tries.borrow(), [1]);
+    assert_eq!(s.d.state.finalize.json()["failures"], 2);
+    // One claim goes through: the failure is gone.
+    cap.set(1);
+    assert_eq!(m.finalize_claims(&mut s.d).unwrap(), 1);
+    assert!(s.d.state.finalize.json().is_null());
+    assert_eq!(s.d.state.own.len(), total - 1);
+}

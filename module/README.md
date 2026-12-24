@@ -175,6 +175,22 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
     account is not staked on the attestation (call stake)"); `retrying`
     has `error`, `failures` and `nextInMs`. The wallet's being closed is found
     with one more bounded read of the wallet's accounts.
+  * **Finalizing, and `autoRelay.finalize`.** A pass (or the catch-up,
+    between its transactions) finalizes the own claims whose windows ran in
+    one `FinalizeAll` of at most 6 claims, the oldest first (about 2.2M
+    cycles: under LEZ's per-block target of 5M, not just its 10M cap). When
+    the wallet refuses a send because its simulation runs out of cycles
+    (`wallet FFI error 26`, `SimulatedRevert`, "cycle budget": nothing is sent
+    then, and no fee paid) the same pass sends it again with half the claims,
+    down to one, and the size that went through is where the next pass starts
+    (doubling after each full batch, up to 6); it is kept in memory, so a
+    restart starts from 6. Any other error is not tried again in the pass.
+    `push_status`'s `autoRelay.finalize` is `null` while finalizing works,
+    else `{ error, failures, since, waiting, batch }` (the last error, the
+    passes in a row that failed, when the first did (ms), the claims ready,
+    and the claims the next `FinalizeAll` holds): `autoRelay.state` says
+    nothing of it, so a view shows "headers are not being finalized" and
+    `error` when it is not null.
   * **What a pass reads.** `lez_core` answers one call at a time, so each
     read the pass makes waits behind the transaction in flight, and the
     push's next transaction waits behind the reads (it steps aside for
