@@ -356,19 +356,24 @@ state. It sends through the same lane, and (like the push) steps aside for
 reads.
 
 **`lez_core`'s limit.** `lez_core` is itself a `"single"` module, and its
-wallet is behind one mutex that a `send` holds while it simulates, sends and
-the module waits for the block (`poll_transaction_status`): every read of an
-account (`get_account_public`) behind a send waits for it. There is no other
-read path: the module has no sequencer endpoint of its own, `lez_core`'s
-wallet owns it. So a read that arrives during a push waits for **the one
-transaction in flight** (about a second), not for the push: the push (and the
-duties) step aside, waiting up to 3 s before each send while a read is in
-flight, so a read costs at most one transaction's wait plus its own. A
-`headers` of 32 heights is a few dozen reads of `lez_core` and finishes in
-about the time of one transaction when nothing else reads. `push_status`
-touches `lez_core` not at all, so it answers at once. A sequencer that
-stalls (a transaction waits up to 180 s for its block) stalls those reads
-too: that is `lez_core`'s, and the module cannot read around it.
+wallet is behind one mutex that a `send` holds while it simulates and sends: every
+read of an account (`get_account_public`) behind a send waits for it. There is
+no other read path: the module has no sequencer endpoint of its own,
+`lez_core`'s wallet owns it. The module does **not** wait for the block with
+`lez_core`'s `poll_transaction_status`, which holds that mutex for the whole wait
+(15 s to 5 min: nothing else is answered meanwhile, the LEZ App's reads and the
+other modules' included). It reads the nonces of the accounts that sign the
+transaction (and the payer's) before the send, then every 2 s from its own
+thread, with `get_account_public`, a short call, until one is above what it was
+(`rust-lib/src/inclusion.rs`): a block advances the nonces of a transaction's
+signers when it includes it, also when the program refuses it there. `get_transaction`,
+asked once after, says how it went, when `lez_core` runs the sequencer itself
+(it answers nothing otherwise: the transaction is then taken as done). So a read
+that arrives during a push waits for **the one send in flight** (about a second),
+not for its block: the push (and the duties) step aside, waiting up to 3 s before
+each send while a read is in flight. A sequencer that stalls (a transaction
+waits up to 180 s for its block) no longer stalls those reads: the module's own
+send waits, from its thread.
 
 ## Calls to other modules are bounded
 

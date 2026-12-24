@@ -51,6 +51,7 @@ use serde_json::{json, Value};
 use crate::{
     duties::{Duties, DutyEvent, DutyState, TickOut, Wait, WaitWhy},
     guard::{Guarded, Policy, Remote},
+    inclusion::{self, signing, Wall, Watch},
     jobs::{self, Planned, PushJobs, PushKind, PushPolicy, ReadGate},
     program_check::{self, ProgramCheck},
     relaying::{self, AutoRelay, JobEnd, Refusal},
@@ -384,10 +385,10 @@ struct LezClient {
 }
 
 /// The reads in flight. `lez_core` answers one call at a time, and a send
-/// holds its wallet until the transaction is in a block, so a read waits for
-/// the send in flight; a background sender waits for the reads that are
-/// waiting before it sends the next, so they wait for one transaction and
-/// not for a queue of them.
+/// holds its wallet while it simulates and sends (not while the transaction
+/// waits for its block: [`inclusion`]), so a read waits for the send in
+/// flight; a background sender waits for the reads that are waiting before it
+/// sends the next, so they wait for one send and not for a queue of them.
 static READS: ReadGate = ReadGate::new();
 
 /// The longest a background send waits for reads to end.
@@ -414,6 +415,10 @@ impl Lez for LezClient {
         // wallet simulates the transaction first and refuses one that would
         // revert; it answers `{ success, tx_hash, error, … }` once the
         // sequencer took it.
+        //
+        // The nonces of the accounts that sign it (the payer's too) before the
+        // send: a higher one says the transaction is in a block (`inclusion`).
+        let watch = Watch::before(signing(&accounts, &signers, &self.payer), |id| self.account(id))?;
         let modules = modules();
         let lez = &modules.lez_core;
         let r = lez
@@ -435,8 +440,18 @@ impl Lez for LezClient {
             _ => return Err(format!("lez_core: not sent: {}", sent["error"].as_str().unwrap_or(&r))),
         };
         // Wait for its block: the next header's dry run must see what this
-        // one wrote, and its nonce.
-        if !lez.poll_transaction_status_with_timeout(&hash, LEZ_TIMEOUT).map_err(|e| format!("lez_core: {e}"))? {
+        // one wrote, and its nonce. The wait is short reads from this thread
+        // every [`inclusion::PACE`]: `lez_core`'s `poll_transaction_status`
+        // holds `lez_core`, and every read of LEZ, for the whole wait.
+        let in_block = inclusion::included(
+            &watch,
+            &hash,
+            |id| self.account(id),
+            |hash| lez.poll_transaction_status_with_timeout(hash, LEZ_TIMEOUT).map_err(|e| format!("lez_core: {e}")),
+            &Wall::start(),
+            LEZ_TIMEOUT,
+        )?;
+        if !in_block {
             return Err(format!("lez_core: transaction {hash} not included"));
         }
         let tx = lez.get_transaction_with_timeout(&hash, LEZ_READ_TIMEOUT).map_err(|e| format!("lez_core: {e}"))?;
