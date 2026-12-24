@@ -89,6 +89,9 @@ struct Knobs {
     fail: Mutex<Option<String>>,
     /// The node does not answer.
     node_down: AtomicBool,
+    /// The wallet refuses every `FinalizeAll`, as a simulation that runs out
+    /// of cycles (nothing is sent).
+    refuse_finalize: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -308,6 +311,11 @@ impl Lez for ChainLez {
         }
         if let Some(e) = self.k.fail.lock().unwrap().clone() {
             return Err(e);
+        }
+        if self.k.refuse_finalize.load(Ordering::SeqCst)
+            && matches!(borsh::from_slice(&message), Ok(AttestationMessage::FinalizeAll { .. }))
+        {
+            return Err("lez_core: not sent: send_generic_public_transaction: wallet FFI error 26".into());
         }
         let h = |s: &String| monero_attestation_module::hash(s).unwrap();
         let declared: Vec<(AccountId, AccountId, bool)> =
@@ -1232,4 +1240,33 @@ fn pass_modes_are_what_the_glue_asks_for() {
     assert_eq!((jobs.kind(), jobs.status()["auto"].clone()), (PushKind::Manual, json!(false)));
     let _ = Run::cache; // the step machine is linked
     let _: Option<Hash> = None;
+}
+
+#[test]
+fn a_finalizing_the_wallet_refuses_in_a_catch_up_reaches_the_duties_and_the_status_then_clears() {
+    // The job finalizes between its transactions on a copy of the duties: how
+    // that goes (here, refused for cycles even for one claim) is merged into
+    // the shared duties, which `push_status` reads, and the job goes on.
+    let w = world(PowMode::FraudProof(params()), 24);
+    let cfg = config(2, |_| {});
+    let rig = Rig::new(w, cfg.clone());
+    staked(&rig.w, &cfg);
+    rig.w.k.send_ms.store(100, Ordering::SeqCst);
+    rig.w.k.refuse_finalize.store(true, Ordering::SeqCst);
+    let out = rig.pass();
+    assert!(matches!(out.relayed, Relayed::CatchUp { .. }), "{:?}", out.relayed);
+    rig.until("two batches of the job", |r| r.w.lez.sent("ClaimHeaders") >= 2);
+    rig.w.lez.advance(WINDOW + 1000);
+    rig.until("the failure is the duties'", |r| r.duties.lock().unwrap().state.finalize.failing.is_some());
+    let f = rig.duties.lock().unwrap().state.finalize.json();
+    assert!(f["error"].as_str().unwrap().contains("wallet FFI error 26"), "{f}");
+    assert_eq!(f["batch"], 1, "down to one claim: {f}");
+    assert_eq!(rig.w.lez.sent("FinalizeAll"), 0, "nothing was sent");
+    assert!(rig.jobs.running() || rig.jobs.status()["failed"] == 0, "the job is not stopped by it: {}", rig.status());
+    // The wallet takes them again: the failure clears, claims are finalized.
+    rig.w.k.refuse_finalize.store(false, Ordering::SeqCst);
+    rig.until("finalized", |r| r.w.lez.sent("FinalizeAll") >= 1);
+    rig.until("the failure cleared", |r| r.duties.lock().unwrap().state.finalize.failing.is_none());
+    rig.settle();
+    assert_eq!(rig.jobs.status()["failed"], 0, "{}", rig.status());
 }

@@ -237,6 +237,19 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// `catch_up_cancelled` in `relaying` after `push_cancel` stopped the
     /// catch-up (`held`: one batch a pass until `autoRelay` is switched off
     /// and on). `at`: wall-clock ms of what the state was found.
+    ///
+    /// **`autoRelay.finalize`** (added after v0.3.13): whether the claims whose
+    /// windows ran are being finalized, whatever the `state` (a relayer can be
+    /// `level` or `relaying` and still finalize nothing). `null` while it
+    /// works, or nothing is ready, or `autoRelay` is off; else `{ error,
+    /// failures, since, waiting, batch }`: the last finalizing's `error` (the
+    /// wallet's own words: `wallet FFI error 26` is its simulation running out
+    /// of cycles, which the module meets by sending fewer claims, down to
+    /// one, so it shows only when one claim alone is refused), `failures`
+    /// passes in a row, `since` when the first failed (wall-clock ms),
+    /// `waiting` claims that were ready, `batch` how many the next
+    /// `FinalizeAll` holds. A view says headers are not being finalized, and
+    /// why, when it is not null.
     fn push_status(&self) -> String;
     /// Stop the running push after the transaction in flight (the headers
     /// sent stay sent: a later `push_headers` goes on from them): `{
@@ -852,7 +865,14 @@ impl MoneroAttestationModuleImpl {
     /// The push job's status, with whether the duties are in a pass.
     fn push_status_json(&self) -> Value {
         let mut v = self.push.status();
-        v["autoRelay"] = self.auto.status(self.cfg().auto_relay, &self.push);
+        let auto_relay = self.cfg().auto_relay;
+        v["autoRelay"] = self.auto.status(auto_relay, &self.push);
+        // Whether the claims whose windows ran are finalized: only `autoRelay`
+        // finalizes on its own, and says so when it cannot.
+        v["autoRelay"]["finalize"] = match self.seen.lock() {
+            Ok(seen) if auto_relay => seen.finalize.json(),
+            _ => Value::Null,
+        };
         v["dutiesRunning"] = Value::Bool(self.in_pass.load(Ordering::SeqCst));
         v["dutiesLastPassAt"] = match self.last_pass.load(Ordering::SeqCst) {
             0 => Value::Null,

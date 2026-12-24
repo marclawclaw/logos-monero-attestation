@@ -214,9 +214,151 @@ impl PassReads {
     pub const ALL: PassReads = PassReads { claims: usize::MAX, watch: usize::MAX };
 }
 
-/// The most own claims one pass offers to `FinalizeAll` (it reads each one
-/// it tries).
-pub const FINALIZE_BATCH: usize = 64;
+/// The most own claims one `FinalizeAll` holds (a pass offers at most this
+/// many, and reads each one it tries).
+///
+/// **6, for about 2.2M cycles.** A `FinalizeAll` costs about 0.7M cycles and
+/// 0.25M to 0.3M for each claim, a little more as it grows (measured with
+/// `attestation_smoke local`, which gives what the sequencer charges, on the
+/// v0.3.13 guest: 1 claim 0.91M, 2 1.13M, 4 1.59M, 5 1.87M, 6 2.17M, 8 2.64M,
+/// 16 5.0M to 5.3M; one batch of 7 came to 2.72M, one that rewrote more
+/// records). LEZ caps a transaction at `MAX_GAS_EXEC`, 10M, and a *block* at
+/// the same, with a target of 5M (`TARGET_GAS_EXEC`): a block above the target
+/// raises the base fee. So a batch is sized to stay far under the target,
+/// about 2.5M at most with a spike, where one transaction does not fill a
+/// block or crowd out the others: 6 claims, not what fits in 10M (about 30).
+/// Until v0.3.13 the batch was 64 (about 20M): the wallet refused every send.
+/// The transaction's gas limit is left to the wallet (the module sends no fee
+/// parameters), which sets it to the cycles it measures plus 25%.
+pub const FINALIZE_BATCH: usize = 6;
+
+/// Whether `error` is LEZ's wallet refusing to send a transaction because it
+/// would run out of cycles (or revert): the wallet simulates a public
+/// transaction first, and refuses one that would revert, before anything is
+/// sent. What the module sees of it is lez_core's `not sent:
+/// send_generic_public_transaction: wallet FFI error 26` (`WouldRevert`: the
+/// wallet's `SimulatedRevert`, whose reason, `Execution exceeded its cycle
+/// budget of … cycles`, is only in lez_core's log), so the code is matched, and
+/// the reason too, in case a later lez_core says it.
+///
+/// A `WouldRevert` can have another cause than cycles, but the module's own
+/// dry run has passed by then, so a smaller batch is still the one thing to
+/// try; and it is only tried, and costs nothing, as the refusal comes before
+/// the transaction is sent.
+pub fn out_of_cycles(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    // The code, not a longer number that starts with it.
+    let code = "wallet ffi error 26";
+    let coded = e.match_indices(code).any(|(i, _)| !e[i + code.len()..].starts_with(|c: char| c.is_ascii_digit()));
+    coded
+        || e.contains("cycle budget")
+        || e.contains("simulatedrevert")
+        || e.contains("simulated revert")
+        || e.contains("wouldrevert")
+}
+
+/// How many own claims `FinalizeAll` offers, and whether finalizing fails:
+/// memory only (a restart starts from [`FINALIZE_BATCH`]), kept in
+/// [`DutyState`] so that a push job's copy of the duties carries it and
+/// hands it back, and `push_status` can read it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinalizeNote {
+    /// The most claims the next `FinalizeAll` holds; 0 until one was tried
+    /// (then [`FINALIZE_BATCH`]).
+    size: usize,
+    /// Why the last finalizing failed, if it did.
+    pub failing: Option<FinalizeFailure>,
+}
+
+/// A finalizing that failed, and has not succeeded since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizeFailure {
+    /// The last error.
+    pub error: String,
+    /// Passes in a row that failed.
+    pub failures: u32,
+    /// When the first of them failed (wall clock, ms).
+    pub since: u64,
+    /// How many own claims were ready to finalize at the last failure.
+    pub waiting: usize,
+}
+
+impl FinalizeNote {
+    /// The most claims the next `FinalizeAll` holds.
+    pub fn batch(&self) -> usize {
+        if self.size == 0 {
+            FINALIZE_BATCH
+        } else {
+            self.size.min(FINALIZE_BATCH)
+        }
+    }
+
+    /// A `FinalizeAll` of `tried` claims was refused for want of cycles: the
+    /// next starts from half as many (at least one).
+    fn refused(&mut self, tried: usize) {
+        self.size = (tried / 2).max(1);
+    }
+
+    /// A `FinalizeAll` of `sent` claims went through: a full one lets the
+    /// next try twice as many, up to [`FINALIZE_BATCH`]; one that was not full
+    /// proves nothing about a bigger one.
+    fn sent(&mut self, sent: usize) {
+        if sent >= self.batch() {
+            self.size = self.batch().saturating_mul(2).min(FINALIZE_BATCH);
+        }
+        self.failing = None;
+    }
+
+    /// Finalizing failed with `error`, `waiting` claims being ready.
+    pub fn failed(&mut self, error: String, waiting: usize, now: u64) {
+        let (failures, since) = self.failing.as_ref().map_or((1, now), |f| (f.failures.saturating_add(1), f.since));
+        self.failing = Some(FinalizeFailure { error, failures, since, waiting });
+    }
+
+    /// What `push_status` says of it (`autoRelay.finalize`): null while
+    /// finalizing works, else `{ error, failures, since, waiting, batch }`.
+    pub fn json(&self) -> Value {
+        match &self.failing {
+            None => Value::Null,
+            Some(f) => json!({
+                "error": f.error,
+                "failures": f.failures,
+                "since": f.since,
+                "waiting": f.waiting,
+                "batch": self.batch(),
+            }),
+        }
+    }
+}
+
+/// Send `ready` (oldest first) as `FinalizeAll`s through `send`, starting from
+/// the note's batch: when `send` is refused for want of cycles
+/// ([`out_of_cycles`]) the same pass tries again with half as many claims
+/// (the oldest), down to one; any other error, or one claim refused, is the
+/// error. The note remembers the size that went through (and grows it again
+/// after a full batch). Returns how many claims went through, and what `send`
+/// answered for them.
+pub fn finalize_in_steps<T>(
+    note: &mut FinalizeNote,
+    ready: &[ClaimId],
+    mut send: impl FnMut(&[ClaimId]) -> Result<T>,
+) -> Result<(usize, T)> {
+    let mut n = ready.len().min(note.batch());
+    loop {
+        match send(&ready[..n]) {
+            Ok(done) => {
+                note.sent(n);
+                return Ok((n, done));
+            }
+            Err(e) if n > 1 && out_of_cycles(&e) => {
+                eprintln!("monero_attestation_module: finalize: {n} claims refused for want of cycles: {e}");
+                note.refused(n);
+                n = note.batch();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 /// How long a claim known past its challenge window is left unread: nothing
 /// can change it but a finalizing, which the duties do themselves. Read again
@@ -401,6 +543,9 @@ pub struct DutyState {
     pub disputes: Vec<DisputeEntry>,
     /// The suspicious claims already announced.
     pub reported: Vec<ClaimId>,
+    /// How finalizing goes: not saved.
+    #[serde(skip)]
+    pub finalize: FinalizeNote,
 }
 
 /// Something for the module to announce.
@@ -1189,11 +1334,17 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
 
     /// Finalize the configured account's claims on the configured
     /// attestation whose windows have run, in one `FinalizeAll` (at most
-    /// [`FINALIZE_BATCH`], the oldest first), and forget those no longer
-    /// pending. Returns how many it finalized. It tries only the claims the
-    /// duties know to be past their windows (what the passes last read of
-    /// them, or when they were claimed): the others cannot be finalized yet,
-    /// and are not read here.
+    /// the note's batch, [`FINALIZE_BATCH`] to begin with, the oldest first),
+    /// and forget those no longer pending. Returns how many it finalized. It
+    /// tries only the claims the duties know to be past their windows (what
+    /// the passes last read of them, or when they were claimed): the others
+    /// cannot be finalized yet, and are not read here.
+    ///
+    /// A `FinalizeAll` that the wallet refuses for want of cycles is sent
+    /// again, in the same pass, with half the claims, down to one
+    /// ([`finalize_in_steps`]); the size that went through is where the next
+    /// pass starts. A failure is kept in `duties.state.finalize`, for
+    /// `push_status` (`autoRelay.finalize`), until a finalizing goes through.
     pub fn finalize_claims(&self, duties: &mut Duties) -> Result<usize> {
         let program = self.config.attestation()?;
         let (head, p) = self.fraud_head(&program)?;
@@ -1206,22 +1357,37 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             .cloned()
             .collect();
         mine.sort_by_key(|c| c.block.map_or(0, |b| b.0 + 1));
-        mine.truncate(FINALIZE_BATCH);
+        mine.truncate(duties.state.finalize.batch());
         let candidates: Vec<ClaimId> = mine.iter().map(|c| c.id).collect();
-        // The two dry runs read the same records: the second reads none.
+        // The dry runs read the same records: the later ones read none.
         let memo = RefCell::new(BTreeMap::new());
         let (ready, _) = self.dry_memo(&program, &head, &memo, |a| {
             candidates.iter().filter(|id| a.finalize(id, now).is_ok()).copied().collect::<Vec<_>>()
         })?;
         if ready.is_empty() {
+            duties.state.finalize.failing = None;
             return Ok(0);
         }
-        let (out, claims) = self.dry_memo(&program, &head, &memo, |a| a.finalize_all(&ready, now))?;
-        let done = out.map_err(|e| format!("finalizing refused: {e:?}"))?;
-        let m = AttestationMessage::FinalizeAll { now, ids: ready.clone(), claims };
-        self.send_fraud(&program, &m, false, false, None)?;
-        duties.state.own.retain(|c| !ready.contains(&c.id));
-        for id in &ready {
+        let mut note = duties.state.finalize.clone();
+        let sent = finalize_in_steps(&mut note, &ready, |ids| {
+            let (out, claims) = self.dry_memo(&program, &head, &memo, |a| a.finalize_all(ids, now))?;
+            let done = out.map_err(|e| format!("finalizing refused: {e:?}"))?;
+            let m = AttestationMessage::FinalizeAll { now, ids: ids.to_vec(), claims };
+            self.send_fraud(&program, &m, false, false, None)?;
+            Ok(done)
+        });
+        let (n, done) = match sent {
+            Ok(sent) => sent,
+            Err(e) => {
+                note.failed(e.clone(), ready.len(), crate::jobs::wall_ms());
+                duties.state.finalize = note;
+                return Err(e);
+            }
+        };
+        duties.state.finalize = note;
+        let sent = &ready[..n];
+        duties.state.own.retain(|c| !sent.contains(&c.id));
+        for id in sent {
             duties.seen.remove(id);
         }
         duties.save()?;
