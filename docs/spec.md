@@ -69,7 +69,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT",
 "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL"
 in this document are to be interpreted as described in [RFC 2119](https://www.ietf.org/rfc/rfc2119.txt).
 
-This document describes the program and its crates as of commit `343eafd` of
+This document describes the program and its crates as of commit `eb46f8e` of
 [`logos-monero-attestation`](https://github.com/marclawclaw/logos-monero-attestation) (release v0.3.7):
 the attestation guest at v0.3.5 (reproducible image id
 `6685b44033b6ed49b1ed0431765edd3efcad1d03c13f26041f91ce703a5aaf6f`),
