@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "! command -v ca-session-start >/dev/null || ca-session-start", "timeout": 600 }
+        ]
+      }
+    ]
+  }
+}
