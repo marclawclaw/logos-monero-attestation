@@ -30,7 +30,7 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   moves, and `attestation`, the program `relay` feeds and `attestation("")`
   reads, in hex; either may be empty; `autoRelay`, `autoDefend` and
   `autoWatch`, off by default: below; `batch`, headers per `ClaimHeaders`, 0 for 8, at most
-  16; `expectedImageId` and `allowMutable`, for a devnet's own build:
+  16 (16 keep `lez_core` for twice as long, some 45 s on a 4-core machine, past the 30 s a read waits); `expectedImageId` and `allowMutable`, for a devnet's own build:
   below), `get_config`. `configure` returns the program check. `set_auto_defend(enabled)`
   and `set_auto_relay(enabled)` switch `autoDefend` or `autoRelay` alone and
   save it (`{ autoDefend }`, `{ autoRelay }`): `configure` replaces the whole
@@ -305,7 +305,7 @@ does not list, are refused.
 |---|---|
 | `get_config`, `program_check`, `height`, `block`, `evidence`, `checkpoint`, `attestation`, `place`, `relayer`, `headers`, `suspicious_headers`, `dispute_status`, `disputes`, `awaiting`, `push_status` | any caller (reads) |
 | `configure` | `zxmr_module` (sets the relayer's `account`), `zxmr_ui_backend` (the Relay pages) |
-| `set_auto_defend`, `initialize`, `push_headers`, `push_cancel`, `stake`, `unstake`, `withdraw`, `challenge`, `respond` | `zxmr_ui_backend` (the Relay and Deploy pages) |
+| `set_auto_defend`, `initialize`, `push_headers`, `push_cancel`, `stake`, `unstake`, `withdraw`, `challenge`, `respond`, `step_aside` | `zxmr_ui_backend` (the Relay and Deploy pages; `step_aside` while a person selects an account) |
 | `set_auto_relay`, `submit_header`, `relay`, `set_acts_for`, `tick` | the host only (no module calls them today) |
 
 Who calls what was read in `zxmr` and in `logos-xmr-fundraise`, which calls none of it. Names are
@@ -358,6 +358,7 @@ a call to monerod or to LEZ**:
 |---|---|
 | `push_headers(to_height)` | A job: starts a thread and answers at once (it waits up to 3 s for the plan, so a push that cannot start says why). `push_status()` reads it, `push_cancel()` stops it after the transaction in flight. One at a time. |
 | `push_status()`, `push_cancel()` | Memory only: instant (`autoRelay`'s state too). |
+| `step_aside(ms)` | Memory only: instant. The header transactions wait for a person, from the next one (below). |
 | `headers`, `attestation`, `relayer`, `place`, `evidence`, `suspicious_headers`, `program_check`, `height`, `block`, `checkpoint`, `get_config` | Reads: answer during a push or a pass of the duties (`lez_core`'s limit below). |
 | `dispute_status`, `disputes`, `awaiting` | Reads of the duties' last state: instant, also while the worker holds the duties. |
 | `stake`, `unstake`, `withdraw`, `set_acts_for`, `initialize`, `submit_header` | One transaction (about a block's time, up to 180 s if the sequencer stalls), on the caller's own thread: they hold up no other call. They wait their turn for the send lane. `submit_header` is refused while a push runs. |

@@ -257,6 +257,13 @@ pub trait MoneroAttestationModule: Send + Sync + 'static {
     /// `autoRelay`'s catch-up it stops it too, and `autoRelay` then claims one
     /// batch a pass until it is switched off and on.
     fn push_cancel(&self) -> String;
+    /// A person is waiting for LEZ's wallet (choosing an account, say):
+    /// start no header transaction for `ms` milliseconds, at most 30,000, so
+    /// that `lez_core` is free for them; 0 ends it now. The transaction in
+    /// flight ends as usual, and disputes are still answered. Call it again
+    /// while the person waits. `push_status`'s `asideMs` says what is left.
+    /// `{ asideMs }`.
+    fn step_aside(&self, ms: u64) -> String;
     /// Stake the configured account on the configured `FraudProof`
     /// attestation: its stake moves from the account's native balance into
     /// the program's vault. `{ amount }`.
@@ -1203,6 +1210,12 @@ impl MoneroAttestationModule for MoneroAttestationModuleImpl {
         gate!("push_cancel");
         let cancelled = self.push.cancel();
         ok(json!({ "cancelled": cancelled, "status": self.push_status_json() }))
+    }
+
+    fn step_aside(&self, ms: u64) -> String {
+        gate!("step_aside");
+        self.push.step_aside(Duration::from_millis(ms));
+        ok(json!({ "asideMs": self.push.aside().map_or(0, |d| d.as_millis() as u64) }))
     }
 
     fn stake(&self) -> String {

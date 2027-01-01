@@ -704,6 +704,27 @@ fn within_a_batch_behind_a_pass_claims_one_batch_and_starts_no_job() {
 }
 
 #[test]
+fn a_pass_neither_claims_nor_finalizes_while_a_person_waits() {
+    let w = world(PowMode::FraudProof(params()), 3);
+    let rig = Rig::new(w, config(8, |_| {}));
+    staked(&rig.w, &rig.cfg());
+    rig.pass();
+    assert_eq!(rig.claimed().len(), 3);
+    rig.w.lez.advance(WINDOW + 1);
+
+    rig.jobs.step_aside(Duration::from_secs(20));
+    let out = rig.pass();
+    assert_eq!(out.relayed, Relayed::Idle);
+    assert_eq!((rig.w.lez.sent("FinalizeAll"), rig.claimed().len()), (0, 3));
+    // What it was doing is still what it says.
+    assert_eq!(auto_relay(&rig.status()), ("level".into(), None));
+
+    rig.jobs.step_aside(Duration::ZERO);
+    rig.pass();
+    assert_eq!((rig.w.lez.sent("FinalizeAll"), rig.claimed().len()), (1, 0));
+}
+
+#[test]
 fn switching_auto_relay_off_mid_catch_up_stops_it_after_the_transaction_in_flight() {
     let w = world(PowMode::FraudProof(params()), 40);
     w.k.send_ms.store(400, Ordering::SeqCst);

@@ -22,7 +22,7 @@ use std::{
 use monero_attestation_module::{
     duties::Duties,
     guard::{Guarded, Policy, Remote},
-    jobs::{run_push, run_push_with, Planned, PushJobs, PushPolicy, ReadGate},
+    jobs::{run_push, run_push_with, Planned, PushJobs, PushPolicy, ReadGate, MAX_ASIDE},
     state_account, AccountId, Block, Config, Lez, MoneroAttestation, Node, Result,
 };
 use monero_attestation_types::{
@@ -507,6 +507,51 @@ fn a_push_is_cancelled_after_the_transaction_in_flight() {
     );
     assert_eq!(s["heightsDone"], json!({ "from": f.tip + 2, "to": f.tip + 1 + HEADERS }));
     assert_eq!(f.lez.submitted(), HEADERS);
+}
+
+#[test]
+fn a_push_steps_aside_for_a_person_and_goes_on_when_they_are_done() {
+    let f = Fixture::new();
+    let (_, push) = f.push(f.tip + 100);
+    f.lez.begun(1);
+    assert_eq!(f.status()["asideMs"], Value::Null);
+    f.jobs.step_aside(Duration::from_secs(20));
+    assert!(f.status()["asideMs"].as_u64().is_some_and(|ms| ms > 15_000), "{}", f.status());
+    // Every transaction may land: the one in flight does, and no other is begun.
+    f.lez.permit(HEADERS);
+    let sent = Instant::now();
+    while f.status()["sent"] != 1 {
+        assert!(sent.elapsed() < Duration::from_secs(10), "{}", f.status());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((f.lez.submitted(), f.status()["running"].clone()), (1, json!(true)));
+    // The person is done: the rest goes.
+    f.jobs.step_aside(Duration::ZERO);
+    push.join().unwrap();
+    assert_eq!((f.status()["state"].clone(), f.lez.submitted()), (json!("done"), HEADERS));
+}
+
+#[test]
+fn stepping_aside_ends_by_itself_and_never_outlasts_a_cancel() {
+    // Nobody asks again (the app is gone): the push goes on.
+    let f = Fixture::new();
+    f.lez.permit(HEADERS);
+    f.jobs.step_aside(Duration::from_millis(200));
+    let (_, push) = f.push(f.tip + 100);
+    push.join().unwrap();
+    assert_eq!(f.status()["state"], "done");
+    // However long is asked for, it is bounded.
+    f.jobs.step_aside(Duration::from_secs(86_400));
+    assert!(f.jobs.aside().unwrap() <= MAX_ASIDE);
+
+    let f = Fixture::new();
+    f.jobs.step_aside(Duration::from_secs(20));
+    let (_, push) = f.push(f.tip + 100);
+    assert!(f.jobs.cancel());
+    let (_, took) = timed(|| push.join().unwrap());
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!((f.status()["state"].clone(), f.lez.submitted()), (json!("cancelled"), 0));
 }
 
 #[test]
