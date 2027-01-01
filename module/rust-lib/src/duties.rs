@@ -570,6 +570,9 @@ pub trait PushObserver {
     fn stop(&mut self) -> bool {
         false
     }
+    /// Called before each transaction: holds the push back while a person
+    /// waits for LEZ's wallet ([`crate::jobs::PushJobs::step_aside`]).
+    fn wait_turn(&mut self) {}
     /// A step ended, sent or not: the duties as the push left them.
     fn synced(&mut self, _duties: &Duties) {}
     /// Whether the push finalizes the claims whose windows have run, now,
@@ -685,6 +688,9 @@ pub enum PassMode {
     /// `autoRelay` holds off after a failure: the pass finalizes, but claims
     /// nothing.
     Held,
+    /// A person waits for LEZ's wallet: the pass neither claims nor
+    /// finalizes. Disputes, which have deadlines, are answered as ever.
+    Aside,
     /// A push started by hand sends: no relaying and no finalizing from the
     /// pass, and a trickle of reads.
     Push,
@@ -1286,6 +1292,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             obs.planned(from, to - from);
             let mut done = from;
             for height in from..to {
+                obs.wait_turn();
                 if obs.stop() {
                     break;
                 }
@@ -1305,7 +1312,11 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         obs.planned(first, end.saturating_sub(first));
         let (mut from, mut to) = (first, first);
         let mut first_step = true;
-        while to < end && !obs.stop() {
+        while to < end {
+            obs.wait_turn();
+            if obs.stop() {
+                break;
+            }
             let step = self.relay_claims_until(duties, end);
             obs.synced(duties);
             let (f, t) = step?;
@@ -1323,6 +1334,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
             // sender of the account's transactions: a failure here is the
             // next step's to meet (it reads the same records).
             if obs.finalizing() {
+                obs.wait_turn();
                 if let Err(e) = self.finalize_claims(duties) {
                     eprintln!("monero_attestation_module: push: finalize: {e}");
                 }

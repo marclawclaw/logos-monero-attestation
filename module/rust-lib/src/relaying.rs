@@ -308,6 +308,7 @@ pub fn run_pass<N: Node, L: Lez>(
         PushKind::Manual => PassMode::Push,
         PushKind::Auto => PassMode::CatchUp,
         PushKind::None if !on => PassMode::Alone,
+        PushKind::None if push.aside().is_some() => PassMode::Aside,
         PushKind::None if refused.is_some() || auto.holdoff().is_some() => PassMode::Held,
         PushKind::None if auto.held() => PassMode::Alone,
         PushKind::None => PassMode::Catching,

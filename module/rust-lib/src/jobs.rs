@@ -229,7 +229,13 @@ pub struct PushJobs {
     changed: Condvar,
     next: AtomicU64,
     cancel: AtomicBool,
+    /// Until when header sends step aside ([`PushJobs::step_aside`]).
+    aside: Mutex<Option<Instant>>,
 }
+
+/// The longest one [`PushJobs::step_aside`] holds: a caller that is gone
+/// cannot stop the relaying, and one that still waits asks again.
+pub const MAX_ASIDE: Duration = Duration::from_secs(30);
 
 /// The wall clock, in ms.
 pub fn wall_ms() -> u64 {
@@ -267,6 +273,23 @@ impl PushJobs {
             }
         }
         Err(self.status())
+    }
+
+    /// A person waits for LEZ's wallet: no header transaction is started for
+    /// `time` (at most [`MAX_ASIDE`]; zero ends it now). `lez_core` serves one
+    /// call at a time and simulates each transaction before it sends it, so a
+    /// push leaves it too little time for what the person opened. The
+    /// transaction in flight ends as usual. Each call replaces the last.
+    pub fn step_aside(&self, time: Duration) {
+        let until = (!time.is_zero()).then(|| Instant::now() + time.min(MAX_ASIDE));
+        *self.aside.lock().unwrap_or_else(|e| e.into_inner()) = until;
+    }
+
+    /// How long header sends still step aside, if they do.
+    pub fn aside(&self) -> Option<Duration> {
+        let until = (*self.aside.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let left = until.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
     }
 
     /// Whether a push runs now.
@@ -460,14 +483,17 @@ impl PushJobs {
     /// from an old average): null while there is no recent rate or it is 0,
     /// and when not running; `heightsDone`: `{ from, to }`, the heights
     /// pushed so far, `[from, to)`; `auto`: the push was started by
-    /// `autoRelay` (a catch-up), not by `push_headers`. The last job's, once it
-    /// ended, until the next.
+    /// `autoRelay` (a catch-up), not by `push_headers`; `asideMs`: how long
+    /// header sends still wait for a person who needs LEZ's wallet
+    /// ([`PushJobs::step_aside`]), else null. The last job's, once it ended,
+    /// until the next.
     pub fn status(&self) -> Value {
         self.status_at(Instant::now())
     }
 
     /// [`PushJobs::status`] as of `now`.
     pub fn status_at(&self, now: Instant) -> Value {
+        let aside = self.aside().map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let sent = s.upto.saturating_sub(s.from);
         let running = s.phase.active();
@@ -500,6 +526,7 @@ impl PushJobs {
                 "nextInMs": u64::try_from(r.at.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX),
             })),
             "retries": s.retries,
+            "asideMs": aside,
             "startedAt": if s.job == 0 { Value::Null } else { json!(s.started_at) },
             "finishedAt": s.finished_at,
             "elapsedMs": elapsed.map(|e| u64::try_from(e.as_millis()).unwrap_or(u64::MAX)),
@@ -666,6 +693,15 @@ impl PushObserver for Observer<'_> {
             return true;
         }
         false
+    }
+
+    fn wait_turn(&mut self) {
+        while let Some(left) = self.jobs.aside() {
+            if self.stop() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
     }
 
     fn synced(&mut self, local: &Duties) {

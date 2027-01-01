@@ -25,6 +25,11 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.16 (2027-01-01): an app can hold the header transactions back while its person needs the LEZ
+wallet. `lez_core` serves one call at a time, and a batch of 8 headers keeps it for some 22 s on a
+4-core machine, so during a catch-up nothing else got an answer in time. `step_aside(ms)` holds
+claims and finalizing back from the next transaction, for at most 30 s a call. Module only: the
+guest and the crates are unchanged, no redeploy.
 v0.3.12 (2026-12-20): the module asks who is calling. Logos lets any installed module call any
 other, so until now any module on a machine could reconfigure this one, push headers, stake,
 withdraw, challenge, respond to disputes or switch the relayer's automation: calls that spend LEZ
@@ -565,6 +570,7 @@ strings:
 | `push_headers(to_height)` | Start pushing the headers the attestation lacks up to `to_height` (capped at the node's tip): `ClaimHeaders` in the config's batches on a `FraudProof` attestation (staked first; the duties finalize them), `Submit` on an `Unchecked` one. **A job**: it runs on its own thread and the call answers at once with `{ job, total, status }`. Refused while `autoRelay` is on; while a push runs, `{ ok: false, error: "a push is running", status }`. |
 | `push_status()` | The push job's progress, from memory: `{ job, state (idle, planning, running, done, failed, cancelled), running, cancelling, total, sent, remaining, transactions, failed, lastError, startedAt, finishedAt, elapsedMs, rate, recentRate, etaMs, heightsDone: { from, to }, dutiesRunning, auto, autoRelay }`. `auto`: the push is `autoRelay`'s own catch-up. `autoRelay`: `{ enabled, state (off, starting, level, relaying, catching_up, waiting, retrying), why (when waiting: no_account, no_attestation, wallet_closed, attestation_unreadable, program_refused, not_staked, stake_not_active, node_unreachable, manual_push), reason, error, behind, failures, nextInMs, held, at, finalize }`; `finalize` is null while the claims whose windows ran are being finalized, else `{ error, failures, since, waiting, batch }` ([the module's README](module/README.md#contract)). `rate` is headers a second since the start; `recentRate` over the last 60 s (null until 3 transactions and 10 s); `etaMs` the time left at the recent rate (null until there is one, and when no push runs). Answers while the push sends. |
 | `push_cancel()` | Stop the running push after the transaction in flight: `{ cancelled, status }`. What was sent stays sent. |
+| `step_aside(ms)` | Hold back the header transactions (claims, submits, finalizing) for `ms`, at most 30 s, so that an app's person gets their turn on the LEZ wallet; `0` ends it. The transaction in flight finishes. Call it again to hold on. Returns `{ asideMs }`. Dispute answers are not held back. |
 | `relay(max_blocks)`, `submit_header(height)` | Submit the headers the attestation lacks (`Unchecked` mode), one transaction each; `relay` answers when the last is in its block (for more than a few, use `push_headers`). Refused while a push runs. |
 | `relayer(program, relayer)` | A relayer's standing (`FraudProof` mode), from its stake record: `staked`, `amount`, `status`, `pending`, `claimed` and `finalized` header claims, `actsFor`. Empty arguments mean the configured attestation and account. |
 | `set_acts_for(acts_for)` | Name the account the configured account relays for (hex, or empty for none), in its stake record on the configured attestation. |

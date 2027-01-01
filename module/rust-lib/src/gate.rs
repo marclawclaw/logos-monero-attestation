@@ -124,6 +124,7 @@ pub const METHODS: &[(&str, Access)] = &[
     ("set_acts_for", Only(SHELL)),
     ("push_headers", Only(APP)),
     ("push_cancel", Only(APP)),
+    ("step_aside", Only(APP)),
     ("stake", Only(APP)),
     ("unstake", Only(APP)),
     ("withdraw", Only(APP)),
@@ -243,7 +244,7 @@ mod tests {
     #[test]
     fn what_signs_spends_or_configures_is_for_the_modules_that_call_it_and_the_allowed_shell() {
         let closed: Vec<&str> = METHODS.iter().filter(|(_, a)| *a != Open).map(|(m, _)| *m).collect();
-        assert_eq!(closed.len(), 15, "a new closed method is a decision: {closed:?}");
+        assert_eq!(closed.len(), 16, "a new closed method is a decision: {closed:?}");
         for m in &closed {
             let Some(Only(allowed)) = access_of(m) else { unreachable!() };
             // Each listed module is admitted, by its exact name only.
@@ -295,6 +296,7 @@ mod tests {
                 "initialize",
                 "push_headers",
                 "push_cancel",
+                "step_aside",
                 "stake",
                 "unstake",
                 "withdraw",
