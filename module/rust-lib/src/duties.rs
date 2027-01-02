@@ -796,6 +796,8 @@ pub struct Duties {
     /// Where the watch goes on at its next pass: the height it stopped at;
     /// none when its last round was complete.
     scan: Option<u64>,
+    /// Whether the account's claims on LEZ were looked for since these were loaded ([`Self::remember`]).
+    recalled: bool,
 }
 
 impl Duties {
@@ -819,7 +821,11 @@ impl Duties {
     pub fn save(&self) -> Result<()> {
         if let Some(p) = &self.path {
             let s = serde_json::to_string_pretty(&self.state).map_err(|e| e.to_string())?;
-            std::fs::write(p, s).map_err(|e| format!("cannot save the duties: {e}"))?;
+            // Killed while it writes, the module finds the last ones whole.
+            let new = p.with_extension("json.new");
+            std::fs::write(&new, s)
+                .and_then(|()| std::fs::rename(&new, p))
+                .map_err(|e| format!("cannot save the duties: {e}"))?;
         }
         Ok(())
     }
@@ -829,6 +835,15 @@ impl Duties {
         self.state.own.retain(|c| !ids.contains(&c.id));
         for id in ids {
             self.seen.remove(id);
+        }
+    }
+
+    /// Remember the account's claim `id` as LEZ has it, if it is not already: one whose transaction landed while
+    /// the module was killed, or after its send was given up, is known to LEZ only.
+    fn remember(&mut self, program: &AccountId, id: ClaimId, block: Option<(u64, Hash)>, claim: &WorkClaim) {
+        if claim.state == ClaimState::Pending && !self.state.own.iter().any(|c| c.id == id) {
+            let claimed_at = claim.clock.running_since.map(|t| t.saturating_sub(claim.clock.elapsed));
+            self.state.own.push(OwnClaim { id, program: *program, block, claimed_at });
         }
     }
 
@@ -1083,10 +1098,17 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         let me = self.config.account_id()?;
         let s = seed(key)?;
         let work = CacheWork { key: *key, commit: s.commit, steps: s.steps };
+        let id = claim_id(&me, &Work::Cache { key: *key, commit: s.commit }, s.steps);
+        if let Some(w) = self.rec::<WorkClaim>(program, &claim_key(&id), "claim")? {
+            duties.state.caches.push((*program, *key, id));
+            duties.remember(program, id, None, &w);
+            duties.save()?;
+            return Ok(id);
+        }
         let (head, _) = self.fraud_head(program)?;
         let now = self.lez.now_ms()?;
         let (out, claims) = self.dry(program, &head, |a| a.claim_cache(&me, &work, &s.programs, &RandomX, now))?;
-        let id = out.map_err(|e| format!("cache claim refused: {e:?}"))?;
+        out.map_err(|e| format!("cache claim refused: {e:?}"))?;
         let m = AttestationMessage::ClaimCache { claimant: me, now, work, programs: s.programs.clone(), claims };
         self.send_fraud(program, &m, true, false, None)?;
         duties.state.caches.push((*program, *key, id));
@@ -1099,8 +1121,64 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// header claim that is still the node's block at its height, else the
     /// attestation's tip if the node has it, else the highest main-chain
     /// block the node agrees with (within the fork bound). `(height, hash,
-    /// the claim to name as parent if pending)`.
+    /// the claim to name as parent if pending)`. The account's claims that
+    /// LEZ has past there and the duties do not are remembered first, and
+    /// gone on from: claimed again, they would be refused (`ClaimExists`).
     fn claim_parent(
+        &self,
+        duties: &mut Duties,
+        program: &AccountId,
+        head: &AttestationHead,
+    ) -> Result<(u64, Hash, Option<ClaimId>)> {
+        let mut parent = self.remembered_parent(duties, program, head)?;
+        let count = self.node.count()?;
+        if !duties.recalled {
+            self.recall(duties, program, CACHE_CLAIMS)?;
+        }
+        loop {
+            let height = parent.0 + 1;
+            let found = self.recall(duties, program, height)?;
+            if found.is_empty() || height >= count {
+                break;
+            }
+            let ours = self.node.hash_at(height)?;
+            match found.into_iter().find(|(_, block)| *block == Some(ours)) {
+                Some((id, _)) => parent = (height, ours, Some(id)),
+                None => break,
+            }
+        }
+        duties.recalled = true;
+        Ok(parent)
+    }
+
+    /// Remember the account's pending claims that LEZ lists at `slot` (a height, or [`CACHE_CLAIMS`]) and the
+    /// duties do not know: their ids and, for header claims, their blocks.
+    fn recall(&self, duties: &mut Duties, program: &AccountId, slot: u64) -> Result<Vec<(ClaimId, Option<Hash>)>> {
+        let me = self.config.account_id()?;
+        let mut found = Vec::new();
+        for id in self.rec::<Vec<ClaimId>>(program, &claims_at_key(slot), "index")?.unwrap_or_default() {
+            if duties.state.own.iter().any(|c| c.id == id) {
+                continue;
+            }
+            let Some(w) = self.rec::<WorkClaim>(program, &claim_key(&id), "claim")? else { continue };
+            if w.claimant != me || w.state != ClaimState::Pending {
+                continue;
+            }
+            let block = match w.work {
+                Work::Header { block, .. } => Some(block),
+                Work::Cache { .. } => None,
+            };
+            duties.remember(program, id, block.map(|b| (slot, b)), &w);
+            found.push((id, block));
+        }
+        if !found.is_empty() {
+            duties.save()?;
+        }
+        Ok(found)
+    }
+
+    /// [`Self::claim_parent`], from what the duties remember.
+    fn remembered_parent(
         &self,
         duties: &Duties,
         program: &AccountId,
@@ -1154,7 +1232,7 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
     /// built on, read once (a pass uses it to choose between a batch and a
     /// catch-up, and then to claim). `Err` says why it cannot relay: the
     /// account is not staked, the attestation or the node cannot be read.
-    fn relay_plan(&self, duties: &Duties) -> std::result::Result<RelayPlan, Stop> {
+    fn relay_plan(&self, duties: &mut Duties) -> std::result::Result<RelayPlan, Stop> {
         let program = self.config.attestation().map_err(|e| Stop::Wait(Wait::new(WaitWhy::NoAttestation, e)))?;
         self.config.account_id().map_err(|e| Stop::Wait(Wait::new(WaitWhy::NoAccount, e)))?;
         let (head, _) = self.fraud_head(&program).map_err(read_stop)?;
@@ -2189,6 +2267,11 @@ impl<N: Node, L: Lez> MoneroAttestation<N, L> {
         };
         let mut reads = if alone { PassReads::IDLE } else { PassReads::PUSHING };
         if !self.config.account.is_empty() {
+            if alone && !duties.recalled {
+                // With no relaying to come: a claim that only LEZ knows has to be defended and finalized too.
+                let found = self.fraud_head(&program).and_then(|(head, _)| self.claim_parent(duties, &program, &head));
+                out.collect(found.map(|_| Vec::new()), "claims");
+            }
             if self.config.auto_defend {
                 out.collect(self.defend_pass(duties, true, params.challenge_window, reads.claims), "defend");
                 out.collect(self.play(duties), "play");
