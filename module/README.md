@@ -274,6 +274,11 @@ bytes (hashes, accounts, headers) as hex (`src/view.rs`).
   * `tick()`: run the duties now; `{ events, errors }`.
   * Disputes survive a restart: the duties save `duties.json` in the
     instance's persistence directory on every move.
+  * So do the account's claims, those included whose transaction landed
+    while the module was killed or after its send was given up: LEZ has
+    them and `duties.json` does not. The first pass looks for them in LEZ's
+    index of pending claims, and each batch looks at the height it starts
+    from. They are then defended, finalized and built on like the others.
   * While the module's own pass of the duties runs (it waits for each
     transaction's block), `challenge`, `respond` and `tick` answer `busy: …`
     at once: try again a few seconds later. `dispute_status`, `disputes` and

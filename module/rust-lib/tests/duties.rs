@@ -1229,3 +1229,106 @@ fn finalizing_that_one_claim_cannot_do_is_the_error_and_the_status_says_so() {
     assert!(s.d.state.finalize.json().is_null());
     assert_eq!(s.d.state.own.len(), total - 1);
 }
+
+// The module is killed while a batch lands: LEZ has its claims, `duties.json` does not.
+
+fn heights(d: &Duties) -> Vec<u64> {
+    let mut h: Vec<u64> = d.state.own.iter().filter_map(|c| c.block.map(|b| b.0)).collect();
+    h.sort();
+    h
+}
+
+#[test]
+fn a_push_goes_on_from_claims_that_landed_as_the_module_was_killed() {
+    let mut s = scene(0, 2, 4, |c| c.batch = 2);
+    let tip = s.tip;
+    let saved = s.d.state.clone();
+    s.m.push_headers(&mut s.d, tip + 4).unwrap();
+    let landed = s.d.state.clone();
+    s.d = Duties::view(saved);
+
+    assert_eq!(s.m.push_headers(&mut s.d, tip + 6).unwrap(), (tip + 5, tip + 7));
+    assert_eq!(heights(&s.d), (tip + 1..=tip + 6).collect::<Vec<_>>());
+    assert!(landed.own.iter().all(|c| s.d.state.own.contains(c)), "as they were remembered: {:?}", s.d.state.own);
+    let hs = s.m.headers(&ATT, tip + 1, tip + 6).unwrap();
+    assert!(hs.iter().all(|h| h.claims.len() == 1), "{hs:?}");
+
+    // They are finalized with the others, which frees the stake.
+    s.clock.set(s.clock.get() + WINDOW + 1000);
+    while s.m.finalize_claims(&mut s.d).unwrap() > 0 {}
+    assert_eq!(s.lez.head().chain.tip.height, tip + 6);
+    s.m.unstake().unwrap();
+}
+
+#[test]
+fn a_push_goes_on_when_nothing_is_remembered() {
+    let mut s = scene(0, 2, 2, |c| c.batch = 2);
+    let (tip, known) = (s.tip, s.d.state.clone());
+    s.d = Duties::load(None);
+    assert_eq!(s.m.push_headers(&mut s.d, tip + 4).unwrap(), (tip + 3, tip + 5));
+    assert_eq!(heights(&s.d), (tip + 1..=tip + 4).collect::<Vec<_>>());
+    // The cache claim too: it is not made again.
+    assert_eq!(s.d.state.caches, known.caches);
+    assert!(known.own.iter().all(|c| s.d.state.own.contains(c)), "{:?}", s.d.state.own);
+}
+
+#[test]
+fn a_cache_claim_that_landed_alone_is_used() {
+    let mut s = scene(0, 0, 2, |c| c.batch = 2);
+    let tip = s.tip;
+    // Killed between the cache claim and the headers.
+    let fails = Rc::new(Cell::new(true));
+    let lez = FailsHeaders { inner: s.lez.clone(), fails: fails.clone() };
+    let m = MoneroAttestation { node: s.node.clone(), lez, config: s.m.config.clone() };
+    m.push_headers(&mut s.d, tip + 2).unwrap_err();
+    assert_eq!(s.d.state.caches.len(), 1);
+    fails.set(false);
+    let mut d = Duties::load(None);
+    assert_eq!(m.push_headers(&mut d, tip + 2).unwrap(), (tip + 1, tip + 3));
+    assert_eq!(d.state.caches, s.d.state.caches);
+}
+
+/// LEZ that refuses `ClaimHeaders` while told to.
+struct FailsHeaders {
+    inner: FraudLez,
+    fails: Rc<Cell<bool>>,
+}
+
+impl Lez for FailsHeaders {
+    fn send(&self, a: Vec<String>, root: u64, s: Vec<bool>, message: Vec<u8>, p: Vec<String>) -> Result<Value> {
+        if self.fails.get() && matches!(borsh::from_slice(&message), Ok(AttestationMessage::ClaimHeaders { .. })) {
+            return Err("killed".into());
+        }
+        self.inner.send(a, root, s, message, p)
+    }
+
+    fn account(&self, id: &str) -> Result<Value> {
+        self.inner.account(id)
+    }
+
+    fn now_ms(&self) -> Result<u64> {
+        self.inner.now_ms()
+    }
+}
+
+#[test]
+fn the_first_pass_remembers_the_account_s_claims_and_no_one_else_s() {
+    // Not relaying any more: the claims still have to be defended and finalized.
+    let mut s = scene(0, 2, 1, |c| c.batch = 2);
+    let known = s.d.state.own.clone();
+    let other = [0x62; 32];
+    s.lez.s.borrow_mut().balances.insert(other, 10 * STAKE);
+    let theirs = MoneroAttestation {
+        node: s.node.clone(),
+        lez: s.lez.clone(),
+        config: Config { account: hex::encode(other), ..s.m.config.clone() },
+    };
+    theirs.stake().unwrap();
+    theirs.push_headers(&mut Duties::load(None), s.tip + 3).unwrap();
+
+    s.d = Duties::load(None);
+    let (_, errors) = s.m.tick(&mut s.d);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(s.d.state.own.len(), known.len());
+    assert!(known.iter().all(|c| s.d.state.own.contains(c)), "{:?}", s.d.state.own);
+}

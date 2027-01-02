@@ -25,6 +25,10 @@ headers, are described [at the end](#potential-alternatives).
 
 ## Status
 
+v0.3.17 (2027-01-02): pushing goes on after the module is killed while a batch lands. LEZ had the
+batch's claims and `duties.json` did not, so the module claimed the same headers again, and each
+push failed with `ClaimExists`. It now looks on LEZ for the account's own claims and goes on from
+them; it defends and finalizes them too. Module only: no redeploy.
 v0.3.16 (2027-01-01): an app can hold the header transactions back while its person needs the LEZ
 wallet. `lez_core` serves one call at a time, and a batch of 8 headers keeps it for some 22 s on a
 4-core machine, so during a catch-up nothing else got an answer in time. `step_aside(ms)` holds
